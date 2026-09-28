@@ -1,3 +1,19 @@
-# des-software
+# DES (working name)
 
-Decentralised encrypted backup: a storage-only network where people donate spare disk space in exchange for encrypted, erasure-coded backup (working name)
+**Your files are encrypted on your own device, split into pieces, and stored on other people's always-on devices, and you pay for that by lending the network twice the space you use.**
+
+A decentralised, **storage-only** backup network. No file sharing, no tokens, no ads.
+
+> Status: **design phase**. No code yet.
+
+## Documents
+
+| Doc | What it covers |
+|---|---|
+| [docs/DESIGN.md](docs/DESIGN.md) | Full network design: components, accounts, data path, placement, health, economics, abuse/legal, resilience, roadmap |
+| [docs/RESPONSIBLE-USE.md](docs/RESPONSIBLE-USE.md) | "A tool, not a weapon": our public position on misuse and legal orders |
+| [docs/archive/](docs/archive/) | Original 2023 brainstorm notes (historical, superseded) |
+
+## Licence
+
+The app and background service will be **AGPL-3.0**. The coordinator is closed source, with a published protocol spec and a sunset pledge (see DESIGN.md §8).
