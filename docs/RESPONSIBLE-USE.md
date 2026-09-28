@@ -1,4 +1,4 @@
-# A Tool, Not a Weapon
+# Sparepact: A Tool, Not a Weapon
 
 > Draft v0.1 (2026-09-28). This is our public position on how the network can be misused and what we do about it. It will be reviewed by a lawyer before public beta.
 
