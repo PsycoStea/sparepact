@@ -42,9 +42,10 @@ If someone reports an account to us, we can't judge the report ourselves, becaus
 
 Thank you. The network runs on people like you. Here is what donating means:
 
-- Your computer stores **encrypted pieces of other people's backups**. Each piece is a scrambled fragment of part of a file. You can't open it, you can't choose what you get, and no single piece is a usable file.
-- You never download, view or share anyone else's files.
-- **Be aware:** if a law enforcement investigation involved data on the network, devices that store pieces could in principle be examined or seized, even though donors have done nothing wrong. We think this is unlikely, and we'll support donors if it happens. We'd rather tell you than have you find out later.
+- Your computer stores **encrypted pieces of other people's backups**. Each piece is a scrambled fragment of part of a file. You can't open it, you can't choose what you get, and no single piece is usable on its own.
+- You never view or share anyone else's files, and you can never restore them.
+- **Repair duty (trusted donors only):** if someone's pieces go missing and their own devices are offline, a trusted donor's device may be asked to rebuild them. It briefly holds an encrypted chunk of their backup (never the key), re-uploads the rebuilt pieces, then deletes it. It can't read anything, and it earns extra credit for the work.
+- **Be aware:** if a law enforcement investigation involved data on the network, devices that store pieces could in principle be examined or seized, even though donors have done nothing wrong. We think this is unlikely, and we'll be open with donors about any request that affects them, as far as the law allows. We'd rather tell you than have you find out later.
 - You can stop at any time. Use **"Leave properly"** and your pieces are moved elsewhere before you go.
 
 ## What's not allowed
