@@ -42,6 +42,8 @@ The coordinator rejects:
 
 Apart from creating an account or linking a new device, the device must also be registered and not removed.
 
+A removed device's key can never be registered again. A machine that is re-added after removal needs a new key, and therefore gets a new device ID and a new iroh identity.
+
 ### Piece receipts
 
 When a donor accepts a piece, it signs a receipt. The owner sends these to the coordinator when it commits the block, so the coordinator never takes the owner's word for where a piece went.
@@ -61,7 +63,7 @@ sparepact-v0-receipt
 | `GET /v0/health` | none | → `{"status":"ok"}` | Liveness |
 | `POST /v0/accounts` | the new account's first device | `CreateAccountRequest` → `AccountCreated` | New account. **Alpha:** the email is stored but not verified |
 | `POST /v0/link-codes` | an existing device | → `LinkCode` | Approve one new device: a 6-digit code, valid 10 minutes |
-| `POST /v0/devices/link` | the new device | `LinkDeviceRequest` → `AccountCreated` | Join the account using the code |
+| `POST /v0/devices/link` | the new device | `LinkDeviceRequest` → `AccountCreated` | Join the account using the code. After 10 failed codes from one address within 10 minutes, the response is **429** until the window passes |
 | `GET /v0/devices` | any account device | → `DeviceList` | List the account's devices |
 | `DELETE /v0/devices/{device_id}` | any account device | → 204 | Remove a device |
 | `POST /v0/checkin` | any device | `CheckinRequest` → `CheckinResponse` | Every few minutes: free space, how to dial it, and acknowledgement of deleted pieces |
