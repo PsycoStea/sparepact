@@ -189,10 +189,19 @@ pub struct PieceLocation {
     pub last_seen: Option<i64>,
 }
 
-/// `GET /v0/blocks`: the caller's account's block IDs.
+/// `GET /v0/blocks`: the caller's account's blocks.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BlockList {
-    pub blocks: Vec<String>,
+    pub blocks: Vec<BlockSummary>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BlockSummary {
+    pub block_id: String,
+    pub kind: BlockKind,
+    /// When the block was committed. Prune leaves young unreferenced blocks
+    /// alone: they may belong to another device's backup still in progress.
+    pub created_at: i64,
 }
 
 /// Where a snapshot's encrypted header lives (mirrors the backup crate's

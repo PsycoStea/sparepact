@@ -69,7 +69,7 @@ sparepact-v0-receipt
 | `POST /v0/checkin` | any device | `CheckinRequest` → `CheckinResponse` | Every few minutes: free space, how to dial it, and acknowledgement of deleted pieces |
 | `POST /v0/placements` | owner device | `PlacementRequest` → `Placement` | Choose 16 target devices for a block |
 | `POST /v0/blocks/{block_id}` | owner device | `CommitBlockRequest` → 201 | Record where a block's pieces were stored (with receipts) |
-| `GET /v0/blocks` | owner device | → `BlockList` | The account's block IDs |
+| `GET /v0/blocks` | owner device | → `BlockList` | The account's blocks: ID, kind, commit time (prune uses the time for its grace period) |
 | `GET /v0/blocks/{block_id}` | owner device | → `BlockLocation` | Where to fetch a block's pieces |
 | `DELETE /v0/blocks/{block_id}` | owner device | → 204 | Delete a block. Its donors are told at their next check-in |
 | `POST /v0/snapshots` | owner device | `SnapshotRecord` → 201 | Record a snapshot pointer |
