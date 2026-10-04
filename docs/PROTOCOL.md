@@ -106,6 +106,12 @@ The coordinator applies the production rules:
 
 **Alpha / dev profile:** home testing puts every device behind one public IP, which the production rules can never satisfy. The dev profile places pieces across whatever donor devices exist, allowing several pieces per device and the owner's own devices. It must never be enabled on the public network.
 
+## Piece protocol (device to device, over iroh)
+
+ALPN `sparepact/piece/0`, one bidirectional stream per request. STORE sends a header (`block_id`, `index`, `piece_hash`, `piece_len`) and then the piece. The donor verifies the piece completely before signing the receipt. FETCH returns a length followed by the piece. The details are in `crates/sparepact-agent/src/pieces.rs`.
+
+**v0 limitation:** any peer may STORE within a donor's quota, or FETCH any piece it can name. This is acceptable on a LAN, since pieces are encrypted and block IDs are random. Before exposure, STORE must require a coordinator-signed placement ticket, and FETCH must require the owner's signature.
+
 ## Not in v0 (planned)
 
 Storage checks (challenge/proof endpoints), repair scheduling, credit/stars/allowance enforcement, email verification, legal-order deletion tooling, and graceful device exit.

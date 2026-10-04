@@ -212,7 +212,17 @@ impl NetworkStore {
             }
         }
         if ok.len() < DATA_SHARDS {
-            bail!("block {}: only {} of 16 pieces could be fetched ({})", &block_id[..8], ok.len(), errors.join("; "));
+            // The same failure usually repeats per piece (e.g. a donor is offline).
+            let mut reasons: Vec<(String, usize)> = Vec::new();
+            for e in errors {
+                let reason = e.split_once(": ").map_or(e.as_str(), |(_, r)| r).to_string();
+                match reasons.iter_mut().find(|(r, _)| *r == reason) {
+                    Some((_, n)) => *n += 1,
+                    None => reasons.push((reason, 1)),
+                }
+            }
+            let reasons: Vec<String> = reasons.into_iter().map(|(r, n)| format!("{n} piece(s): {r}")).collect();
+            bail!("block {}: only {} of 16 pieces could be fetched ({})", &block_id[..8], ok.len(), reasons.join("; "));
         }
         self.stats.lock().unwrap().blocks_fetched += 1;
         Ok(ok)

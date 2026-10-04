@@ -143,8 +143,19 @@ fn mb(b: u64) -> f64 {
     b as f64 / 1e6
 }
 
+/// The one-off commands' endpoint, closed gracefully however `main` ends.
+static NET_ENDPOINT: std::sync::OnceLock<iroh::Endpoint> = std::sync::OnceLock::new();
+
 #[tokio::main]
 async fn main() -> Result<()> {
+    let result = real_main().await;
+    if let Some(ep) = NET_ENDPOINT.get() {
+        ep.close().await;
+    }
+    result
+}
+
+async fn real_main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info,iroh=warn,noq=warn")),
@@ -397,6 +408,7 @@ impl Net {
         let coord = Arc::new(coordinator(state)?);
         let rt = tokio::runtime::Handle::current();
         let ep = ephemeral_endpoint().await?;
+        let _ = NET_ENDPOINT.set(ep.clone());
         let store = NetworkStore::new(rt.clone(), coord.clone(), ep, state.tmp_dir())?;
         Ok(Self { repo: Repo::new(store, CoordIndex::new(rt, coord)) })
     }

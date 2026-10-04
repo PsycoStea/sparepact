@@ -4,7 +4,7 @@
 
 A decentralised, **storage-only** backup network. No file sharing, no tokens, no ads.
 
-> Status: **early development**. The core mechanisms are proven in spikes. `sparepact-core` (block pipeline) and `sparepact-backup` (folder snapshots) are built and tested, and can back up and restore real folders to a local repository.
+> Status: **early development, working end to end on the LAN**: a folder backed up through the coordinator to a donor over iroh and restored byte-identical, including with 6 of 16 pieces missing from every block.
 
 ## Code
 
@@ -13,6 +13,7 @@ A decentralised, **storage-only** backup network. No file sharing, no tokens, no
 | [crates/sparepact-core/](crates/sparepact-core/) | **Block pipeline library**: zstd → XChaCha20-Poly1305 (STREAM) → Reed-Solomon 10+6 → 16 pieces with self-verifying footers, and back. Streams end to end (~20 MB peak RAM for 64 MB blocks) |
 | [crates/sparepact-backup/](crates/sparepact-backup/) | **Folder snapshots**: an encrypted Merkle tree of folder nodes (unchanged folders reused), packing many files into shared blocks, incremental runs, deduplication, 14-day retention/prune, batched verified restore. 200k files back up in ~21 MB RAM |
 | [crates/sparepact-protocol/](crates/sparepact-protocol/) | **Coordinator protocol**: request/response types, signed requests (ed25519, timestamp + nonce), donor piece receipts. The published spec; prose in [docs/PROTOCOL.md](docs/PROTOCOL.md) |
+| [crates/sparepact-agent/](crates/sparepact-agent/) | **Background service + network backup**: `sparepact-agent init/join/link-code/run/backup/restore/ls/snapshots/prune/status`. Donors hold pieces over iroh and sign receipts; backups and restores go through the coordinator and donors |
 | [crates/sparepact-cli/](crates/sparepact-cli/) | `sparepact` developer CLI: `backup`, `snapshots`, `ls`, `restore`, `prune`, plus single-file `split`, `join`, `bench` |
 | [admin/sparepact-coordinator](https://coordinator.example) | **Coordinator** (separate repo): accounts, devices, placement, piece records, snapshot pointers. v0 running on coordinator.example:8080 (alpha, dev placement) |
 | [spike/](spike/) | Throwaway prototypes that proved networking, erasure coding and storage checks |
@@ -27,6 +28,14 @@ cargo build --release
 ./target/release/sparepact ls latest --repo repo --key dev.key
 ./target/release/sparepact restore latest --repo repo --key dev.key --to restored [--path some/folder]
 ./target/release/sparepact prune --repo repo --key dev.key
+
+# Over the network (coordinator on the LAN)
+A=./target/release/sparepact-agent
+$A --state donor init --coordinator https://coordinator.example --email donor@example.com --donate-gb 50 --no-backup
+$A --state donor run                     # always-on donor
+$A --state me init --coordinator https://coordinator.example --email me@example.com   # prints where master.key is
+$A --state me backup ~/Documents
+$A --state me restore latest --to restored
 
 # Single file, block pipeline only
 ./target/release/sparepact bench <file>    # split, delete 6 pieces per block, rebuild, verify

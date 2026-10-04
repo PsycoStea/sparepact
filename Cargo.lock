@@ -2950,6 +2950,7 @@ dependencies = [
  "hex",
  "iroh",
  "reqwest",
+ "rustls",
  "serde",
  "serde_json",
  "sparepact-backup",

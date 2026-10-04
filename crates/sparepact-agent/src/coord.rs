@@ -14,6 +14,12 @@ pub struct Coordinator {
 
 impl Coordinator {
     pub fn new(base: &str, key: DeviceKey) -> Self {
+        static TLS: std::sync::Once = std::sync::Once::new();
+        TLS.call_once(|| {
+            // reqwest needs a process-wide rustls provider; use ring, which
+            // iroh already links. Fails only if one is already installed.
+            let _ = rustls::crypto::ring::default_provider().install_default();
+        });
         Self { base: base.trim_end_matches('/').to_string(), http: reqwest::Client::new(), key }
     }
 
