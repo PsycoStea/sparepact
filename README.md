@@ -14,6 +14,7 @@ A decentralised, **storage-only** backup network. No file sharing, no tokens, no
 | [crates/sparepact-backup/](crates/sparepact-backup/) | **Folder snapshots**: an encrypted Merkle tree of folder nodes (unchanged folders reused), packing many files into shared blocks, incremental runs, deduplication, 14-day retention/prune, batched verified restore. 200k files back up in ~21 MB RAM |
 | [crates/sparepact-protocol/](crates/sparepact-protocol/) | **Coordinator protocol**: request/response types, signed requests (ed25519, timestamp + nonce), donor piece receipts. The published spec; prose in [docs/PROTOCOL.md](docs/PROTOCOL.md) |
 | [crates/sparepact-cli/](crates/sparepact-cli/) | `sparepact` developer CLI: `backup`, `snapshots`, `ls`, `restore`, `prune`, plus single-file `split`, `join`, `bench` |
+| [admin/sparepact-coordinator](https://coordinator.example) | **Coordinator** (separate repo): accounts, devices, placement, piece records, snapshot pointers. v0 running on coordinator.example:8080 (alpha, dev placement) |
 | [spike/](spike/) | Throwaway prototypes that proved networking, erasure coding and storage checks |
 
 ```sh
