@@ -1,0 +1,18 @@
+[package]
+name = "sparepact-cli"
+description = "Developer CLI for the Sparepact block pipeline"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "sparepact"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+blake3 = "1"
+clap = { version = "4", features = ["derive"] }
+sparepact-core = { path = "../sparepact-core" }
