@@ -4,19 +4,29 @@
 
 A decentralised, **storage-only** backup network. No file sharing, no tokens, no ads.
 
-> Status: **early development**. The core mechanisms are proven in spikes, and the first production crate, `sparepact-core` (the block pipeline), is built and tested.
+> Status: **early development**. The core mechanisms are proven in spikes. `sparepact-core` (block pipeline) and `sparepact-backup` (folder snapshots) are built and tested, and can back up and restore real folders to a local repository.
 
 ## Code
 
 | Path | What it is |
 |---|---|
 | [crates/sparepact-core/](crates/sparepact-core/) | **Block pipeline library**: zstd → XChaCha20-Poly1305 (STREAM) → Reed-Solomon 10+6 → 16 pieces with self-verifying footers, and back. Streams end to end (~20 MB peak RAM for 64 MB blocks) |
-| [crates/sparepact-cli/](crates/sparepact-cli/) | `sparepact` developer CLI: `split`, `join`, `bench` |
+| [crates/sparepact-backup/](crates/sparepact-backup/) | **Folder snapshots**: encrypted manifests, packing many files into shared blocks, incremental runs, deduplication, 14-day retention/prune, verified restore |
+| [crates/sparepact-cli/](crates/sparepact-cli/) | `sparepact` developer CLI: `backup`, `snapshots`, `ls`, `restore`, `prune`, plus single-file `split`, `join`, `bench` |
 | [spike/](spike/) | Throwaway prototypes that proved networking, erasure coding and storage checks |
 
 ```sh
-cargo test --release --workspace           # 13 tests, including all 8008 piece-loss patterns
+cargo test --release --workspace           # 23 tests, including all 8008 piece-loss patterns
 cargo build --release
+
+# Back up a folder into a local repository (stands in for the network)
+./target/release/sparepact backup ~/Documents --repo repo --key dev.key
+./target/release/sparepact snapshots --repo repo
+./target/release/sparepact ls latest --repo repo --key dev.key
+./target/release/sparepact restore latest --repo repo --key dev.key --to restored [--path some/folder]
+./target/release/sparepact prune --repo repo --key dev.key
+
+# Single file, block pipeline only
 ./target/release/sparepact bench <file>    # split, delete 6 pieces per block, rebuild, verify
 ./target/release/sparepact split <file> --out pieces --key dev.key
 ./target/release/sparepact join pieces --out restored.bin --key dev.key

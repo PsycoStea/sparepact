@@ -1,5 +1,13 @@
-//! Developer CLI for the Sparepact block pipeline.
+//! Developer CLI for Sparepact.
 //!
+//! Folder backups (local repository standing in for the network):
+//!   sparepact backup <folder> --repo <dir> --key <keyfile>
+//!   sparepact snapshots --repo <dir>
+//!   sparepact ls <snapshot|latest> --repo <dir> --key <keyfile>
+//!   sparepact restore <snapshot|latest> --repo <dir> --key <keyfile> --to <dir> [--path docs]
+//!   sparepact prune --repo <dir> --key <keyfile> [--keep-days 14]
+//!
+//! Single-file block pipeline:
 //!   sparepact split <file> --out <dir> --key <keyfile> [--block-mb 64]
 //!   sparepact join  <dir>  --out <file> --key <keyfile>
 //!   sparepact bench <file> [--block-mb 64]
@@ -12,18 +20,19 @@ use std::{
     fs::{self, File},
     io::{BufRead, BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
-    time::Instant,
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
+use sparepact_backup::{BackupOptions, DEFAULT_RETENTION_SECS, Repo, backup, prune, restore};
 use sparepact_core::{
     EncodeOptions, MasterKey, decode_block, encode_block,
     suite::{DEFAULT_BLOCK_LEN, PARITY_SHARDS, TOTAL_SHARDS},
 };
 
 #[derive(Parser)]
-#[command(version, about = "Sparepact block pipeline (developer tool)")]
+#[command(version, about = "Sparepact developer tool")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -31,6 +40,51 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Back up a folder as a new snapshot (incremental, deduplicated).
+    Backup {
+        folder: PathBuf,
+        #[arg(long)]
+        repo: PathBuf,
+        /// Master key file; created if it doesn't exist.
+        #[arg(long)]
+        key: PathBuf,
+    },
+    /// List snapshots (shows only IDs and times: names are encrypted).
+    Snapshots {
+        #[arg(long)]
+        repo: PathBuf,
+    },
+    /// List the files in a snapshot.
+    Ls {
+        snapshot: String,
+        #[arg(long)]
+        repo: PathBuf,
+        #[arg(long)]
+        key: PathBuf,
+    },
+    /// Restore a snapshot, or one folder/file from it, and verify every file.
+    Restore {
+        snapshot: String,
+        #[arg(long)]
+        repo: PathBuf,
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long)]
+        to: PathBuf,
+        /// Only restore this relative path (a file or folder).
+        #[arg(long)]
+        path: Option<String>,
+    },
+    /// Drop snapshots older than the retention period (keeping each folder's
+    /// latest) and delete blocks nothing needs any more.
+    Prune {
+        #[arg(long)]
+        repo: PathBuf,
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long, default_value_t = DEFAULT_RETENTION_SECS / 86_400)]
+        keep_days: i64,
+    },
     /// Split a file into blocks of 16 pieces.
     Split {
         file: PathBuf,
@@ -61,6 +115,69 @@ enum Cmd {
 
 fn main() -> Result<()> {
     match Cli::parse().cmd {
+        Cmd::Backup { folder, repo, key } => {
+            let key = load_or_create_key(&key)?;
+            let repo = Repo::open(repo)?;
+            let t = Instant::now();
+            let (r, m, s) = backup(&repo, &key, &folder, &BackupOptions::default(), now())?;
+            let secs = t.elapsed().as_secs_f64();
+            println!("snapshot {} of {} in {secs:.2}s", r.id, m.source);
+            println!("  {} files ({:.1} MB), {} folders, {} skipped", s.files, mb(m.total_bytes()), s.dirs, s.skipped);
+            println!(
+                "  {} unchanged, {} deduplicated, {} packed ({:.1} MB into {} new block(s))",
+                s.unchanged,
+                s.deduplicated,
+                s.packed_files,
+                mb(s.packed_bytes),
+                s.new_blocks
+            );
+            for why in &m.skipped {
+                println!("  skipped {why}");
+            }
+        }
+        Cmd::Snapshots { repo } => {
+            for r in Repo::open(repo)?.snapshots()? {
+                println!("{}  {}  folder {}", r.id, r.created, &r.source_tag[..8]);
+            }
+        }
+        Cmd::Ls { snapshot, repo, key } => {
+            let (key, repo) = (load_key(&key)?, Repo::open(repo)?);
+            let m = repo.load_manifest(&key, &repo.find(&snapshot)?)?;
+            println!("snapshot {} of {} ({} files, {:.1} MB)", m.id, m.source, m.files.len(), mb(m.total_bytes()));
+            for f in &m.files {
+                println!("{:>12}  {}", f.size, f.path);
+            }
+        }
+        Cmd::Restore { snapshot, repo, key, to, path } => {
+            let (key, repo) = (load_key(&key)?, Repo::open(repo)?);
+            let m = repo.load_manifest(&key, &repo.find(&snapshot)?)?;
+            let t = Instant::now();
+            let s = restore(&repo, &key, &m, &to, path.as_deref())?;
+            println!(
+                "restored {} files ({:.1} MB) and {} folders to {} in {:.2}s from {} block(s)",
+                s.files,
+                mb(s.bytes),
+                s.dirs,
+                to.display(),
+                t.elapsed().as_secs_f64(),
+                s.blocks_read
+            );
+            println!("  verified {} of {} files", s.verified, s.files);
+            for f in &s.failed {
+                println!("  FAILED {f}");
+            }
+            if !s.failed.is_empty() {
+                bail!("{} file(s) failed verification", s.failed.len());
+            }
+        }
+        Cmd::Prune { repo, key, keep_days } => {
+            let (key, repo) = (load_key(&key)?, Repo::open(repo)?);
+            let p = prune(&repo, &key, keep_days * 86_400, now())?;
+            println!(
+                "snapshots: kept {}, removed {} | blocks: kept {}, removed {}",
+                p.snapshots_kept, p.snapshots_removed, p.blocks_kept, p.blocks_removed
+            );
+        }
         Cmd::Split { file, out, key, block_mb } => {
             let key = load_or_create_key(&key)?;
             let s = split(&file, &out, &key, block_mb * 1024 * 1024)?;
@@ -214,6 +331,10 @@ fn bench(file: &Path, block_len: u64) -> Result<()> {
         bail!("rebuilt file differs from the original");
     }
     Ok(())
+}
+
+fn now() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
 
 fn load_key(path: &Path) -> Result<MasterKey> {

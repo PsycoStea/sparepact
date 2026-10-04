@@ -41,7 +41,8 @@ impl fmt::Debug for MasterKey {
     }
 }
 
-pub(crate) fn random_bytes<const N: usize>() -> [u8; N] {
+/// Cryptographically random bytes from the OS.
+pub fn random_bytes<const N: usize>() -> [u8; N] {
     let mut out = [0u8; N];
     OsRng.fill_bytes(&mut out);
     out

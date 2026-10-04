@@ -1,0 +1,19 @@
+[package]
+name = "sparepact-backup"
+description = "Sparepact snapshots: folders to packed, deduplicated, encrypted blocks and back"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow = "1"
+blake3 = "1"
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sparepact-core = { path = "../sparepact-core" }
+
+[dev-dependencies]
+tempfile = "3"
