@@ -13,6 +13,7 @@ A decentralised, **storage-only** backup network. No file sharing, no tokens, no
 | [docs/DESIGN.md](docs/DESIGN.md) | Full network design: components, accounts, data path, placement, health, economics, abuse/legal, resilience, roadmap |
 | [docs/RESPONSIBLE-USE.md](docs/RESPONSIBLE-USE.md) | "A tool, not a weapon": our public position on misuse and legal orders |
 | [spike/iroh-transfer/](spike/iroh-transfer/) | Throwaway prototype: encrypted store/restore between devices over iroh 1.2 |
+| [spike/erasure/](spike/erasure/) | Prototype: compress, encrypt, split into 10-of-16 pieces, rebuild; tests + benchmarks |
 | [docs/archive/](docs/archive/) | Original 2023 brainstorm notes (historical, superseded) |
 
 ## Licence
