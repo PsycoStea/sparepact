@@ -1,3 +1,12 @@
+//! Restoring a snapshot by walking its tree.
+//!
+//! Files are collected in batches of about [`BATCH_FILES`]. For each batch,
+//! every data block it needs is rebuilt once and its bytes are sent to every
+//! file with an extent in it; then each file gets its timestamps and
+//! permissions back and is re-hashed against the snapshot. Batches end at
+//! block boundaries where possible, so a block is rarely rebuilt twice, and
+//! memory stays bounded however many files the snapshot holds.
+
 use std::{
     collections::{BTreeMap, HashMap},
     fs::{self, File, OpenOptions},
@@ -6,112 +15,190 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use sparepact_core::MasterKey;
 
 use crate::{
     backup::hash_file,
-    manifest::{FileEntry, Manifest},
     repo::Repo,
     store::{BlockStore, parse_block_id},
+    tree::{Entry, Kind, Node, NodeRef, SnapshotHeader, TreeReader},
 };
+
+const BATCH_FILES: usize = 2048;
 
 #[derive(Clone, Debug, Default)]
 pub struct RestoreStats {
-    pub files: usize,
-    pub dirs: usize,
+    pub files: u64,
+    pub dirs: u64,
     pub bytes: u64,
     /// Files whose restored content matched the hash recorded at backup time.
-    pub verified: usize,
+    pub verified: u64,
     /// Files that didn't verify, with the reason.
     pub failed: Vec<String>,
-    pub blocks_read: usize,
+    /// Data blocks rebuilt (a block may be rebuilt once per batch that needs it).
+    pub block_decodes: usize,
 }
 
-/// Restores a snapshot (or just the files under `include`, a relative path)
-/// into `target`. Each needed block is rebuilt once and its bytes are
-/// dispatched to every file that has an extent in it. Every file is then
-/// re-hashed and checked against the manifest.
+/// Restores a snapshot, or just the file or folder at `include` (a relative
+/// `/`-separated path), into `target`, keeping relative paths.
 pub fn restore(
     repo: &Repo,
     key: &MasterKey,
-    m: &Manifest,
+    header: &SnapshotHeader,
     target: &Path,
     include: Option<&str>,
 ) -> Result<RestoreStats> {
-    let include = include.map(|s| s.trim_matches('/')).filter(|s| !s.is_empty());
-    let wanted = |p: &str| include.is_none_or(|inc| p == inc || p.starts_with(&format!("{inc}/")));
-
-    let files: Vec<&FileEntry> = m.files.iter().filter(|f| wanted(&f.path)).collect();
-    let dirs: Vec<&String> = m.dirs.iter().filter(|d| wanted(d)).collect();
-    if files.is_empty() && dirs.is_empty() {
-        bail!("nothing in snapshot {} matches {:?}", m.id, include.unwrap_or(""));
-    }
-
-    let mut stats = RestoreStats::default();
-    fs::create_dir_all(target)?;
-    for d in &dirs {
-        fs::create_dir_all(safe_join(target, d)?)?;
-        stats.dirs += 1;
-    }
-
-    // Create every file at its final size, and work out which bytes of which
-    // block go where.
-    let mut paths = Vec::with_capacity(files.len());
-    let mut jobs: BTreeMap<&str, Vec<Job>> = BTreeMap::new();
-    for (fi, f) in files.iter().enumerate() {
-        let path = safe_join(target, &f.path)?;
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        File::create(&path)?.set_len(f.size)?;
-        let mut file_offset = 0;
-        for e in &f.extents {
-            jobs.entry(e.block.as_str()).or_default().push(Job { offset: e.offset, len: e.len, file: fi, file_offset });
-            file_offset += e.len;
-        }
-        paths.push(path);
-    }
-
-    for (block, mut block_jobs) in jobs {
-        block_jobs.sort_by_key(|j| (j.offset, j.file));
-        let mut d = Dispatcher { jobs: block_jobs, paths: &paths, pos: 0, first: 0, open: HashMap::new() };
-        repo.store().get_block(key, &parse_block_id(block)?, &mut d)?;
-        d.finish(block)?;
-        stats.blocks_read += 1;
-    }
-
-    for (f, path) in files.iter().zip(&paths) {
-        set_metadata(path, f)?;
-        stats.files += 1;
-        stats.bytes += f.size;
-        match hash_file(path) {
-            Ok(h) if h == f.hash => stats.verified += 1,
-            Ok(_) => stats.failed.push(format!("{}: content doesn't match backup", f.path)),
-            Err(e) => stats.failed.push(format!("{}: {e}", f.path)),
-        }
-    }
-    Ok(stats)
-}
-
-/// Joins a manifest path onto `target`, refusing anything that could escape it.
-fn safe_join(target: &Path, rel: &str) -> Result<PathBuf> {
-    let p = Path::new(rel);
-    if rel.is_empty() || !p.components().all(|c| matches!(c, Component::Normal(_))) {
-        bail!("refusing unsafe path in manifest: {rel:?}");
-    }
-    Ok(target.join(p))
-}
-
-fn set_metadata(path: &Path, f: &FileEntry) -> io::Result<()> {
-    let mtime = if f.mtime_secs >= 0 {
-        UNIX_EPOCH + Duration::new(f.mtime_secs as u64, f.mtime_nanos)
-    } else {
-        UNIX_EPOCH - Duration::new(f.mtime_secs.unsigned_abs(), f.mtime_nanos)
+    let store: &dyn BlockStore = repo.store();
+    let mut reader = TreeReader::new(store, key);
+    let mut r = Restorer {
+        store,
+        key,
+        batch: Vec::new(),
+        jobs: BTreeMap::new(),
+        stats: RestoreStats::default(),
+        dir_meta: Vec::new(),
     };
-    OpenOptions::new().write(true).open(path)?.set_modified(mtime)?;
+    fs::create_dir_all(target)?;
+
+    match include.map(|s| s.trim_matches('/')).filter(|s| !s.is_empty()) {
+        None => r.visit_dir(&mut reader, &header.root, target)?,
+        Some(inc) => {
+            let parts: Vec<&str> = inc.split('/').collect();
+            let (mut node_ref, mut dir) = (header.root.clone(), target.to_path_buf());
+            for (i, part) in parts.iter().enumerate() {
+                check_name(part)?;
+                let node: Node = reader.read(&node_ref)?;
+                let e = node
+                    .entries
+                    .into_iter()
+                    .find(|e| e.name == *part)
+                    .with_context(|| format!("{inc:?} is not in snapshot {}", header.id))?;
+                let path = dir.join(part);
+                let last = i == parts.len() - 1;
+                match (e.kind, last) {
+                    (Kind::File, true) => {
+                        fs::create_dir_all(&dir)?;
+                        r.add_file(path, e)?;
+                    }
+                    (Kind::Dir, true) => {
+                        let sub = e.subtree.clone().context("folder entry has no node")?;
+                        r.visit_dir(&mut reader, &sub, &path)?;
+                        r.stats.dirs += 1;
+                        r.dir_meta.push((path, e));
+                    }
+                    (Kind::Dir, false) => {
+                        node_ref = e.subtree.context("folder entry has no node")?;
+                        dir = path;
+                    }
+                    (Kind::File, false) => bail!("{inc:?}: {part} is a file, not a folder"),
+                }
+            }
+        }
+    }
+    r.flush()?;
+    // Folder timestamps and permissions last: writing files inside a folder
+    // would change its modified time, and a read-only folder would block them.
+    for (path, e) in &r.dir_meta {
+        set_metadata(path, e)?;
+    }
+    Ok(r.stats)
+}
+
+struct Restorer<'s> {
+    store: &'s dyn BlockStore,
+    key: &'s MasterKey,
+    batch: Vec<(PathBuf, Entry)>,
+    jobs: BTreeMap<String, Vec<Job>>,
+    stats: RestoreStats,
+    dir_meta: Vec<(PathBuf, Entry)>,
+}
+
+impl Restorer<'_> {
+    fn visit_dir(&mut self, reader: &mut TreeReader, r: &NodeRef, dir: &Path) -> Result<()> {
+        fs::create_dir_all(dir)?;
+        let node: Node = reader.read(r)?;
+        for e in node.entries {
+            check_name(&e.name)?;
+            let path = dir.join(&e.name);
+            match e.kind {
+                Kind::File => self.add_file(path, e)?,
+                Kind::Dir => {
+                    let sub = e.subtree.clone().context("folder entry has no node")?;
+                    self.visit_dir(reader, &sub, &path)?;
+                    self.stats.dirs += 1;
+                    self.dir_meta.push((path, e));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn add_file(&mut self, path: PathBuf, e: Entry) -> Result<()> {
+        let new_block = e.extents.first().is_some_and(|x| !self.jobs.contains_key(&x.block));
+        if self.batch.len() >= 4 * BATCH_FILES || (self.batch.len() >= BATCH_FILES && new_block) {
+            self.flush()?;
+        }
+        File::create(&path)?.set_len(e.size)?;
+        let (fi, mut file_offset) = (self.batch.len(), 0);
+        for x in &e.extents {
+            self.jobs.entry(x.block.clone()).or_default().push(Job {
+                offset: x.offset,
+                len: x.len,
+                file: fi,
+                file_offset,
+            });
+            file_offset += x.len;
+        }
+        self.batch.push((path, e));
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        for (block, mut jobs) in std::mem::take(&mut self.jobs) {
+            jobs.sort_by_key(|j| (j.offset, j.file));
+            let mut d = Dispatcher { jobs, files: &self.batch, pos: 0, first: 0, open: HashMap::new() };
+            self.store.get_block(self.key, &parse_block_id(&block)?, &mut d)?;
+            d.finish(&block)?;
+            self.stats.block_decodes += 1;
+        }
+        for (path, e) in self.batch.drain(..) {
+            set_metadata(&path, &e)?;
+            self.stats.files += 1;
+            self.stats.bytes += e.size;
+            match hash_file(&path) {
+                Ok(h) if h.to_hex().as_str() == e.hash => self.stats.verified += 1,
+                Ok(_) => self.stats.failed.push(format!("{}: content doesn't match backup", path.display())),
+                Err(err) => self.stats.failed.push(format!("{}: {err}", path.display())),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Refuses names that could escape the restore folder.
+fn check_name(name: &str) -> Result<()> {
+    let mut parts = Path::new(name).components();
+    let ok = matches!(parts.next(), Some(Component::Normal(_)))
+        && parts.next().is_none()
+        && !name.contains(['/', '\\', '\0']);
+    if !ok {
+        bail!("refusing unsafe name in snapshot: {name:?}");
+    }
+    Ok(())
+}
+
+fn set_metadata(path: &Path, e: &Entry) -> io::Result<()> {
+    let mtime = if e.mtime_secs >= 0 {
+        UNIX_EPOCH + Duration::new(e.mtime_secs as u64, e.mtime_nanos)
+    } else {
+        UNIX_EPOCH - Duration::new(e.mtime_secs.unsigned_abs(), e.mtime_nanos)
+    };
+    File::open(path)?
+        .set_modified(mtime)
+        .or_else(|_| OpenOptions::new().write(true).open(path)?.set_modified(mtime))?;
     #[cfg(unix)]
-    if let Some(mode) = f.mode {
+    if let Some(mode) = e.mode {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
     }
@@ -133,10 +220,10 @@ impl Job {
 }
 
 /// Receives a block's plaintext in order and writes each byte range to the
-/// file(s) it belongs to. Ranges no selected file needs are skipped.
+/// file(s) it belongs to. Ranges no file in the batch needs are skipped.
 struct Dispatcher<'a> {
     jobs: Vec<Job>,
-    paths: &'a [PathBuf],
+    files: &'a [(PathBuf, Entry)],
     pos: u64,
     first: usize,
     open: HashMap<usize, File>,
@@ -170,7 +257,7 @@ impl Write for Dispatcher<'_> {
                 let file = match self.open.get_mut(&job.file) {
                     Some(f) => f,
                     None => {
-                        let f = OpenOptions::new().write(true).open(&self.paths[job.file])?;
+                        let f = OpenOptions::new().write(true).open(&self.files[job.file].0)?;
                         self.open.entry(job.file).or_insert(f)
                     }
                 };

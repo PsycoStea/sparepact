@@ -18,7 +18,7 @@ pub mod piece;
 pub mod suite;
 
 pub use decode::{DecodeReport, decode_block};
-pub use encode::{BlockInfo, EncodeOptions, encode_block};
+pub use encode::{BlockInfo, BlockWriter, EncodeOptions, encode_block};
 pub use error::Error;
 pub use keys::MasterKey;
 

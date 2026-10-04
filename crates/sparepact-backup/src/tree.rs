@@ -1,0 +1,208 @@
+//! The snapshot tree (manifest format 2).
+//!
+//! Every folder is one [`Node`] listing its files (with the extents holding
+//! their bytes) and subfolders (each a [`NodeRef`] to its own node). A
+//! `NodeRef` carries the BLAKE3 of the node's bytes, making the tree a
+//! Merkle tree: an unchanged folder produces an identical node, so the next
+//! snapshot just reuses the old `NodeRef` and nothing below it is rewritten.
+//!
+//! Nodes are small, so many are packed into each *tree block* rather than
+//! each getting 16 pieces of its own. Like data blocks, tree blocks are
+//! compressed and encrypted: donors never see names.
+
+use std::{collections::VecDeque, rc::Rc};
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use sparepact_core::{EncodeOptions, MasterKey};
+
+use crate::store::{BlockSink, BlockStore, parse_block_id};
+
+pub const TREE_FORMAT: u32 = 2;
+
+/// Where a node is stored, and its fingerprint.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NodeRef {
+    /// Tree block ID (hex).
+    pub block: String,
+    pub offset: u64,
+    pub len: u64,
+    /// BLAKE3 of the node's serialized bytes (hex).
+    pub hash: String,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    File,
+    Dir,
+}
+
+/// A run of a file's bytes inside a data block's plaintext.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Extent {
+    /// Data block ID (hex).
+    pub block: String,
+    pub offset: u64,
+    pub len: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Entry {
+    pub name: String,
+    pub kind: Kind,
+    pub mtime_secs: i64,
+    pub mtime_nanos: u32,
+    /// Unix permission bits, where the platform has them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<u32>,
+    /// Files: size in bytes.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub size: u64,
+    /// Files: BLAKE3 of the content (hex).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hash: String,
+    /// Files: where the bytes are, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extents: Vec<Extent>,
+    /// Folders: their node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtree: Option<NodeRef>,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+/// One folder. Entries are sorted by name.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Node {
+    pub entries: Vec<Entry>,
+}
+
+/// The top of a snapshot, stored like a node; the plaintext snapshot ref
+/// only says where it is.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SnapshotHeader {
+    pub format: u32,
+    pub id: String,
+    /// Unix seconds.
+    pub created: i64,
+    /// The folder that was backed up, as named on the backing-up device.
+    pub source: String,
+    pub parent: Option<String>,
+    pub root: NodeRef,
+    pub files: u64,
+    pub dirs: u64,
+    pub bytes: u64,
+    /// Entries not backed up, with the reason.
+    pub skipped: Vec<String>,
+}
+
+/// Appends nodes to tree blocks of roughly `cap` bytes.
+pub struct TreeWriter<'s> {
+    store: &'s dyn BlockStore,
+    key: &'s MasterKey,
+    opts: EncodeOptions,
+    cap: u64,
+    sink: Option<Box<dyn BlockSink + 's>>,
+    pub bytes_written: u64,
+    pub blocks_written: usize,
+}
+
+impl<'s> TreeWriter<'s> {
+    pub fn new(store: &'s dyn BlockStore, key: &'s MasterKey, opts: EncodeOptions, cap: u64) -> Self {
+        Self { store, key, opts, cap, sink: None, bytes_written: 0, blocks_written: 0 }
+    }
+
+    pub fn write<T: Serialize>(&mut self, value: &T) -> Result<NodeRef> {
+        let bytes = serde_json::to_vec(value)?;
+        let hash = blake3::hash(&bytes).to_hex().to_string();
+        self.write_bytes(&bytes, hash)
+    }
+
+    pub(crate) fn write_bytes(&mut self, bytes: &[u8], hash: String) -> Result<NodeRef> {
+        if self.sink.is_none() {
+            self.sink = Some(self.store.begin_block(self.key, &self.opts)?);
+        }
+        let sink = self.sink.as_mut().unwrap();
+        let offset = sink.plain_len();
+        sink.write_all(bytes)?;
+        let r = NodeRef { block: hex::encode(sink.block_id()), offset, len: bytes.len() as u64, hash };
+        self.bytes_written += r.len;
+        if sink.plain_len() >= self.cap {
+            self.flush()?;
+        }
+        Ok(r)
+    }
+
+    pub fn flush(&mut self) -> Result<()> {
+        if let Some(sink) = self.sink.take() {
+            sink.finish()?;
+            self.blocks_written += 1;
+        }
+        Ok(())
+    }
+}
+
+/// Reads nodes, keeping the few most recently used tree blocks decoded.
+/// Every node is checked against the hash in its `NodeRef`.
+pub struct TreeReader<'s> {
+    store: &'s dyn BlockStore,
+    key: &'s MasterKey,
+    cache: VecDeque<(String, Rc<Vec<u8>>)>,
+    cache_blocks: usize,
+    pub blocks_decoded: usize,
+}
+
+impl<'s> TreeReader<'s> {
+    pub fn new(store: &'s dyn BlockStore, key: &'s MasterKey) -> Self {
+        Self { store, key, cache: VecDeque::new(), cache_blocks: 4, blocks_decoded: 0 }
+    }
+
+    pub fn read<T: DeserializeOwned>(&mut self, r: &NodeRef) -> Result<T> {
+        let block = self.block(&r.block)?;
+        let start = usize::try_from(r.offset)?;
+        let end = start.checked_add(usize::try_from(r.len)?).context("node range overflows")?;
+        let Some(bytes) = block.get(start..end) else {
+            bail!("node at {}+{} is outside tree block {}", r.offset, r.len, r.block);
+        };
+        if blake3::hash(bytes).to_hex().as_str() != r.hash {
+            bail!("tree node in block {} doesn't match its fingerprint", r.block);
+        }
+        serde_json::from_slice(bytes).context("tree node is not valid JSON")
+    }
+
+    fn block(&mut self, id: &str) -> Result<Rc<Vec<u8>>> {
+        if let Some(pos) = self.cache.iter().position(|(b, _)| b == id) {
+            let hit = self.cache.remove(pos).unwrap();
+            let data = hit.1.clone();
+            self.cache.push_front(hit);
+            return Ok(data);
+        }
+        let mut buf = Vec::new();
+        self.store.get_block(self.key, &parse_block_id(id)?, &mut buf)?;
+        self.blocks_decoded += 1;
+        let data = Rc::new(buf);
+        self.cache.push_front((id.to_string(), data.clone()));
+        self.cache.truncate(self.cache_blocks);
+        Ok(data)
+    }
+}
+
+/// Visits every entry of the tree under `root`, depth first in name order,
+/// with its `/`-separated path.
+pub fn walk(reader: &mut TreeReader, root: &NodeRef, f: &mut dyn FnMut(&str, &Entry)) -> Result<()> {
+    fn go(reader: &mut TreeReader, r: &NodeRef, prefix: &str, f: &mut dyn FnMut(&str, &Entry)) -> Result<()> {
+        let node: Node = reader.read(r)?;
+        for e in &node.entries {
+            let path = if prefix.is_empty() { e.name.clone() } else { format!("{prefix}/{}", e.name) };
+            f(&path, e);
+            if let Some(sub) = &e.subtree {
+                go(reader, sub, &path, f)?;
+            }
+        }
+        Ok(())
+    }
+    go(reader, root, "", f)
+}

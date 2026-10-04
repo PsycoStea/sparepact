@@ -6,7 +6,7 @@
 //! ```
 //!
 //! In the real network the snapshot list lives with the coordinator; it only
-//! ever sees these refs, never a manifest's contents.
+//! ever sees these refs, never what's inside a snapshot.
 
 use std::{
     fs,
@@ -15,24 +15,24 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use sparepact_core::{EncodeOptions, MasterKey};
+use sparepact_core::MasterKey;
 
 use crate::{
-    manifest::{MANIFEST_FORMAT, Manifest},
-    store::{BlockStore, LocalStore, parse_block_id},
+    store::LocalStore,
+    tree::{NodeRef, SnapshotHeader, TREE_FORMAT, TreeReader},
 };
 
 const SOURCE_TAG_CONTEXT: &str = "sparepact 2026-10-04 source tag v1";
 
 /// The plaintext record of a snapshot. Deliberately reveals nothing about
-/// the files: just when, which block holds the encrypted manifest, and a keyed
-/// tag that groups snapshots of the same folder without revealing its path.
+/// the files: just when, where its encrypted header is, and a keyed tag that
+/// groups snapshots of the same folder without revealing its path.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SnapshotRef {
     pub id: String,
     pub created: i64,
     pub source_tag: String,
-    pub manifest_block: String,
+    pub header: NodeRef,
 }
 
 pub struct Repo {
@@ -85,30 +85,23 @@ impl Repo {
         }
     }
 
-    pub fn load_manifest(&self, key: &MasterKey, r: &SnapshotRef) -> Result<Manifest> {
-        let mut json = Vec::new();
-        self.store.get_block(key, &parse_block_id(&r.manifest_block)?, &mut json)?;
-        let m: Manifest = serde_json::from_slice(&json).context("manifest is not valid JSON")?;
-        if m.format != MANIFEST_FORMAT {
-            bail!("unsupported manifest format {}", m.format);
+    pub fn load_header(&self, key: &MasterKey, r: &SnapshotRef) -> Result<SnapshotHeader> {
+        let h: SnapshotHeader = TreeReader::new(&self.store, key).read(&r.header)?;
+        if h.format != TREE_FORMAT {
+            bail!("unsupported snapshot format {}", h.format);
         }
-        Ok(m)
+        if h.id != r.id {
+            bail!("snapshot header {} doesn't belong to snapshot {}", h.id, r.id);
+        }
+        Ok(h)
     }
 
-    pub fn save_snapshot(&self, key: &MasterKey, m: &Manifest, source_tag: String) -> Result<SnapshotRef> {
-        let json = serde_json::to_vec(m)?;
-        let info = self.store.put_block(key, &mut &json[..], &EncodeOptions::default())?;
-        let r = SnapshotRef {
-            id: m.id.clone(),
-            created: m.created,
-            source_tag,
-            manifest_block: hex::encode(info.block_id),
-        };
-        let path = self.ref_path(&r);
+    pub(crate) fn save_ref(&self, r: &SnapshotRef) -> Result<()> {
+        let path = self.ref_path(r);
         let tmp = path.with_extension("tmp");
-        fs::write(&tmp, serde_json::to_vec_pretty(&r)?)?;
+        fs::write(&tmp, serde_json::to_vec_pretty(r)?)?;
         fs::rename(tmp, path)?;
-        Ok(r)
+        Ok(())
     }
 
     pub fn delete_snapshot(&self, r: &SnapshotRef) -> Result<()> {

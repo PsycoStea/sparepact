@@ -6,6 +6,7 @@ use sparepact_core::MasterKey;
 use crate::{
     repo::{Repo, SnapshotRef},
     store::BlockStore,
+    tree::{Kind, Node, NodeRef, TreeReader},
 };
 
 #[derive(Clone, Debug, Default)]
@@ -14,6 +15,8 @@ pub struct PruneStats {
     pub snapshots_removed: usize,
     pub blocks_kept: usize,
     pub blocks_removed: usize,
+    /// Folder nodes read (folders shared between snapshots are read once).
+    pub nodes_visited: usize,
 }
 
 /// Applies retention (DESIGN.md §3: deleted files stay restorable for
@@ -26,8 +29,8 @@ pub struct PruneStats {
 /// from creation would expire a deleted file immediately whenever backups
 /// were more than `keep_secs` apart, e.g. after a machine was off for weeks.)
 ///
-/// Every kept manifest is read before anything is deleted. Must not run at
-/// the same time as a backup into the same repository.
+/// Every kept snapshot's tree is read before anything is deleted. Must not
+/// run at the same time as a backup into the same repository.
 pub fn prune(repo: &Repo, key: &MasterKey, keep_secs: i64, now: i64) -> Result<PruneStats> {
     let snaps = repo.snapshots()?; // oldest first
     let mut by_folder: HashMap<&str, Vec<&SnapshotRef>> = HashMap::new();
@@ -44,24 +47,53 @@ pub fn prune(repo: &Repo, key: &MasterKey, keep_secs: i64, now: i64) -> Result<P
         }
     }
 
+    let store: &dyn BlockStore = repo.store();
+    let mut reader = TreeReader::new(store, key);
     let mut live: HashSet<String> = HashSet::new();
+    let mut visited: HashSet<String> = HashSet::new();
     for s in &keep {
-        live.insert(s.manifest_block.clone());
-        live.extend(repo.load_manifest(key, s)?.blocks());
+        live.insert(s.header.block.clone());
+        let h = repo.load_header(key, s)?;
+        mark_live(&mut reader, &h.root, &mut live, &mut visited)?;
     }
 
-    let mut stats = PruneStats { snapshots_kept: keep.len(), ..Default::default() };
+    let mut stats = PruneStats { snapshots_kept: keep.len(), nodes_visited: visited.len(), ..Default::default() };
     for s in remove {
         repo.delete_snapshot(s)?;
         stats.snapshots_removed += 1;
     }
-    for id in repo.store().list_blocks()? {
+    for id in store.list_blocks()? {
         if live.contains(&hex::encode(id)) {
             stats.blocks_kept += 1;
         } else {
-            repo.store().delete_block(&id)?;
+            store.delete_block(&id)?;
             stats.blocks_removed += 1;
         }
     }
     Ok(stats)
+}
+
+/// Adds every tree and data block reachable from `root` to `live`. A folder
+/// already visited (via another snapshot) is skipped with everything below it.
+fn mark_live(
+    reader: &mut TreeReader,
+    root: &NodeRef,
+    live: &mut HashSet<String>,
+    visited: &mut HashSet<String>,
+) -> Result<()> {
+    let mut stack = vec![root.clone()];
+    while let Some(r) = stack.pop() {
+        if !visited.insert(r.hash.clone()) {
+            continue;
+        }
+        live.insert(r.block.clone());
+        let node: Node = reader.read(&r)?;
+        for e in node.entries {
+            match e.kind {
+                Kind::File => live.extend(e.extents.into_iter().map(|x| x.block)),
+                Kind::Dir => stack.extend(e.subtree),
+            }
+        }
+    }
+    Ok(())
 }

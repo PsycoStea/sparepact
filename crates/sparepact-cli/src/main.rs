@@ -25,7 +25,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use sparepact_backup::{BackupOptions, DEFAULT_RETENTION_SECS, Repo, backup, prune, restore};
+use sparepact_backup::{BackupOptions, DEFAULT_RETENTION_SECS, Kind, Repo, TreeReader, backup, prune, restore, walk};
 use sparepact_core::{
     EncodeOptions, MasterKey, decode_block, encode_block,
     suite::{DEFAULT_BLOCK_LEN, PARITY_SHARDS, TOTAL_SHARDS},
@@ -119,26 +119,31 @@ fn main() -> Result<()> {
             let key = load_or_create_key(&key)?;
             let repo = Repo::open(repo)?;
             let t = Instant::now();
-            let (r, m, s) = backup(&repo, &key, &folder, &BackupOptions::default(), now())?;
+            let (r, h, s) = backup(&repo, &key, &folder, &BackupOptions::default(), now())?;
             let secs = t.elapsed().as_secs_f64();
             for w in &s.warnings {
                 println!("warning: {w}");
             }
             if s.new_snapshot {
-                println!("snapshot {} of {} in {secs:.2}s", r.id, m.source);
+                println!("snapshot {} of {} in {secs:.2}s", r.id, h.source);
             } else {
-                println!("no changes since snapshot {} of {} (checked in {secs:.2}s)", r.id, m.source);
+                println!("no changes since snapshot {} of {} (checked in {secs:.2}s)", r.id, h.source);
             }
-            println!("  {} files ({:.1} MB), {} folders, {} skipped", s.files, mb(m.total_bytes()), s.dirs, s.skipped);
+            println!("  {} files ({:.1} MB), {} folders, {} skipped", s.files, mb(s.bytes), s.dirs, s.skipped);
             println!(
-                "  {} unchanged, {} deduplicated, {} packed ({:.1} MB into {} new block(s))",
+                "  {} unchanged, {} deduplicated, {} packed ({:.1} MB into {} new data block(s))",
                 s.unchanged,
                 s.deduplicated,
                 s.packed_files,
                 mb(s.packed_bytes),
-                s.new_blocks
+                s.new_data_blocks
             );
-            for why in &m.skipped {
+            println!(
+                "  folders: {} reused unchanged, {:.1} KB of folder index written",
+                s.dirs_reused,
+                s.tree_bytes_written as f64 / 1e3
+            );
+            for why in &h.skipped {
                 println!("  skipped {why}");
             }
         }
@@ -149,25 +154,33 @@ fn main() -> Result<()> {
         }
         Cmd::Ls { snapshot, repo, key } => {
             let (key, repo) = (load_key(&key)?, Repo::open(repo)?);
-            let m = repo.load_manifest(&key, &repo.find(&snapshot)?)?;
-            println!("snapshot {} of {} ({} files, {:.1} MB)", m.id, m.source, m.files.len(), mb(m.total_bytes()));
-            for f in &m.files {
-                println!("{:>12}  {}", f.size, f.path);
-            }
+            let h = repo.load_header(&key, &repo.find(&snapshot)?)?;
+            println!(
+                "snapshot {} of {} ({} files, {} folders, {:.1} MB)",
+                h.id,
+                h.source,
+                h.files,
+                h.dirs,
+                mb(h.bytes)
+            );
+            walk(&mut TreeReader::new(repo.store(), &key), &h.root, &mut |path, e| match e.kind {
+                Kind::File => println!("{:>12}  {path}", e.size),
+                Kind::Dir => println!("{:>12}  {path}/", ""),
+            })?;
         }
         Cmd::Restore { snapshot, repo, key, to, path } => {
             let (key, repo) = (load_key(&key)?, Repo::open(repo)?);
-            let m = repo.load_manifest(&key, &repo.find(&snapshot)?)?;
+            let h = repo.load_header(&key, &repo.find(&snapshot)?)?;
             let t = Instant::now();
-            let s = restore(&repo, &key, &m, &to, path.as_deref())?;
+            let s = restore(&repo, &key, &h, &to, path.as_deref())?;
             println!(
-                "restored {} files ({:.1} MB) and {} folders to {} in {:.2}s from {} block(s)",
+                "restored {} files ({:.1} MB) and {} folders to {} in {:.2}s ({} block decode(s))",
                 s.files,
                 mb(s.bytes),
                 s.dirs,
                 to.display(),
                 t.elapsed().as_secs_f64(),
-                s.blocks_read
+                s.block_decodes
             );
             println!("  verified {} of {} files", s.verified, s.files);
             for f in &s.failed {
@@ -181,8 +194,8 @@ fn main() -> Result<()> {
             let (key, repo) = (load_key(&key)?, Repo::open(repo)?);
             let p = prune(&repo, &key, keep_days * 86_400, now())?;
             println!(
-                "snapshots: kept {}, removed {} | blocks: kept {}, removed {}",
-                p.snapshots_kept, p.snapshots_removed, p.blocks_kept, p.blocks_removed
+                "snapshots: kept {}, removed {} | blocks: kept {}, removed {} | {} folder nodes checked",
+                p.snapshots_kept, p.snapshots_removed, p.blocks_kept, p.blocks_removed, p.nodes_visited
             );
         }
         Cmd::Split { file, out, key, block_mb } => {

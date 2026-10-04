@@ -11,12 +11,12 @@ A decentralised, **storage-only** backup network. No file sharing, no tokens, no
 | Path | What it is |
 |---|---|
 | [crates/sparepact-core/](crates/sparepact-core/) | **Block pipeline library**: zstd → XChaCha20-Poly1305 (STREAM) → Reed-Solomon 10+6 → 16 pieces with self-verifying footers, and back. Streams end to end (~20 MB peak RAM for 64 MB blocks) |
-| [crates/sparepact-backup/](crates/sparepact-backup/) | **Folder snapshots**: encrypted manifests, packing many files into shared blocks, incremental runs, deduplication, 14-day retention/prune, verified restore |
+| [crates/sparepact-backup/](crates/sparepact-backup/) | **Folder snapshots**: an encrypted Merkle tree of folder nodes (unchanged folders reused), packing many files into shared blocks, incremental runs, deduplication, 14-day retention/prune, batched verified restore. 200k files back up in ~21 MB RAM |
 | [crates/sparepact-cli/](crates/sparepact-cli/) | `sparepact` developer CLI: `backup`, `snapshots`, `ls`, `restore`, `prune`, plus single-file `split`, `join`, `bench` |
 | [spike/](spike/) | Throwaway prototypes that proved networking, erasure coding and storage checks |
 
 ```sh
-cargo test --release --workspace           # 25 tests, including all 8008 piece-loss patterns
+cargo test --release --workspace           # 30 tests, including all 8008 piece-loss patterns
 cargo build --release
 
 # Back up a folder into a local repository (stands in for the network)

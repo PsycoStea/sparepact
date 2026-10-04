@@ -51,50 +51,90 @@ pub fn encode_block<R: Read, W: Write>(
     sinks: Vec<W>,
     opts: &EncodeOptions,
 ) -> Result<(BlockInfo, Vec<W>)> {
-    if sinks.len() != TOTAL_SHARDS {
-        return Err(Error::Options(format!("need {TOTAL_SHARDS} sinks, got {}", sinks.len())));
+    let mut writer = BlockWriter::new(master, sinks, opts)?;
+    io::copy(input, &mut writer).map_err(from_io)?;
+    writer.finish()
+}
+
+/// Push-style block encoder: write plaintext into it in as many calls as
+/// convenient, then [`finish`](BlockWriter::finish). The block's ID is chosen
+/// up front, so callers can record where data will live before the block is
+/// complete.
+pub struct BlockWriter<W: Write> {
+    zstd: zstd::stream::write::Encoder<'static, Sealer<Striper<W>>>,
+    block_id: [u8; 16],
+    nonce_prefix: [u8; NONCE_PREFIX_LEN],
+    stripe_len: u32,
+    plain_len: u64,
+}
+
+impl<W: Write> BlockWriter<W> {
+    pub fn new(master: &MasterKey, sinks: Vec<W>, opts: &EncodeOptions) -> Result<Self> {
+        if sinks.len() != TOTAL_SHARDS {
+            return Err(Error::Options(format!("need {TOTAL_SHARDS} sinks, got {}", sinks.len())));
+        }
+        if opts.stripe_len == 0 || opts.stripe_len % 2 != 0 {
+            return Err(Error::Options("stripe_len must be even and non-zero".into()));
+        }
+        let block_id: [u8; 16] = random_bytes();
+        let nonce_prefix: [u8; NONCE_PREFIX_LEN] = random_bytes();
+        let cipher = XChaCha20Poly1305::new(&master.block_key(&block_id));
+        let striper = Striper::new(sinks, opts.stripe_len as usize);
+        let sealer = Sealer::new(cipher, &nonce_prefix, aad(&block_id), striper);
+        let zstd = zstd::stream::write::Encoder::new(sealer, opts.zstd_level)?;
+        Ok(Self { zstd, block_id, nonce_prefix, stripe_len: opts.stripe_len, plain_len: 0 })
     }
-    if opts.stripe_len == 0 || opts.stripe_len % 2 != 0 {
-        return Err(Error::Options("stripe_len must be even and non-zero".into()));
+
+    pub fn block_id(&self) -> [u8; 16] {
+        self.block_id
     }
 
-    let block_id: [u8; 16] = random_bytes();
-    let nonce_prefix: [u8; NONCE_PREFIX_LEN] = random_bytes();
-    let cipher = XChaCha20Poly1305::new(&master.block_key(&block_id));
+    /// Plaintext bytes written so far: the offset the next write lands at.
+    pub fn plain_len(&self) -> u64 {
+        self.plain_len
+    }
 
-    let striper = Striper::new(sinks, opts.stripe_len as usize);
-    let sealer = Sealer::new(cipher, &nonce_prefix, aad(&block_id), striper);
-    let mut zstd = zstd::stream::write::Encoder::new(sealer, opts.zstd_level)?;
-
-    let plain_len = io::copy(input, &mut zstd).map_err(from_io)?;
-    let (striper, sealed_len) = zstd.finish()?.finish()?;
-    let (mut sinks, hashes, payload_len) = striper.finish()?;
-
-    for (i, sink) in sinks.iter_mut().enumerate() {
-        let footer = Footer {
-            suite: SUITE_V1,
-            index: i as u8,
-            data_shards: DATA_SHARDS as u8,
-            parity_shards: PARITY_SHARDS as u8,
-            stripe_len: opts.stripe_len,
-            block_id,
-            nonce_prefix,
+    pub fn finish(self) -> Result<(BlockInfo, Vec<W>)> {
+        let (striper, sealed_len) = self.zstd.finish()?.finish()?;
+        let (mut sinks, hashes, payload_len) = striper.finish()?;
+        for (i, sink) in sinks.iter_mut().enumerate() {
+            let footer = Footer {
+                suite: SUITE_V1,
+                index: i as u8,
+                data_shards: DATA_SHARDS as u8,
+                parity_shards: PARITY_SHARDS as u8,
+                stripe_len: self.stripe_len,
+                block_id: self.block_id,
+                nonce_prefix: self.nonce_prefix,
+                sealed_len,
+                payload_len,
+                payload_hash: hashes[i],
+            };
+            sink.write_all(&footer.to_bytes())?;
+            sink.flush()?;
+        }
+        let info = BlockInfo {
+            block_id: self.block_id,
+            plain_len: self.plain_len,
             sealed_len,
-            payload_len,
-            payload_hash: hashes[i],
+            piece_len: payload_len + crate::piece::FOOTER_LEN as u64,
+            piece_hashes: hashes,
         };
-        sink.write_all(&footer.to_bytes())?;
-        sink.flush()?;
+        Ok((info, sinks))
+    }
+}
+
+impl<W: Write> Write for BlockWriter<W> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let n = self.zstd.write(data)?;
+        self.plain_len += n as u64;
+        Ok(n)
     }
 
-    let info = BlockInfo {
-        block_id,
-        plain_len,
-        sealed_len,
-        piece_len: payload_len + crate::piece::FOOTER_LEN as u64,
-        piece_hashes: hashes,
-    };
-    Ok((info, sinks))
+    fn flush(&mut self) -> io::Result<()> {
+        // Nothing is final until `finish`.
+        Ok(())
+    }
 }
 
 /// Associated data bound into every segment: suite + block ID. Pieces or
