@@ -41,6 +41,11 @@ pub struct BackupStats {
     pub packed_files: usize,
     pub packed_bytes: u64,
     pub new_blocks: usize,
+    /// False when nothing changed since the parent snapshot: no new snapshot
+    /// is written and the parent's ref and manifest are returned.
+    pub new_snapshot: bool,
+    /// Problems that didn't stop the backup (e.g. an unreadable parent snapshot).
+    pub warnings: Vec<String>,
 }
 
 enum Plan {
@@ -68,7 +73,19 @@ pub fn backup(
     let tag = source_tag(key, &source_str);
 
     let parent_ref = repo.snapshots()?.into_iter().rfind(|r| r.source_tag == tag);
-    let parent = parent_ref.as_ref().map(|r| repo.load_manifest(key, r)).transpose()?;
+    let mut warnings = Vec::new();
+    // An unreadable parent (e.g. its manifest's pieces were lost) must never
+    // block backups: fall back to a full backup without it.
+    let (parent_ref, parent) = match parent_ref {
+        Some(r) => match repo.load_manifest(key, &r) {
+            Ok(m) => (Some(r), Some(m)),
+            Err(e) => {
+                warnings.push(format!("previous snapshot {} unreadable ({e:#}); doing a full backup", r.id));
+                (None, None)
+            }
+        },
+        None => (None, None),
+    };
     let parent_files: &[FileEntry] = parent.as_ref().map_or(&[], |m| &m.files);
     let by_path: HashMap<&str, &FileEntry> = parent_files.iter().map(|f| (f.path.as_str(), f)).collect();
     let known: HashMap<&str, (u64, &[Extent])> =
@@ -78,7 +95,7 @@ pub fn backup(
     let scanned = scan(&source);
     let files = &scanned.files;
     let mut skipped = scanned.skipped.clone();
-    let mut stats = BackupStats::default();
+    let mut stats = BackupStats { warnings, ..Default::default() };
     let mut entries: Vec<FileEntry> = files.iter().map(entry_for).collect();
     let mut plans = Vec::with_capacity(files.len());
 
@@ -204,6 +221,16 @@ pub fn backup(
     stats.dirs = scanned.dirs.len();
     stats.skipped = skipped.len();
 
+    // Nothing changed: don't store another full file listing.
+    if let (Some(pr), Some(pm)) = (&parent_ref, &parent)
+        && stats.new_blocks == 0
+        && pm.files == files_out
+        && pm.dirs == scanned.dirs
+        && pm.skipped == skipped
+    {
+        return Ok((pr.clone(), pm.clone(), stats));
+    }
+
     let manifest = Manifest {
         format: MANIFEST_FORMAT,
         id: hex::encode(random_bytes::<8>()),
@@ -215,6 +242,7 @@ pub fn backup(
         skipped,
     };
     let r = repo.save_snapshot(key, &manifest, tag)?;
+    stats.new_snapshot = true;
     Ok((r, manifest, stats))
 }
 

@@ -121,7 +121,14 @@ fn main() -> Result<()> {
             let t = Instant::now();
             let (r, m, s) = backup(&repo, &key, &folder, &BackupOptions::default(), now())?;
             let secs = t.elapsed().as_secs_f64();
-            println!("snapshot {} of {} in {secs:.2}s", r.id, m.source);
+            for w in &s.warnings {
+                println!("warning: {w}");
+            }
+            if s.new_snapshot {
+                println!("snapshot {} of {} in {secs:.2}s", r.id, m.source);
+            } else {
+                println!("no changes since snapshot {} of {} (checked in {secs:.2}s)", r.id, m.source);
+            }
             println!("  {} files ({:.1} MB), {} folders, {} skipped", s.files, mb(m.total_bytes()), s.dirs, s.skipped);
             println!(
                 "  {} unchanged, {} deduplicated, {} packed ({:.1} MB into {} new block(s))",

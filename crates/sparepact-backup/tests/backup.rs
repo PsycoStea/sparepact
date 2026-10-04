@@ -105,14 +105,64 @@ fn full_backup_and_restore_roundtrip() {
 }
 
 #[test]
-fn unchanged_second_run_stores_no_new_data() {
+fn unchanged_second_run_stores_nothing_at_all() {
     let e = env();
-    backup(&e.repo, &e.key, &e.src, &opts(), T0).unwrap();
-    let (_, m, stats) = backup(&e.repo, &e.key, &e.src, &opts(), T0 + 60).unwrap();
-    assert_eq!(stats.unchanged, 106);
-    assert_eq!(stats.new_blocks, 0);
-    assert_eq!(stats.packed_bytes, 0);
-    assert!(m.parent.is_some());
+    let (r1, _, s1) = backup(&e.repo, &e.key, &e.src, &opts(), T0).unwrap();
+    assert!(s1.new_snapshot);
+    let blocks = e.repo.store().list_blocks().unwrap().len();
+
+    let (r2, _, s2) = backup(&e.repo, &e.key, &e.src, &opts(), T0 + 60).unwrap();
+    assert_eq!(s2.unchanged, 106);
+    assert_eq!((s2.new_blocks, s2.packed_bytes), (0, 0));
+    assert!(!s2.new_snapshot, "an unchanged folder must not get another manifest");
+    assert_eq!(r2, r1);
+    assert_eq!(e.repo.snapshots().unwrap().len(), 1);
+    assert_eq!(e.repo.store().list_blocks().unwrap().len(), blocks, "no manifest block either");
+}
+
+#[test]
+fn deleted_file_survives_14_days_even_when_backups_are_far_apart() {
+    let e = env();
+    let day = 86_400;
+    // Day 0: backed up. Then the machine is off for weeks; on day 20 the
+    // next backup sees big.bin deleted.
+    let (r1, _, _) = backup(&e.repo, &e.key, &e.src, &opts(), T0).unwrap();
+    let original = fs::read(e.src.join("photos/big.bin")).unwrap();
+    fs::remove_file(e.src.join("photos/big.bin")).unwrap();
+    backup(&e.repo, &e.key, &e.src, &opts(), T0 + 20 * day).unwrap();
+
+    // Half a day later the first snapshot is 20 days old, but it was only
+    // replaced half a day ago: it must still be there.
+    let p = prune(&e.repo, &e.key, DEFAULT_RETENTION_SECS, T0 + 20 * day + day / 2).unwrap();
+    assert_eq!(p.snapshots_removed, 0);
+    let m1 = e.repo.load_manifest(&e.key, &r1).unwrap();
+    restore(&e.repo, &e.key, &m1, &e.out, Some("photos/big.bin")).unwrap();
+    assert_eq!(fs::read(e.out.join("photos/big.bin")).unwrap(), original);
+
+    // 14 days after it was replaced, it goes.
+    let p = prune(&e.repo, &e.key, DEFAULT_RETENTION_SECS, T0 + 34 * day + day / 2).unwrap();
+    assert_eq!(p.snapshots_removed, 1);
+}
+
+#[test]
+fn unreadable_previous_snapshot_falls_back_to_a_full_backup() {
+    let e = env();
+    let (r1, _, _) = backup(&e.repo, &e.key, &e.src, &opts(), T0).unwrap();
+    // Lose 7 of the manifest's 16 pieces: more than can be rebuilt.
+    let dir = e.repo.store().block_dir(&sparepact_backup::store::parse_block_id(&r1.manifest_block).unwrap());
+    for i in 0..7 {
+        fs::remove_file(dir.join(format!("p{i:02}.piece"))).unwrap();
+    }
+    write(&e.src, "after.txt", b"written after the first backup");
+
+    let (r2, m2, s2) = backup(&e.repo, &e.key, &e.src, &opts(), T0 + 60).unwrap();
+    assert_eq!(s2.warnings.len(), 1, "{:?}", s2.warnings);
+    assert!(s2.warnings[0].contains("unreadable"));
+    assert!(s2.new_snapshot && m2.parent.is_none());
+    assert_eq!(s2.unchanged, 0, "no parent to compare against");
+    let m = e.repo.load_manifest(&e.key, &r2).unwrap();
+    restore(&e.repo, &e.key, &m, &e.out, None).unwrap();
+    assert_eq!(tree(&e.src), tree(&e.out));
 }
 
 #[test]
@@ -163,8 +213,10 @@ fn prune_keeps_recent_snapshots_and_removes_old_data() {
     let p = prune(&e.repo, &e.key, DEFAULT_RETENTION_SECS, T0 + 7 * 86_400).unwrap();
     assert_eq!((p.snapshots_removed, p.blocks_removed), (0, 0));
 
-    // After 15 days the first snapshot expires; big.bin's blocks are freed.
+    // The first snapshot was replaced on day 1, so it expires after day 15.
     let p = prune(&e.repo, &e.key, DEFAULT_RETENTION_SECS, T0 + 15 * 86_400).unwrap();
+    assert_eq!(p.snapshots_removed, 0);
+    let p = prune(&e.repo, &e.key, DEFAULT_RETENTION_SECS, T0 + 16 * 86_400).unwrap();
     assert_eq!(p.snapshots_removed, 1);
     assert!(p.blocks_removed >= 4, "big.bin spans several blocks, removed {}", p.blocks_removed);
     assert_eq!(e.repo.store().list_blocks().unwrap().len(), blocks_before - p.blocks_removed);
