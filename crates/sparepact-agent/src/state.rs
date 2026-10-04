@@ -1,0 +1,207 @@
+//! The agent's state directory (default: the platform's local data dir +
+//! `sparepact`):
+//!
+//! ```text
+//! config.json   coordinator URL, account, device, roles, offered space
+//! device.key    this device's ed25519 key (its identity everywhere)   0600
+//! master.key    the account's master key; backup devices only         0600
+//! pieces/       other people's pieces this device holds (donors)
+//! tmp/          blocks being uploaded or fetched
+//! lock          held while a backup or prune runs
+//! ```
+//!
+//! Keys are never printed or logged. Losing `master.key` (and every copy of
+//! it) means the account's backups can never be decrypted.
+
+use std::{
+    fs::{self, File, OpenOptions},
+    io::Write,
+    path::{Path, PathBuf},
+};
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use sparepact_core::MasterKey;
+use sparepact_protocol::auth::DeviceKey;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Config {
+    pub coordinator: String,
+    pub account_id: String,
+    pub device_id: String,
+    pub name: String,
+    pub can_backup: bool,
+    pub can_donate: bool,
+    /// Space offered to the network, in bytes (donors).
+    pub offered_bytes: u64,
+}
+
+pub struct State {
+    pub dir: PathBuf,
+    pub config: Config,
+}
+
+impl State {
+    pub fn default_dir() -> PathBuf {
+        dirs::data_local_dir().unwrap_or_else(|| PathBuf::from(".")).join("sparepact")
+    }
+
+    /// Creates a fresh state directory. Refuses to overwrite an existing one.
+    pub fn create(dir: &Path, config: Config, device: &DeviceKey, master: Option<&MasterKey>) -> Result<Self> {
+        if dir.join("config.json").exists() {
+            bail!("{} already holds a Sparepact device; use a different --state folder", dir.display());
+        }
+        fs::create_dir_all(dir)?;
+        restrict_dir(dir)?;
+        write_secret(&dir.join("device.key"), &device.to_bytes())?;
+        if let Some(m) = master {
+            write_secret(&dir.join("master.key"), m.as_bytes())?;
+        }
+        let state = Self { dir: dir.to_path_buf(), config };
+        state.save_config()?;
+        Ok(state)
+    }
+
+    pub fn load(dir: &Path) -> Result<Self> {
+        let path = dir.join("config.json");
+        let config = serde_json::from_slice(
+            &fs::read(&path).with_context(|| format!("no Sparepact device in {} (run init or join)", dir.display()))?,
+        )?;
+        Ok(Self { dir: dir.to_path_buf(), config })
+    }
+
+    pub fn save_config(&self) -> Result<()> {
+        let tmp = self.dir.join("config.json.tmp");
+        fs::write(&tmp, serde_json::to_vec_pretty(&self.config)?)?;
+        fs::rename(tmp, self.dir.join("config.json"))?;
+        Ok(())
+    }
+
+    pub fn device_key(&self) -> Result<DeviceKey> {
+        Ok(DeviceKey::from_bytes(read_key(&self.dir.join("device.key"))?))
+    }
+
+    pub fn master_key(&self) -> Result<MasterKey> {
+        let path = self.dir.join("master.key");
+        if !path.exists() {
+            bail!("this device has no master key (it is donate-only, or was joined without --master-key)");
+        }
+        Ok(MasterKey::from_bytes(read_key(&path)?))
+    }
+
+    pub fn master_key_path(&self) -> PathBuf {
+        self.dir.join("master.key")
+    }
+
+    pub fn pieces_dir(&self) -> PathBuf {
+        self.dir.join("pieces")
+    }
+
+    pub fn tmp_dir(&self) -> PathBuf {
+        self.dir.join("tmp")
+    }
+
+    /// Exclusive lock for backup/prune on this device. Removed when dropped.
+    pub fn lock(&self, what: &str) -> Result<Lock> {
+        let path = self.dir.join("lock");
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut f) => {
+                writeln!(f, "{} {what}", std::process::id())?;
+                Ok(Lock { path })
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let holder = fs::read_to_string(&path).unwrap_or_default();
+                bail!("another backup or prune is running ({}). If it isn't, delete {}", holder.trim(), path.display())
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+pub struct Lock {
+    path: PathBuf,
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn read_key(path: &Path) -> Result<[u8; 32]> {
+    let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    bytes.try_into().map_err(|_| anyhow::anyhow!("{} must be exactly 32 bytes", path.display()))
+}
+
+/// Writes a key file readable only by the owner. Never overwrites.
+pub fn write_secret(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f: File = opts.open(path).with_context(|| format!("creating {}", path.display()))?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    Ok(())
+}
+
+fn restrict_dir(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    let _ = dir;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg() -> Config {
+        Config {
+            coordinator: "http://c".into(),
+            account_id: "a".into(),
+            device_id: "d".into(),
+            name: "n".into(),
+            can_backup: true,
+            can_donate: false,
+            offered_bytes: 0,
+        }
+    }
+
+    #[test]
+    fn create_load_and_keys() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("state");
+        let dk = DeviceKey::generate();
+        let mk = MasterKey::generate();
+        State::create(&dir, cfg(), &dk, Some(&mk)).unwrap();
+        let s = State::load(&dir).unwrap();
+        assert_eq!(s.config, cfg());
+        assert_eq!(s.device_key().unwrap().device_id(), dk.device_id());
+        assert_eq!(s.master_key().unwrap().as_bytes(), mk.as_bytes());
+        assert!(State::create(&dir, cfg(), &dk, None).is_err(), "never overwrite a device");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(dir.join("device.key")).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+    }
+
+    #[test]
+    fn donate_only_has_no_master_key_and_lock_is_exclusive() {
+        let t = tempfile::tempdir().unwrap();
+        let s = State::create(t.path(), cfg(), &DeviceKey::generate(), None).unwrap();
+        assert!(s.master_key().is_err());
+        let l = s.lock("backup").unwrap();
+        assert!(s.lock("prune").is_err());
+        drop(l);
+        assert!(s.lock("prune").is_ok());
+    }
+}

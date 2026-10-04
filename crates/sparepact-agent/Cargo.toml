@@ -1,0 +1,33 @@
+[package]
+name = "sparepact-agent"
+description = "Sparepact background service: donates space, backs up and restores over the network"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "sparepact-agent"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+blake3 = "1"
+clap = { version = "4", features = ["derive"] }
+dirs = "6"
+futures = "0.3"
+hex = "0.4"
+iroh = "1.2"
+reqwest = { version = "0.13", default-features = false, features = ["json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sparepact-backup = { path = "../sparepact-backup" }
+sparepact-core = { path = "../sparepact-core" }
+sparepact-protocol = { path = "../sparepact-protocol" }
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+tempfile = "3"
