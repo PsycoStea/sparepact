@@ -42,6 +42,7 @@ use sparepact_protocol::{
 use tokio::runtime::Handle;
 
 use crate::{
+    cache::BlockCache,
     coord::Coordinator,
     endpoint_addr,
     pieces::{PIECE_ALPN, StoreHeader, fetch_piece, store_piece},
@@ -55,6 +56,8 @@ pub struct NetStats {
     pub pieces_down: usize,
     pub bytes_up: u64,
     pub bytes_down: u64,
+    /// Tree blocks served from the local cache instead of the network.
+    pub cache_hits: usize,
 }
 
 pub struct NetworkStore {
@@ -62,13 +65,20 @@ pub struct NetworkStore {
     coord: Arc<Coordinator>,
     endpoint: Endpoint,
     tmp: PathBuf,
+    cache: Option<BlockCache>,
     stats: Mutex<NetStats>,
 }
 
 impl NetworkStore {
-    pub fn new(rt: Handle, coord: Arc<Coordinator>, endpoint: Endpoint, tmp: PathBuf) -> Result<Self> {
+    pub fn new(
+        rt: Handle,
+        coord: Arc<Coordinator>,
+        endpoint: Endpoint,
+        tmp: PathBuf,
+        cache: Option<BlockCache>,
+    ) -> Result<Self> {
         fs::create_dir_all(&tmp)?;
-        Ok(Self { rt, coord, endpoint, tmp, stats: Mutex::default() })
+        Ok(Self { rt, coord, endpoint, tmp, cache, stats: Mutex::default() })
     }
 
     pub fn stats(&self) -> NetStats {
@@ -159,7 +169,7 @@ impl NetworkStore {
     }
 
     /// Fetches enough verified pieces of a block into `dir`.
-    async fn download(&self, block_id: &str, dir: &Path) -> Result<Vec<PathBuf>> {
+    async fn download(&self, block_id: &str, dir: &Path) -> Result<(Vec<PathBuf>, WireKind)> {
         let loc: BlockLocation = self.coord.get(&format!("/v0/blocks/{block_id}")).await?;
         let (data, parity): (Vec<&PieceLocation>, Vec<&PieceLocation>) =
             loc.pieces.iter().partition(|p| (p.index as usize) < DATA_SHARDS);
@@ -225,7 +235,7 @@ impl NetworkStore {
             bail!("block {}: only {} of 16 pieces could be fetched ({})", &block_id[..8], ok.len(), reasons.join("; "));
         }
         self.stats.lock().unwrap().blocks_fetched += 1;
-        Ok(ok)
+        Ok((ok, loc.kind))
     }
 }
 
@@ -248,9 +258,35 @@ impl BlockStore for NetworkStore {
 
     fn get_block(&self, key: &MasterKey, id: &BlockId, mut out: &mut dyn Write) -> Result<DecodeReport> {
         let block_id = hex::encode(id);
+        if let Some(cache) = &self.cache
+            && let Some(paths) = cache.get(&block_id)
+        {
+            // Decode into memory first: a damaged cache entry must not leave
+            // half a block written to `out` before falling back.
+            let mut buf = Vec::new();
+            let cached = paths
+                .iter()
+                .map(|p| File::open(p).map(BufReader::new))
+                .collect::<std::io::Result<Vec<_>>>()
+                .map_err(anyhow::Error::from)
+                .and_then(|r| decode_block(key, r, &mut buf).map_err(anyhow::Error::from));
+            match cached {
+                Ok(report) if report.block_id == *id => {
+                    out.write_all(&buf)?;
+                    self.stats.lock().unwrap().cache_hits += 1;
+                    return Ok(report);
+                }
+                _ => cache.remove(&block_id),
+            }
+        }
         let dir = self.scratch()?;
         let result = (|| {
-            let paths = self.rt.block_on(self.download(&block_id, &dir))?;
+            let (paths, kind) = self.rt.block_on(self.download(&block_id, &dir))?;
+            if kind == WireKind::Tree
+                && let Some(cache) = &self.cache
+            {
+                cache.put(&block_id, &paths);
+            }
             let readers =
                 paths.iter().map(|p| File::open(p).map(BufReader::new)).collect::<std::io::Result<Vec<_>>>()?;
             decode_block(key, readers, &mut out).with_context(|| format!("rebuilding block {}", &block_id[..8]))
@@ -260,6 +296,9 @@ impl BlockStore for NetworkStore {
     }
 
     fn delete_block(&self, id: &BlockId) -> Result<()> {
+        if let Some(cache) = &self.cache {
+            cache.remove(&hex::encode(id));
+        }
         self.rt.block_on(self.coord.send_empty::<()>("DELETE", &format!("/v0/blocks/{}", hex::encode(id)), None))
     }
 
@@ -307,6 +346,12 @@ impl BlockSink for NetSink<'_> {
             sink.into_inner().map_err(|e| e.into_error())?.sync_all()?;
         }
         self.store.rt.block_on(self.store.upload(&info, &self.dir, self.kind))?;
+        if self.kind == WireKind::Tree
+            && let Some(cache) = &self.store.cache
+        {
+            let data: Vec<PathBuf> = (0..DATA_SHARDS).map(|i| self.dir.join(format!("p{i:02}.piece"))).collect();
+            cache.put(&hex::encode(info.block_id), &data);
+        }
         Ok(info)
     }
 }

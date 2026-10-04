@@ -20,6 +20,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use sparepact_agent::{
+    cache::BlockCache,
     coord::Coordinator,
     daemon::{RunOptions, run},
     ephemeral_endpoint,
@@ -142,6 +143,9 @@ fn now() -> i64 {
 fn mb(b: u64) -> f64 {
     b as f64 / 1e6
 }
+
+/// Local cache of this account's tree blocks (folder lists).
+const TREE_CACHE_BYTES: u64 = 512 * 1024 * 1024;
 
 /// The one-off commands' endpoint, closed gracefully however `main` ends.
 static NET_ENDPOINT: std::sync::OnceLock<iroh::Endpoint> = std::sync::OnceLock::new();
@@ -409,19 +413,21 @@ impl Net {
         let rt = tokio::runtime::Handle::current();
         let ep = ephemeral_endpoint().await?;
         let _ = NET_ENDPOINT.set(ep.clone());
-        let store = NetworkStore::new(rt.clone(), coord.clone(), ep, state.tmp_dir())?;
+        let cache = BlockCache::open(state.dir.join("cache"), TREE_CACHE_BYTES)?;
+        let store = NetworkStore::new(rt.clone(), coord.clone(), ep, state.tmp_dir(), Some(cache))?;
         Ok(Self { repo: Repo::new(store, CoordIndex::new(rt, coord)) })
     }
 }
 
 fn print_net(s: &sparepact_agent::netstore::NetStats) {
     println!(
-        "  network: {} block(s) stored ({} pieces, {:.1} MB up), {} block(s) fetched ({} pieces, {:.1} MB down)",
+        "  network: {} block(s) stored ({} pieces, {:.1} MB up), {} block(s) fetched ({} pieces, {:.1} MB down), {} from local cache",
         s.blocks_stored,
         s.pieces_up,
         mb(s.bytes_up),
         s.blocks_fetched,
         s.pieces_down,
-        mb(s.bytes_down)
+        mb(s.bytes_down),
+        s.cache_hits
     );
 }
