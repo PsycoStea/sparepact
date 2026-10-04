@@ -5,7 +5,7 @@
 use std::{sync::Arc, time::Duration};
 
 use anyhow::Result;
-use sparepact_protocol::{CheckinRequest, CheckinResponse, PieceAddr};
+use sparepact_protocol::{ChallengeAnswer, ChallengeResult, CheckinRequest, CheckinResponse, PieceAddr};
 use tracing::{debug, info, warn};
 
 use crate::{
@@ -66,6 +66,27 @@ pub async fn run(state: &State, opts: RunOptions) -> Result<()> {
                     }
                 }
                 info!(used = store.used(), free = store.free(), deleted = acks.len(), ip = %r.observed_ip, "checked in");
+                for c in r.challenges {
+                    let s = store.clone();
+                    let (b, i, o, l) = (c.block_id.clone(), c.index, c.offset, c.len);
+                    let answer = match tokio::task::spawn_blocking(move || s.prove(&b, i, o, l)).await {
+                        Ok(Ok(proof)) => ChallengeAnswer { proof: Some(hex::encode(proof)), error: None },
+                        Ok(Err(e)) => ChallengeAnswer { proof: None, error: Some(format!("{e:#}")) },
+                        Err(e) => ChallengeAnswer { proof: None, error: Some(format!("{e}")) },
+                    };
+                    match coord
+                        .send::<_, ChallengeResult>("POST", &format!("/v0/challenges/{}", c.id), Some(&answer))
+                        .await
+                    {
+                        Ok(res) => info!(
+                            piece = format!("{}/{}", &c.block_id[..8], c.index),
+                            result = %res.result,
+                            reason = res.reason.as_deref().unwrap_or(""),
+                            "storage check"
+                        ),
+                        Err(e) => warn!("answering storage check: {e:#}"),
+                    }
+                }
                 opts.checkin_secs.unwrap_or(u64::from(r.next_checkin_secs))
             }
             Err(e) => {

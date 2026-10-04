@@ -159,6 +159,30 @@ impl PieceStore {
         }
     }
 
+    /// Storage check: bytes `offset..offset+len` of a held piece's payload
+    /// with the bao proof linking them to the piece hash (DESIGN.md §5). The
+    /// hash tree is rebuilt from the piece each time, so proving costs no
+    /// extra disk. Fails if the piece isn't held here.
+    pub fn prove(&self, block_id: &str, index: u8, offset: u64, len: u64) -> Result<Vec<u8>> {
+        use std::io::{Cursor, Read};
+        check_addr(block_id, index)?;
+        let path = self.path(block_id, index);
+        if !path.exists() {
+            bail!("piece not held here");
+        }
+        let mut bytes = std::fs::read(&path)?;
+        let payload_len = bytes.len().checked_sub(sparepact_core::piece::FOOTER_LEN).context("piece too short")?;
+        bytes.truncate(payload_len);
+        if offset.checked_add(len).is_none_or(|end| end > payload_len as u64) {
+            bail!("challenge range is outside the piece");
+        }
+        let (outboard, _) = bao::encode::outboard(&bytes);
+        let mut proof = Vec::new();
+        bao::encode::SliceExtractor::new_outboard(Cursor::new(&bytes), Cursor::new(&outboard), offset, len)
+            .read_to_end(&mut proof)?;
+        Ok(proof)
+    }
+
     /// Serves one peer connection until it closes.
     pub async fn serve(self: Arc<Self>, conn: Connection) {
         loop {

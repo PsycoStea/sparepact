@@ -111,6 +111,40 @@ pub struct CheckinResponse {
     /// report them in `deleted` on a later check-in.
     pub delete_pieces: Vec<PieceAddr>,
     pub next_checkin_secs: u32,
+    /// Storage checks to answer now (`POST /v0/challenges/{id}`).
+    #[serde(default)]
+    pub challenges: Vec<Challenge>,
+}
+
+/// A storage check (DESIGN.md §5): prove this device still holds a piece by
+/// returning bytes `offset..offset+len` of its **payload** (the piece file
+/// without its footer) with the BLAKE3/bao proof linking them to the piece
+/// hash. The coordinator verifies against the hash it recorded at commit.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Challenge {
+    pub id: String,
+    pub block_id: String,
+    pub index: u8,
+    pub offset: u64,
+    pub len: u64,
+    /// Answers after this time (Unix seconds) count as no answer.
+    pub deadline: i64,
+}
+
+/// `POST /v0/challenges/{id}`: exactly one of the two fields is set.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChallengeAnswer {
+    /// bao slice (hex): the requested bytes plus their hash path.
+    pub proof: Option<String>,
+    /// Why no proof could be produced, e.g. the piece isn't held here.
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChallengeResult {
+    /// "pass", "fail" or "void" (the block was deleted meanwhile; no penalty).
+    pub result: String,
+    pub reason: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]

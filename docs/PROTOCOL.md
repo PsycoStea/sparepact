@@ -67,6 +67,7 @@ sparepact-v0-receipt
 | `GET /v0/devices` | any account device | → `DeviceList` | List the account's devices |
 | `DELETE /v0/devices/{device_id}` | any account device | → 204 | Remove a device |
 | `POST /v0/checkin` | any device | `CheckinRequest` → `CheckinResponse` | Every few minutes: free space, how to dial it, and acknowledgement of deleted pieces |
+| `POST /v0/challenges/{id}` | the challenged device | `ChallengeAnswer` → `ChallengeResult` | Answer a storage check from `CheckinResponse.challenges` |
 | `POST /v0/placements` | owner device | `PlacementRequest` → `Placement` | Choose 16 target devices for a block |
 | `POST /v0/blocks/{block_id}` | owner device | `CommitBlockRequest` → 201 | Record where a block's pieces were stored (with receipts) |
 | `GET /v0/blocks` | owner device | → `BlockList` | The account's blocks: ID, kind, commit time (prune uses the time for its grace period) |
@@ -95,6 +96,20 @@ A device can only see and change its own account's blocks, snapshots and devices
 
 `DELETE /v0/blocks/{id}` marks the block deleted. Each holder gets the piece in `delete_pieces` at its next check-in, deletes it, and lists it in `deleted` on the following check-in.
 
+### Storage checks
+
+At a check-in, the coordinator may include challenges. Each names a piece the device holds and a byte range of its **payload** (the piece file minus its 105-byte footer). The device returns those bytes with their BLAKE3 tree path (a `bao` slice), and the coordinator verifies them against the piece hash recorded at commit.
+
+| Result | When |
+|---|---|
+| **pass** | The proof verifies |
+| **fail: missing** | The device reports it doesn't hold the piece. This is the signal for pieces deleted by hand |
+| **fail: bad proof** | The proof doesn't verify |
+| **fail: no answer** | No answer before the deadline |
+| **void** | The owner deleted the block meanwhile; no penalty |
+
+v0 records and displays results. Strikes and penalties come later.
+
 ## Placement (DESIGN.md §4)
 
 The coordinator applies the production rules:
@@ -114,4 +129,4 @@ ALPN `sparepact/piece/0`, one bidirectional stream per request. STORE sends a he
 
 ## Not in v0 (planned)
 
-Storage checks (challenge/proof endpoints), repair scheduling, credit/stars/allowance enforcement, email verification, legal-order deletion tooling, and graceful device exit.
+Repair scheduling, storage-check penalties (strikes, stars), credit/stars/allowance enforcement, email verification, legal-order deletion tooling, and graceful device exit.

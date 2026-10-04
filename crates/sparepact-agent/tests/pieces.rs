@@ -43,7 +43,16 @@ async fn owner_conn(d: &Donor) -> (Endpoint, Connection) {
 
 /// Encodes a block and writes its 16 pieces to `dir`; returns (block id, headers).
 fn pieces(dir: &Path) -> (String, Vec<StoreHeader>) {
-    let data: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+    // Incompressible, so each piece is ~30 KB (several 1 KB check chunks).
+    let mut x = 0x9E37_79B9_7F4A_7C15u64;
+    let data: Vec<u8> = (0..300_000)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        })
+        .collect();
     let (info, sinks) =
         encode_block(&MasterKey::generate(), &mut &data[..], vec![Vec::new(); TOTAL_SHARDS], &EncodeOptions::default())
             .unwrap();
@@ -129,4 +138,26 @@ async fn quota_is_enforced() {
     let err = store_piece(&conn, &hs[2], &t.path().join("p02.piece")).await.unwrap_err();
     assert!(err.to_string().contains("no space"), "{err}");
     assert_eq!(d.store.free(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn storage_check_proofs_verify_against_the_piece_hash() {
+    use std::io::Read;
+    let t = tempfile::tempdir().unwrap();
+    let d = donor(t.path(), 10_000_000).await;
+    let (block, hs) = pieces(t.path());
+    let (_ep, conn) = owner_conn(&d).await;
+    store_piece(&conn, &hs[4], &t.path().join("p04.piece")).await.unwrap();
+
+    let root = blake3::Hash::from_hex(&hs[4].piece_hash).unwrap();
+    let payload_len = hs[4].piece_len - sparepact_core::piece::FOOTER_LEN as u64;
+    for offset in [0, 1024, (payload_len / 1024 - 1) * 1024] {
+        let proof = d.store.prove(&block, 4, offset, 1024).unwrap();
+        let mut out = Vec::new();
+        bao::decode::SliceDecoder::new(&proof[..], &root, offset, 1024).read_to_end(&mut out).expect("proof verifies");
+        assert_eq!(out.len(), 1024);
+    }
+    // A piece the donor doesn't hold, or a range outside it, can't be proven.
+    assert!(d.store.prove(&block, 5, 0, 1024).unwrap_err().to_string().contains("not held"));
+    assert!(d.store.prove(&block, 4, payload_len, 1024).is_err());
 }
