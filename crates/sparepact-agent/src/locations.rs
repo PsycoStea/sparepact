@@ -172,8 +172,20 @@ impl Locations {
             bail!("no space: this device's donated space is full");
         };
         if let Reservation::Held(r) = self.locs[i].reservation {
-            set_reservation(&self.locs[i].dir, r - n)?;
-            self.locs[i].reservation = Reservation::Held(r - n);
+            match set_reservation(&self.locs[i].dir, r - n) {
+                Ok(_) => self.locs[i].reservation = Reservation::Held(r - n),
+                // The reservation file vanished and the space is gone: fall
+                // back to a quota and only go ahead if the disk has room.
+                Err(e) => {
+                    let _ = fs::remove_file(self.locs[i].dir.join(RESERVATION_FILE));
+                    let msg = format!("reservation file couldn't be adjusted ({e}); using a quota instead");
+                    self.locs[i].reservation = Reservation::QuotaOnly(msg.clone());
+                    self.locs[i].problem = Some(msg);
+                    if self.available(i) < n {
+                        bail!("no space: the donated space on this device is no longer free");
+                    }
+                }
+            }
         }
         self.locs[i].used += n;
         Ok(i)
@@ -221,16 +233,71 @@ impl Locations {
     }
 
     /// Notices drives that disappeared or came back. Call before each check-in.
-    pub fn refresh(&mut self, cfgs: &[LocationConfig]) {
+    pub fn refresh(&mut self, cfgs: &[LocationConfig]) -> Vec<String> {
+        let mut events = Vec::new();
         for (i, cfg) in cfgs.iter().enumerate().take(self.locs.len()) {
             let present = cfg.path.is_dir();
             if self.locs[i].online && !present {
                 self.locs[i].online = false;
                 self.locs[i].problem = Some("drive or folder disappeared".into());
+                events.push(format!("{}: drive or folder disappeared; its pieces are unavailable", cfg.path.display()));
             } else if !self.locs[i].online && present {
                 self.index.retain(|_, (j, _)| *j != i);
                 self.locs[i] = self.open_one(cfg, i);
+                events.push(format!("{}: back online", cfg.path.display()));
+            } else if self.locs[i].online
+                && let Some(e) = self.check_reservation(i)
+            {
+                events.push(format!("{}: {e}", cfg.path.display()));
             }
+        }
+        events
+    }
+
+    /// Makes sure the reservation file is still there at the expected size
+    /// (it may have been deleted or altered by the user or other software).
+    /// Recreates it if possible; otherwise falls back to an honest quota. A
+    /// quota-only location is upgraded back to a reservation once there's room.
+    fn check_reservation(&mut self, i: usize) -> Option<String> {
+        let path = self.locs[i].dir.join(RESERVATION_FILE);
+        let target = self.locs[i].quota.saturating_sub(self.locs[i].used);
+        match self.locs[i].reservation.clone() {
+            Reservation::Held(r) => {
+                let actual = fs::metadata(&path).ok().filter(|m| m.is_file()).map(|m| m.len());
+                if actual == Some(r) {
+                    return None;
+                }
+                let what = if actual.is_none() { "missing" } else { "the wrong size" };
+                match set_reservation(&self.locs[i].dir, r) {
+                    Ok(n) => {
+                        self.locs[i].reservation = Reservation::Held(n);
+                        let msg = format!("reservation file was {what}; recreated");
+                        self.locs[i].problem = Some(msg.clone());
+                        Some(msg)
+                    }
+                    Err(e) => {
+                        let _ = fs::remove_file(&path);
+                        let msg = format!(
+                            "reservation file was {what} and couldn't be recreated ({e}); using a quota against the disk's real free space"
+                        );
+                        self.locs[i].reservation = Reservation::QuotaOnly(msg.clone());
+                        self.locs[i].problem = Some(msg.clone());
+                        Some(msg)
+                    }
+                }
+            }
+            Reservation::QuotaOnly(why) if why != "drained" => match set_reservation(&self.locs[i].dir, target) {
+                Ok(n) => {
+                    self.locs[i].reservation = Reservation::Held(n);
+                    self.locs[i].problem = None;
+                    Some("space reserved again".into())
+                }
+                Err(_) => {
+                    let _ = fs::remove_file(&path);
+                    None
+                }
+            },
+            Reservation::QuotaOnly(_) => None,
         }
     }
 
@@ -407,6 +474,56 @@ mod tests {
         assert!(p.starts_with(a.path()), "moved to the other drive");
         assert!(!b.path().join(RESERVATION_FILE).exists());
         assert_eq!(fs::metadata(a.path().join(RESERVATION_FILE)).unwrap().len(), 1_000_000);
+    }
+
+    #[test]
+    fn a_deleted_reservation_file_is_noticed_and_recreated() {
+        let t = tempfile::tempdir().unwrap();
+        let cfgs = [cfg(t.path(), 10_000_000)];
+        let mut l = Locations::open(&cfgs);
+        put(&mut l, "ff", 0, 2_000_000);
+        let res = t.path().join(RESERVATION_FILE);
+        fs::remove_file(&res).unwrap();
+        let events = l.refresh(&cfgs);
+        assert!(events[0].contains("missing; recreated"), "{events:?}");
+        assert_eq!(fs::metadata(&res).unwrap().len(), 8_000_000);
+        #[cfg(unix)]
+        assert!(allocated(&res) >= 8_000_000);
+        assert!(l.refresh(&cfgs).is_empty(), "nothing to report once fixed");
+    }
+
+    #[test]
+    fn if_the_space_is_gone_it_falls_back_honestly_and_recovers_later() {
+        let t = tempfile::tempdir().unwrap();
+        let cfgs = [cfg(t.path(), 10_000_000)];
+        let mut l = Locations::open(&cfgs);
+        let res = t.path().join(RESERVATION_FILE);
+        // Something replaces the file with a folder: the reservation can't
+        // be recreated (stands in for "the space was used up meanwhile").
+        fs::remove_file(&res).unwrap();
+        fs::create_dir(&res).unwrap();
+        let events = l.refresh(&cfgs);
+        assert!(events[0].contains("couldn't be recreated"), "{events:?}");
+        assert!(matches!(l.locations()[0].reservation, Reservation::QuotaOnly(_)));
+        let disk = fs4::available_space(t.path()).unwrap().saturating_sub(QUOTA_ONLY_MARGIN);
+        assert!(l.free() <= disk.min(10_000_000), "free is honest");
+        // Once the obstacle is gone, the reservation comes back by itself.
+        fs::remove_dir(&res).unwrap();
+        let events = l.refresh(&cfgs);
+        assert_eq!(events, vec![format!("{}: space reserved again", t.path().display())]);
+        assert_eq!(l.locations()[0].reservation, Reservation::Held(10_000_000));
+    }
+
+    #[test]
+    fn storing_survives_a_vanished_reservation_file() {
+        let t = tempfile::tempdir().unwrap();
+        let mut l = Locations::open(&[cfg(t.path(), 10_000_000)]);
+        let res = t.path().join(RESERVATION_FILE);
+        fs::remove_file(&res).unwrap();
+        fs::create_dir(&res).unwrap(); // can't be recreated
+        put(&mut l, "gg", 1, 1_000_000); // still stored, under a quota
+        assert!(matches!(l.locations()[0].reservation, Reservation::QuotaOnly(_)));
+        assert!(l.locate("gg", 1).unwrap().is_some());
     }
 
     #[test]

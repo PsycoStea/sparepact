@@ -51,7 +51,9 @@ pub async fn run(state: &State, opts: RunOptions) -> Result<()> {
 
     let mut acks: Vec<PieceAddr> = Vec::new();
     loop {
-        store.refresh();
+        for event in store.refresh() {
+            warn!("storage location: {event}");
+        }
         let req = CheckinRequest {
             offered_bytes: store.offered(),
             free_bytes: store.free(),

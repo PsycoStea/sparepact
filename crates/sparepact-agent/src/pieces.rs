@@ -120,9 +120,10 @@ impl PieceStore {
         self.locs.lock().unwrap().locations().to_vec()
     }
 
-    /// Notices drives that disappeared or came back.
-    pub fn refresh(&self) {
-        self.locs.lock().unwrap().refresh(&self.cfgs);
+    /// Notices drives that disappeared or came back, and reservation files
+    /// that were deleted or altered. Returns what changed, for the log.
+    pub fn refresh(&self) -> Vec<String> {
+        self.locs.lock().unwrap().refresh(&self.cfgs)
     }
 
     fn locate(&self, block_id: &str, index: u8) -> Result<Option<(PathBuf, u64)>> {
