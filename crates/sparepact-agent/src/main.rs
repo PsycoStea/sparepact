@@ -24,6 +24,7 @@ use sparepact_agent::{
     coord::Coordinator,
     daemon::{RunOptions, run},
     ephemeral_endpoint,
+    locations::{LocationConfig, Locations, Reservation},
     netstore::{CoordIndex, NetworkStore},
     state::{Config, State},
 };
@@ -92,11 +93,37 @@ enum Cmd {
         #[arg(long)]
         path: Option<String>,
     },
+    /// Manage where donated space lives (one or more drives). Stop the
+    /// running agent first; restart it afterwards.
+    Location {
+        #[command(subcommand)]
+        cmd: LocationCmd,
+    },
     /// Drop expired snapshots and delete blocks nothing needs.
     Prune {
         #[arg(long, default_value_t = DEFAULT_RETENTION_SECS / 86_400)]
         keep_days: i64,
     },
+}
+
+#[derive(Subcommand)]
+enum LocationCmd {
+    /// Show each location: size, used, reservation, status.
+    List,
+    /// Donate space in another folder (e.g. on another drive).
+    Add {
+        path: PathBuf,
+        #[arg(long)]
+        gb: f64,
+    },
+    /// Change how much a location donates (not below what it holds).
+    Set {
+        path: PathBuf,
+        #[arg(long)]
+        gb: f64,
+    },
+    /// Move a location's pieces to the others, then stop using it.
+    Remove { path: PathBuf },
 }
 
 #[derive(clap::Args)]
@@ -357,6 +384,7 @@ async fn real_main() -> Result<()> {
                 bail!("{} file(s) failed verification", s.failed.len());
             }
         }
+        Cmd::Location { cmd } => location(&dir, cmd)?,
         Cmd::Prune { keep_days } => {
             let state = State::load(&dir)?;
             let net = Net::open(&state).await?;
@@ -385,7 +413,97 @@ fn config(coordinator: &str, c: &AccountCreated, reg: &DeviceRegistration, offer
         can_backup: reg.can_backup,
         can_donate: reg.can_donate,
         offered_bytes: if reg.can_donate { offered } else { 0 },
+        locations: Vec::new(),
     }
+}
+
+fn gb(bytes: u64) -> f64 {
+    bytes as f64 / 1e9
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
+fn location(dir: &Path, cmd: LocationCmd) -> Result<()> {
+    let mut state = State::load(dir)?;
+    if !state.config.can_donate {
+        bail!("this device was registered as backup-only, so it doesn't donate space");
+    }
+    // Make the default location explicit before changing anything.
+    if state.config.locations.is_empty() {
+        state.config.locations = state.donation_locations();
+    }
+    let cfgs = state.config.locations.clone();
+    let find = |p: &Path| cfgs.iter().position(|c| same_path(&c.path, p));
+    match cmd {
+        LocationCmd::List => {
+            let locs = Locations::open(&cfgs);
+            for l in locs.locations() {
+                let reservation = match &l.reservation {
+                    Reservation::Held(r) => format!("reserved {:.2} GB", gb(*r)),
+                    Reservation::QuotaOnly(why) => format!("quota only ({why})"),
+                };
+                println!(
+                    "{}  donating {:.2} GB, holding {:.2} GB, {}, {}{}",
+                    l.dir.display(),
+                    gb(l.quota),
+                    gb(l.used),
+                    reservation,
+                    if l.online { "online" } else { "OFFLINE" },
+                    l.problem.as_ref().map(|p| format!(" ({p})")).unwrap_or_default()
+                );
+            }
+            println!(
+                "total: donating {:.2} GB, holding {:.2} GB, free {:.2} GB",
+                gb(locs.offered()),
+                gb(locs.used()),
+                gb(locs.free())
+            );
+            return Ok(());
+        }
+        LocationCmd::Add { path, gb: size } => {
+            if find(&path).is_some() {
+                bail!("{} is already a location", path.display());
+            }
+            let cfg = LocationConfig { path: path.clone(), bytes: (size.max(0.0) * 1e9) as u64 };
+            let probe = Locations::open(std::slice::from_ref(&cfg));
+            let l = &probe.locations()[0];
+            if !l.online {
+                bail!("can't use {}: {}", path.display(), l.problem.as_deref().unwrap_or("unavailable"));
+            }
+            println!("added {} ({:.2} GB, {:?})", path.display(), size, l.reservation);
+            state.config.locations.push(cfg);
+        }
+        LocationCmd::Set { path, gb: size } => {
+            let i = find(&path).with_context(|| format!("{} is not a location", path.display()))?;
+            let bytes = (size.max(0.0) * 1e9) as u64;
+            let used = Locations::open(&cfgs[i..=i]).used();
+            if bytes < used {
+                bail!("{} holds {:.2} GB of pieces; can't donate less than that", path.display(), gb(used));
+            }
+            state.config.locations[i].bytes = bytes;
+            let l = Locations::open(&state.config.locations[i..=i]);
+            println!("{} now donates {:.2} GB ({:?})", path.display(), size, l.locations()[0].reservation);
+        }
+        LocationCmd::Remove { path } => {
+            let i = find(&path).with_context(|| format!("{} is not a location", path.display()))?;
+            if cfgs.len() == 1 {
+                bail!("that's the only location; add another first (or stop donating)");
+            }
+            let mut locs = Locations::open(&cfgs);
+            let (moved, bytes) = locs.drain(i)?;
+            state.config.locations.remove(i);
+            println!("moved {moved} pieces ({:.2} GB) off {}; it's no longer used", gb(bytes), path.display());
+        }
+    }
+    state.config.offered_bytes = state.config.locations.iter().map(|l| l.bytes).sum();
+    state.save_config()?;
+    println!("Restart the agent (`run`, or the Sparepact donor task) to apply.");
+    Ok(())
 }
 
 fn coordinator(state: &State) -> Result<Coordinator> {

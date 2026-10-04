@@ -28,6 +28,8 @@ use iroh::endpoint::{Connection, RecvStream, SendStream};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sparepact_core::{keys::random_bytes, piece::verify_piece, suite::TOTAL_SHARDS};
 use sparepact_protocol::{auth::DeviceKey, is_hex_id};
+
+use crate::locations::{Location, LocationConfig, Locations};
 use tokio::{
     fs,
     io::{AsyncReadExt, AsyncWriteExt},
@@ -88,75 +90,49 @@ fn check_addr(block_id: &str, index: u8) -> Result<()> {
     Ok(())
 }
 
-/// Pieces this device holds for others, under `<dir>/<block>/<index>.piece`,
-/// within a quota of `offered` bytes.
+/// Pieces this device holds for others, spread over its storage locations
+/// (see [`crate::locations`]).
 pub struct PieceStore {
-    dir: PathBuf,
-    offered: u64,
-    /// Bytes stored plus bytes reserved by uploads in progress.
-    used: Mutex<u64>,
+    locs: Mutex<Locations>,
+    cfgs: Vec<LocationConfig>,
     key: DeviceKey,
 }
 
 impl PieceStore {
-    pub fn open(dir: PathBuf, offered: u64, key: DeviceKey) -> Result<Self> {
-        std::fs::create_dir_all(dir.join(".tmp"))?;
-        let mut used = 0;
-        for block in std::fs::read_dir(&dir)? {
-            let block = block?.path();
-            if block.is_dir() && block.file_name().is_some_and(|n| n != ".tmp") {
-                for p in std::fs::read_dir(&block)? {
-                    used += p?.metadata()?.len();
-                }
-            }
-        }
-        // Leftovers of interrupted uploads.
-        for t in std::fs::read_dir(dir.join(".tmp"))? {
-            let _ = std::fs::remove_file(t?.path());
-        }
-        Ok(Self { dir, offered, used: Mutex::new(used), key })
+    pub fn open(cfgs: Vec<LocationConfig>, key: DeviceKey) -> Result<Self> {
+        let locs = Locations::open(&cfgs);
+        Ok(Self { locs: Mutex::new(locs), cfgs, key })
     }
 
     pub fn used(&self) -> u64 {
-        *self.used.lock().unwrap()
+        self.locs.lock().unwrap().used()
     }
 
     pub fn free(&self) -> u64 {
-        self.offered.saturating_sub(self.used())
+        self.locs.lock().unwrap().free()
     }
 
-    fn path(&self, block_id: &str, index: u8) -> PathBuf {
-        self.dir.join(block_id).join(format!("{index:02}.piece"))
+    pub fn offered(&self) -> u64 {
+        self.locs.lock().unwrap().offered()
     }
 
-    fn reserve(&self, n: u64) -> bool {
-        let mut used = self.used.lock().unwrap();
-        if *used + n > self.offered {
-            return false;
-        }
-        *used += n;
-        true
+    pub fn locations(&self) -> Vec<Location> {
+        self.locs.lock().unwrap().locations().to_vec()
     }
 
-    fn release(&self, n: u64) {
-        let mut used = self.used.lock().unwrap();
-        *used = used.saturating_sub(n);
+    /// Notices drives that disappeared or came back.
+    pub fn refresh(&self) {
+        self.locs.lock().unwrap().refresh(&self.cfgs);
+    }
+
+    fn locate(&self, block_id: &str, index: u8) -> Result<Option<(PathBuf, u64)>> {
+        self.locs.lock().unwrap().locate(block_id, index)
     }
 
     /// Deletes a piece (on the coordinator's instruction). Missing is fine.
     pub fn delete(&self, block_id: &str, index: u8) -> Result<()> {
         check_addr(block_id, index)?;
-        let path = self.path(block_id, index);
-        match std::fs::metadata(&path) {
-            Ok(m) => {
-                std::fs::remove_file(&path)?;
-                self.release(m.len());
-                let _ = std::fs::remove_dir(path.parent().unwrap()); // only if now empty
-                Ok(())
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e.into()),
-        }
+        self.locs.lock().unwrap().delete(block_id, index)
     }
 
     /// Storage check: bytes `offset..offset+len` of a held piece's payload
@@ -166,11 +142,8 @@ impl PieceStore {
     pub fn prove(&self, block_id: &str, index: u8, offset: u64, len: u64) -> Result<Vec<u8>> {
         use std::io::{Cursor, Read};
         check_addr(block_id, index)?;
-        let path = self.path(block_id, index);
-        if !path.exists() {
-            bail!("piece not held here");
-        }
-        let mut bytes = std::fs::read(&path)?;
+        let Some((path, _)) = self.locate(block_id, index)? else { bail!("piece not held here") };
+        let mut bytes = std::fs::read(&path).map_err(|_| anyhow!("piece not held here"))?;
         let payload_len = bytes.len().checked_sub(sparepact_core::piece::FOOTER_LEN).context("piece too short")?;
         bytes.truncate(payload_len);
         if offset.checked_add(len).is_none_or(|end| end > payload_len as u64) {
@@ -229,24 +202,31 @@ impl PieceStore {
             bail!("invalid store request");
         }
         let receipt = || self.key.sign_receipt(&h.block_id, h.index, &h.piece_hash, h.piece_len);
-        let dest = self.path(&h.block_id, h.index);
-        if let Ok(m) = fs::metadata(&dest).await
-            && m.len() == h.piece_len
-            && self.check(&dest, h).await.is_ok()
+        if let Some((existing, len)) = self.locate(&h.block_id, h.index)?
+            && len == h.piece_len
+            && self.check(&existing, h).await.is_ok()
         {
             drain(recv).await;
             return Ok(receipt()); // already have exactly this piece
         }
-        if !self.reserve(h.piece_len) {
-            bail!("no space: this device's offered quota is full");
-        }
-        let tmp = self.dir.join(".tmp").join(hex::encode(random_bytes::<8>()));
+        let (i, tmp, dest) = {
+            let mut locs = self.locs.lock().unwrap();
+            let i = locs.begin_store(h.piece_len)?;
+            (i, locs.tmp_dir(i).join(hex::encode(random_bytes::<8>())), locs.piece_path(i, &h.block_id, h.index))
+        };
         let result = self.receive(h, recv, &tmp, &dest).await;
-        if result.is_err() {
-            let _ = fs::remove_file(&tmp).await;
-            self.release(h.piece_len);
+        let mut locs = self.locs.lock().unwrap();
+        match result {
+            Ok(()) => {
+                locs.commit_store(i, &h.block_id, h.index, h.piece_len);
+                Ok(receipt())
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                locs.abort_store(i, h.piece_len);
+                Err(e)
+            }
         }
-        result.map(|_| receipt())
     }
 
     async fn receive(&self, h: &StoreHeader, recv: &mut RecvStream, tmp: &Path, dest: &Path) -> Result<()> {
@@ -288,10 +268,13 @@ impl PieceStore {
 
     async fn fetch(&self, h: &FetchHeader, send: &mut SendStream) -> Result<()> {
         check_addr(&h.block_id, h.index)?;
-        let path = self.path(&h.block_id, h.index);
-        let mut file = match fs::File::open(&path).await {
-            Ok(f) => f,
-            Err(_) => {
+        let opened = match self.locate(&h.block_id, h.index) {
+            Ok(Some((path, _))) => fs::File::open(&path).await.ok(),
+            _ => None,
+        };
+        let mut file = match opened {
+            Some(f) => f,
+            None => {
                 write_frame(send, &Reply { error: Some("piece not held here".into()), ..Default::default() }).await?;
                 send.finish()?;
                 return Ok(());

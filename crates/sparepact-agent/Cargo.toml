@@ -13,6 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
+fs4 = "1.1"
 bao = "0.13"
 blake3 = "1"
 clap = { version = "4", features = ["derive"] }

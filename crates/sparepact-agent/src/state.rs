@@ -24,6 +24,8 @@ use serde::{Deserialize, Serialize};
 use sparepact_core::MasterKey;
 use sparepact_protocol::auth::DeviceKey;
 
+use crate::locations::LocationConfig;
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Config {
     pub coordinator: String,
@@ -32,8 +34,13 @@ pub struct Config {
     pub name: String,
     pub can_backup: bool,
     pub can_donate: bool,
-    /// Space offered to the network, in bytes (donors).
+    /// Space offered to the network, in bytes (donors). Used for the default
+    /// location when `locations` is empty.
     pub offered_bytes: u64,
+    /// Where donated space lives (see `locations.rs`). Empty means one
+    /// location: `<state>/pieces` with `offered_bytes`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub locations: Vec<LocationConfig>,
 }
 
 pub struct State {
@@ -95,6 +102,17 @@ impl State {
 
     pub fn pieces_dir(&self) -> PathBuf {
         self.dir.join("pieces")
+    }
+
+    /// This device's storage locations (none for backup-only devices).
+    pub fn donation_locations(&self) -> Vec<LocationConfig> {
+        if !self.config.can_donate {
+            return Vec::new();
+        }
+        if !self.config.locations.is_empty() {
+            return self.config.locations.clone();
+        }
+        vec![LocationConfig { path: self.pieces_dir(), bytes: self.config.offered_bytes }]
     }
 
     pub fn tmp_dir(&self) -> PathBuf {
@@ -191,6 +209,7 @@ mod tests {
             can_backup: true,
             can_donate: false,
             offered_bytes: 0,
+            locations: Vec::new(),
         }
     }
 

@@ -5,6 +5,7 @@ use std::{path::Path, sync::Arc};
 use iroh::{Endpoint, endpoint::Connection};
 use sparepact_agent::{
     device_endpoint,
+    locations::LocationConfig,
     pieces::{PIECE_ALPN, PieceStore, StoreHeader, fetch_piece, store_piece},
 };
 use sparepact_core::{EncodeOptions, MasterKey, encode_block, suite::TOTAL_SHARDS};
@@ -20,7 +21,8 @@ async fn donor(dir: &Path, quota: u64) -> Donor {
     let key = DeviceKey::generate();
     let id = key.device_id();
     let ep = device_endpoint(&key, vec![PIECE_ALPN.to_vec()]).await.unwrap();
-    let store = Arc::new(PieceStore::open(dir.join("pieces"), quota, key).unwrap());
+    let loc = LocationConfig { path: dir.join("pieces"), bytes: quota };
+    let store = Arc::new(PieceStore::open(vec![loc], key).unwrap());
     let (accept_ep, s) = (ep.clone(), store.clone());
     tokio::spawn(async move {
         while let Some(incoming) = accept_ep.accept().await {

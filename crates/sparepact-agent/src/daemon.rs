@@ -23,12 +23,14 @@ pub struct RunOptions {
 pub async fn run(state: &State, opts: RunOptions) -> Result<()> {
     let cfg = &state.config;
     let key = state.device_key()?;
-    let offered = if cfg.can_donate { cfg.offered_bytes } else { 0 };
     let alpns = if cfg.can_donate { vec![PIECE_ALPN.to_vec()] } else { vec![] };
     let ep = device_endpoint(&key, alpns).await?;
-    let store = Arc::new(PieceStore::open(state.pieces_dir(), offered, state.device_key()?)?);
+    let store = Arc::new(PieceStore::open(state.donation_locations(), state.device_key()?)?);
     let coord = Coordinator::new(&cfg.coordinator, key);
-    info!(device = &cfg.device_id[..8], name = %cfg.name, offered, used = store.used(), "agent running");
+    info!(device = &cfg.device_id[..8], name = %cfg.name, offered = store.offered(), used = store.used(), "agent running");
+    for l in store.locations() {
+        info!(location = %l.dir.display(), quota = l.quota, used = l.used, online = l.online, reservation = ?l.reservation, problem = l.problem.as_deref().unwrap_or(""), "storage location");
+    }
 
     let accept_ep = ep.clone();
     let accept_store = store.clone();
@@ -49,8 +51,9 @@ pub async fn run(state: &State, opts: RunOptions) -> Result<()> {
 
     let mut acks: Vec<PieceAddr> = Vec::new();
     loop {
+        store.refresh();
         let req = CheckinRequest {
-            offered_bytes: offered,
+            offered_bytes: store.offered(),
             free_bytes: store.free(),
             dial: dial_info(&ep),
             deleted: acks.clone(),
