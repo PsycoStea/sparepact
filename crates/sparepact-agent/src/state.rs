@@ -148,11 +148,31 @@ pub fn write_secret(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Only the owner may read the state folder (it holds the keys). Done before
+/// any key is written, so key files inherit it.
 fn restrict_dir(dir: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(windows)]
+    {
+        // Drop inherited permissions; allow only the current user, SYSTEM
+        // (S-1-5-18) and Administrators (S-1-5-32-544). SIDs, not names, so
+        // this also works on non-English Windows.
+        let user = std::env::var("USERNAME").context("USERNAME is not set")?;
+        let status = std::process::Command::new("icacls")
+            .arg(dir)
+            .args(["/inheritance:r", "/grant:r"])
+            .arg(format!("{user}:(OI)(CI)F"))
+            .args(["*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F"])
+            .stdout(std::process::Stdio::null())
+            .status()
+            .context("running icacls")?;
+        if !status.success() {
+            bail!("couldn't restrict permissions on {}", dir.display());
+        }
     }
     let _ = dir;
     Ok(())
