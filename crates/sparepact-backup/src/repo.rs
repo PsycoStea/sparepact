@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use sparepact_core::MasterKey;
 
 use crate::{
-    store::LocalStore,
+    store::{BlockStore, LocalStore},
     tree::{NodeRef, SnapshotHeader, TREE_FORMAT, TreeReader},
 };
 
@@ -35,38 +35,93 @@ pub struct SnapshotRef {
     pub header: NodeRef,
 }
 
-pub struct Repo {
-    root: PathBuf,
-    store: LocalStore,
+/// Where the list of snapshot refs lives: a folder of JSON files locally, the
+/// coordinator on the network.
+pub trait SnapshotIndex {
+    /// All snapshot refs, in any order.
+    fn list(&self) -> Result<Vec<SnapshotRef>>;
+    fn save(&self, r: &SnapshotRef) -> Result<()>;
+    fn delete(&self, r: &SnapshotRef) -> Result<()>;
 }
 
-impl Repo {
-    pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
-        let root = root.into();
-        fs::create_dir_all(root.join("snapshots"))?;
-        let store = LocalStore::open(root.join("blocks"))?;
-        Ok(Self { root, store })
+/// Snapshot refs as `<dir>/<created>-<id>.json`.
+pub struct LocalIndex {
+    dir: PathBuf,
+}
+
+impl LocalIndex {
+    pub fn open(dir: impl Into<PathBuf>) -> Result<Self> {
+        let dir = dir.into();
+        fs::create_dir_all(&dir)?;
+        Ok(Self { dir })
     }
 
-    pub fn store(&self) -> &LocalStore {
-        &self.store
+    fn path(&self, r: &SnapshotRef) -> PathBuf {
+        self.dir.join(format!("{}-{}.json", r.created, r.id))
+    }
+}
+
+impl SnapshotIndex for LocalIndex {
+    fn list(&self) -> Result<Vec<SnapshotRef>> {
+        let mut refs = Vec::new();
+        for entry in fs::read_dir(&self.dir)? {
+            let path = entry?.path();
+            if path.extension().is_some_and(|x| x == "json") {
+                refs.push(
+                    serde_json::from_slice(&fs::read(&path)?).with_context(|| format!("reading {}", path.display()))?,
+                );
+            }
+        }
+        Ok(refs)
+    }
+
+    fn save(&self, r: &SnapshotRef) -> Result<()> {
+        let path = self.path(r);
+        let tmp = path.with_extension("tmp");
+        fs::write(&tmp, serde_json::to_vec_pretty(r)?)?;
+        fs::rename(tmp, path)?;
+        Ok(())
+    }
+
+    fn delete(&self, r: &SnapshotRef) -> Result<()> {
+        fs::remove_file(self.path(r))?;
+        Ok(())
+    }
+}
+
+/// A block store plus a snapshot index.
+pub struct Repo<S: BlockStore = LocalStore, I: SnapshotIndex = LocalIndex> {
+    store: S,
+    index: I,
+    root: Option<PathBuf>,
+}
+
+impl Repo<LocalStore, LocalIndex> {
+    /// A repository in a local folder.
+    pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
+        let root = root.into();
+        let index = LocalIndex::open(root.join("snapshots"))?;
+        let store = LocalStore::open(root.join("blocks"))?;
+        Ok(Self { store, index, root: Some(root) })
     }
 
     pub fn root(&self) -> &Path {
-        &self.root
+        self.root.as_deref().expect("local repositories have a root")
+    }
+}
+
+impl<S: BlockStore, I: SnapshotIndex> Repo<S, I> {
+    pub fn new(store: S, index: I) -> Self {
+        Self { store, index, root: None }
+    }
+
+    pub fn store(&self) -> &S {
+        &self.store
     }
 
     /// All snapshots, oldest first.
     pub fn snapshots(&self) -> Result<Vec<SnapshotRef>> {
-        let mut refs = Vec::new();
-        for entry in fs::read_dir(self.root.join("snapshots"))? {
-            let path = entry?.path();
-            if path.extension().is_some_and(|x| x == "json") {
-                let r: SnapshotRef =
-                    serde_json::from_slice(&fs::read(&path)?).with_context(|| format!("reading {}", path.display()))?;
-                refs.push(r);
-            }
-        }
+        let mut refs = self.index.list()?;
         refs.sort_by(|a, b| (a.created, &a.id).cmp(&(b.created, &b.id)));
         Ok(refs)
     }
@@ -97,20 +152,11 @@ impl Repo {
     }
 
     pub(crate) fn save_ref(&self, r: &SnapshotRef) -> Result<()> {
-        let path = self.ref_path(r);
-        let tmp = path.with_extension("tmp");
-        fs::write(&tmp, serde_json::to_vec_pretty(r)?)?;
-        fs::rename(tmp, path)?;
-        Ok(())
+        self.index.save(r)
     }
 
     pub fn delete_snapshot(&self, r: &SnapshotRef) -> Result<()> {
-        fs::remove_file(self.ref_path(r))?;
-        Ok(())
-    }
-
-    fn ref_path(&self, r: &SnapshotRef) -> PathBuf {
-        self.root.join("snapshots").join(format!("{}-{}.json", r.created, r.id))
+        self.index.delete(r)
     }
 }
 

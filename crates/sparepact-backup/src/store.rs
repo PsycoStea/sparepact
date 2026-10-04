@@ -15,6 +15,22 @@ use sparepact_core::{
 
 pub type BlockId = [u8; 16];
 
+/// What a block holds. Network placement records it; local storage ignores it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockKind {
+    /// File contents.
+    Data,
+    /// Folder nodes and snapshot headers.
+    Tree,
+}
+
+/// A stored block and when it was stored (Unix seconds).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockListing {
+    pub id: BlockId,
+    pub created: i64,
+}
+
 /// A block being written. Its ID is known from the start, so callers can
 /// record where bytes will live before the block is finished.
 pub trait BlockSink: Write {
@@ -25,15 +41,15 @@ pub trait BlockSink: Write {
 }
 
 pub trait BlockStore {
-    fn begin_block(&self, key: &MasterKey, opts: &EncodeOptions) -> Result<Box<dyn BlockSink + '_>>;
+    fn begin_block(&self, key: &MasterKey, opts: &EncodeOptions, kind: BlockKind) -> Result<Box<dyn BlockSink + '_>>;
     /// Rebuilds a block from its stored pieces and streams the plaintext to `out`.
     fn get_block(&self, key: &MasterKey, id: &BlockId, out: &mut dyn Write) -> Result<DecodeReport>;
     fn delete_block(&self, id: &BlockId) -> Result<()>;
-    fn list_blocks(&self) -> Result<Vec<BlockId>>;
+    fn list_blocks(&self) -> Result<Vec<BlockListing>>;
 
-    /// Encodes everything `input` yields as one block.
+    /// Encodes everything `input` yields as one data block.
     fn put_block(&self, key: &MasterKey, input: &mut dyn Read, opts: &EncodeOptions) -> Result<BlockInfo> {
-        let mut sink = self.begin_block(key, opts)?;
+        let mut sink = self.begin_block(key, opts, BlockKind::Data)?;
         io::copy(input, &mut sink)?;
         sink.finish()
     }
@@ -61,7 +77,7 @@ impl LocalStore {
 }
 
 impl BlockStore for LocalStore {
-    fn begin_block(&self, key: &MasterKey, opts: &EncodeOptions) -> Result<Box<dyn BlockSink + '_>> {
+    fn begin_block(&self, key: &MasterKey, opts: &EncodeOptions, _kind: BlockKind) -> Result<Box<dyn BlockSink + '_>> {
         // Pieces go into a temporary folder that is renamed into place once
         // complete, so a crash never leaves a half-written block under a real ID.
         let tmp = self.root.join(format!(".tmp-{}", hex::encode(random_bytes::<8>())));
@@ -92,15 +108,23 @@ impl BlockStore for LocalStore {
         Ok(())
     }
 
-    fn list_blocks(&self) -> Result<Vec<BlockId>> {
-        let mut ids = Vec::new();
+    fn list_blocks(&self) -> Result<Vec<BlockListing>> {
+        let mut out = Vec::new();
         for entry in fs::read_dir(&self.root)? {
-            let name = entry?.file_name();
-            if let Some(id) = name.to_str().and_then(|n| hex::decode(n).ok()).and_then(|b| b.try_into().ok()) {
-                ids.push(id);
-            }
+            let entry = entry?;
+            let Some(id) = entry.file_name().to_str().and_then(|n| hex::decode(n).ok()).and_then(|b| b.try_into().ok())
+            else {
+                continue;
+            };
+            let created = entry
+                .metadata()?
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_secs() as i64);
+            out.push(BlockListing { id, created });
         }
-        Ok(ids)
+        Ok(out)
     }
 }
 

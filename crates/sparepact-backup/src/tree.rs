@@ -16,7 +16,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sparepact_core::{EncodeOptions, MasterKey};
 
-use crate::store::{BlockSink, BlockStore, parse_block_id};
+use crate::store::{BlockKind, BlockSink, BlockStore, parse_block_id};
 
 pub const TREE_FORMAT: u32 = 2;
 
@@ -123,7 +123,7 @@ impl<'s> TreeWriter<'s> {
 
     pub(crate) fn write_bytes(&mut self, bytes: &[u8], hash: String) -> Result<NodeRef> {
         if self.sink.is_none() {
-            self.sink = Some(self.store.begin_block(self.key, &self.opts)?);
+            self.sink = Some(self.store.begin_block(self.key, &self.opts, BlockKind::Tree)?);
         }
         let sink = self.sink.as_mut().unwrap();
         let offset = sink.plain_len();

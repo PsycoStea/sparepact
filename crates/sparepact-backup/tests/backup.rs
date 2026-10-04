@@ -11,7 +11,11 @@ use sparepact_backup::{
 };
 use sparepact_core::{EncodeOptions, MasterKey, suite::PARITY_SHARDS};
 
-const T0: i64 = 1_790_000_000;
+/// "Now" for each test. Real time, because prune compares block ages (from
+/// the block store) against the `now` it is given.
+fn t0() -> i64 {
+    std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64
+}
 const DAY: i64 = 86_400;
 
 /// Small blocks so a modest test tree spans many of them; dedup everything.
@@ -114,7 +118,7 @@ fn restore_latest(e: &Env, to: &Path) {
 #[test]
 fn full_backup_and_restore_roundtrip() {
     let e = env();
-    let (r, h, s) = backup(&e.repo, &e.key, &e.src, &opts(), T0).unwrap();
+    let (r, h, s) = backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
     assert_eq!((s.files, s.dirs), (106, 7));
     assert_eq!((h.files, h.dirs), (106, 7));
     assert!(s.deduplicated >= 1, "a-copy.txt should be deduplicated");
@@ -131,11 +135,11 @@ fn full_backup_and_restore_roundtrip() {
 #[test]
 fn unchanged_second_run_stores_nothing_at_all() {
     let e = env();
-    let (r1, _, s1) = backup(&e.repo, &e.key, &e.src, &opts(), T0).unwrap();
+    let (r1, _, s1) = backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
     assert!(s1.new_snapshot);
     let blocks = e.repo.store().list_blocks().unwrap().len();
 
-    let (r2, _, s2) = backup(&e.repo, &e.key, &e.src, &opts(), T0 + 60).unwrap();
+    let (r2, _, s2) = backup(&e.repo, &e.key, &e.src, &opts(), t0() + 60).unwrap();
     assert_eq!(s2.unchanged, 106);
     assert_eq!((s2.new_data_blocks, s2.packed_bytes, s2.tree_bytes_written), (0, 0, 0));
     assert!(!s2.new_snapshot);
@@ -147,11 +151,11 @@ fn unchanged_second_run_stores_nothing_at_all() {
 #[test]
 fn one_changed_file_rewrites_only_its_folder_path() {
     let e = env();
-    let (_, _, s1) = backup(&e.repo, &e.key, &e.src, &opts(), T0).unwrap();
+    let (_, _, s1) = backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
     write(&e.src, "x/y/z/deep.txt", b"DEEP");
     touch(&e.src.join("x/y/z/deep.txt"), 2_000_000_000);
 
-    let (_, _, s2) = backup(&e.repo, &e.key, &e.src, &opts(), T0 + 60).unwrap();
+    let (_, _, s2) = backup(&e.repo, &e.key, &e.src, &opts(), t0() + 60).unwrap();
     assert_eq!(s2.packed_files, 1);
     // x/y/z, x/y, x and the root are rewritten (plus the header); docs, photos,
     // small and emptydir are reused untouched.
@@ -170,14 +174,14 @@ fn one_changed_file_rewrites_only_its_folder_path() {
 fn changes_are_incremental_and_old_versions_stay_restorable() {
     let e = env();
     let before = tree(&e.src);
-    let (r1, _, _) = backup(&e.repo, &e.key, &e.src, &opts(), T0).unwrap();
+    let (r1, _, _) = backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
 
     write(&e.src, "docs/a.txt", b"changed!");
     touch(&e.src.join("docs/a.txt"), 2_000_000_000);
     write(&e.src, "new/file.txt", &random(5_000, 9));
     fs::remove_file(e.src.join("photos/big.bin")).unwrap();
 
-    let (_, _, s2) = backup(&e.repo, &e.key, &e.src, &opts(), T0 + 3600).unwrap();
+    let (_, _, s2) = backup(&e.repo, &e.key, &e.src, &opts(), t0() + 3600).unwrap();
     assert_eq!(s2.packed_files, 2);
     assert_eq!(s2.packed_bytes, 8 + 5_000);
     restore_latest(&e, &e.out.join("latest"));
@@ -191,10 +195,10 @@ fn changes_are_incremental_and_old_versions_stay_restorable() {
 #[test]
 fn moved_file_is_not_uploaded_again() {
     let e = env();
-    backup(&e.repo, &e.key, &e.src, &opts(), T0).unwrap();
+    backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
     fs::create_dir_all(e.src.join("archive")).unwrap();
     fs::rename(e.src.join("photos/big.bin"), e.src.join("archive/big.bin")).unwrap();
-    let (_, _, s) = backup(&e.repo, &e.key, &e.src, &opts(), T0 + 60).unwrap();
+    let (_, _, s) = backup(&e.repo, &e.key, &e.src, &opts(), t0() + 60).unwrap();
     assert_eq!(s.packed_bytes, 0);
     assert_eq!(s.deduplicated, 1);
     restore_latest(&e, &e.out);
@@ -207,7 +211,7 @@ fn small_duplicates_are_stored_twice_large_ones_once() {
     write(&e.src, "media/clip.bin", &random(40_000, 7));
     write(&e.src, "media/clip-copy.bin", &random(40_000, 7));
     let defaults = BackupOptions { block_len: 64 * 1024, tree_block_len: 8 * 1024, ..Default::default() };
-    let (_, _, s) = backup(&e.repo, &e.key, &e.src, &defaults, T0).unwrap();
+    let (_, _, s) = backup(&e.repo, &e.key, &e.src, &defaults, t0()).unwrap();
     // The 40 KB copy is deduplicated; the 44-byte a-copy.txt is below the
     // 16 KB threshold and simply stored again.
     assert_eq!(s.deduplicated, 1);
@@ -218,18 +222,18 @@ fn small_duplicates_are_stored_twice_large_ones_once() {
 #[test]
 fn prune_keeps_recent_snapshots_and_removes_old_data() {
     let e = env();
-    let (r1, _, _) = backup(&e.repo, &e.key, &e.src, &opts(), T0).unwrap();
+    let (r1, _, _) = backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
     fs::remove_file(e.src.join("photos/big.bin")).unwrap();
-    backup(&e.repo, &e.key, &e.src, &opts(), T0 + DAY).unwrap();
+    backup(&e.repo, &e.key, &e.src, &opts(), t0() + DAY).unwrap();
     let blocks_before = e.repo.store().list_blocks().unwrap().len();
 
-    let p = prune(&e.repo, &e.key, DEFAULT_RETENTION_SECS, T0 + 7 * DAY).unwrap();
+    let p = prune(&e.repo, &e.key, DEFAULT_RETENTION_SECS, t0() + 7 * DAY).unwrap();
     assert_eq!((p.snapshots_removed, p.blocks_removed), (0, 0));
 
     // The first snapshot was replaced on day 1, so it expires after day 15.
-    let p = prune(&e.repo, &e.key, DEFAULT_RETENTION_SECS, T0 + 15 * DAY).unwrap();
+    let p = prune(&e.repo, &e.key, DEFAULT_RETENTION_SECS, t0() + 15 * DAY).unwrap();
     assert_eq!(p.snapshots_removed, 0);
-    let p = prune(&e.repo, &e.key, DEFAULT_RETENTION_SECS, T0 + 16 * DAY).unwrap();
+    let p = prune(&e.repo, &e.key, DEFAULT_RETENTION_SECS, t0() + 16 * DAY).unwrap();
     assert_eq!(p.snapshots_removed, 1);
     // big.bin shares its first block with docs/ and its last with small/; the
     // 3 blocks in between hold nothing else and are freed.
@@ -237,8 +241,24 @@ fn prune_keeps_recent_snapshots_and_removes_old_data() {
     assert_eq!(e.repo.store().list_blocks().unwrap().len(), blocks_before - p.blocks_removed);
     assert!(e.repo.find(&r1.id).is_err());
 
-    let p = prune(&e.repo, &e.key, DEFAULT_RETENTION_SECS, T0 + 365 * DAY).unwrap();
+    let p = prune(&e.repo, &e.key, DEFAULT_RETENTION_SECS, t0() + 365 * DAY).unwrap();
     assert_eq!(p.snapshots_kept, 1);
+    restore_latest(&e, &e.out);
+    assert_eq!(tree(&e.src), tree(&e.out));
+}
+
+/// A block nothing references yet (e.g. another device's backup in progress)
+/// survives prune until it is older than the grace period.
+#[test]
+fn prune_spares_new_unreferenced_blocks() {
+    let e = env();
+    backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
+    let orphan = e.repo.store().put_block(&e.key, &mut &b"in-flight"[..], &opts().encode).unwrap();
+    let p = prune(&e.repo, &e.key, DEFAULT_RETENTION_SECS, t0()).unwrap();
+    assert_eq!((p.blocks_removed, p.blocks_too_new), (0, 1));
+    let p = prune(&e.repo, &e.key, DEFAULT_RETENTION_SECS, t0() + 2 * DAY).unwrap();
+    assert_eq!(p.blocks_removed, 1);
+    assert!(!e.repo.store().block_dir(&orphan.block_id).exists());
     restore_latest(&e, &e.out);
     assert_eq!(tree(&e.src), tree(&e.out));
 }
@@ -246,29 +266,29 @@ fn prune_keeps_recent_snapshots_and_removes_old_data() {
 #[test]
 fn deleted_file_survives_14_days_even_when_backups_are_far_apart() {
     let e = env();
-    let (r1, _, _) = backup(&e.repo, &e.key, &e.src, &opts(), T0).unwrap();
+    let (r1, _, _) = backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
     let original = fs::read(e.src.join("photos/big.bin")).unwrap();
     fs::remove_file(e.src.join("photos/big.bin")).unwrap();
-    backup(&e.repo, &e.key, &e.src, &opts(), T0 + 20 * DAY).unwrap();
+    backup(&e.repo, &e.key, &e.src, &opts(), t0() + 20 * DAY).unwrap();
 
-    let p = prune(&e.repo, &e.key, DEFAULT_RETENTION_SECS, T0 + 20 * DAY + DAY / 2).unwrap();
+    let p = prune(&e.repo, &e.key, DEFAULT_RETENTION_SECS, t0() + 20 * DAY + DAY / 2).unwrap();
     assert_eq!(p.snapshots_removed, 0);
     let h1 = e.repo.load_header(&e.key, &r1).unwrap();
     restore(&e.repo, &e.key, &h1, &e.out, Some("photos/big.bin")).unwrap();
     assert_eq!(fs::read(e.out.join("photos/big.bin")).unwrap(), original);
 
-    let p = prune(&e.repo, &e.key, DEFAULT_RETENTION_SECS, T0 + 34 * DAY + DAY / 2).unwrap();
+    let p = prune(&e.repo, &e.key, DEFAULT_RETENTION_SECS, t0() + 34 * DAY + DAY / 2).unwrap();
     assert_eq!(p.snapshots_removed, 1);
 }
 
 #[test]
 fn prune_reads_shared_folders_once() {
     let e = env();
-    backup(&e.repo, &e.key, &e.src, &opts(), T0).unwrap();
+    backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
     write(&e.src, "docs/a.txt", b"v2");
     touch(&e.src.join("docs/a.txt"), 2_000_000_000);
-    backup(&e.repo, &e.key, &e.src, &opts(), T0 + 60).unwrap();
-    let p = prune(&e.repo, &e.key, DEFAULT_RETENTION_SECS, T0 + 120).unwrap();
+    backup(&e.repo, &e.key, &e.src, &opts(), t0() + 60).unwrap();
+    let p = prune(&e.repo, &e.key, DEFAULT_RETENTION_SECS, t0() + 120).unwrap();
     // 8 folder nodes in the first snapshot; the second adds only new docs + root.
     assert_eq!(p.snapshots_kept, 2);
     assert_eq!(p.nodes_visited, 8 + 2);
@@ -284,8 +304,8 @@ fn prune_keeps_blocks_of_identical_folders() {
         fs::create_dir_all(e.src.join("same").join(name).join("cache")).unwrap();
     }
     let one_node_per_block = BackupOptions { tree_block_len: 1, ..opts() };
-    backup(&e.repo, &e.key, &e.src, &one_node_per_block, T0).unwrap();
-    let p = prune(&e.repo, &e.key, DEFAULT_RETENTION_SECS, T0 + 60).unwrap();
+    backup(&e.repo, &e.key, &e.src, &one_node_per_block, t0()).unwrap();
+    let p = prune(&e.repo, &e.key, DEFAULT_RETENTION_SECS, t0() + 60).unwrap();
     assert_eq!(p.blocks_removed, 0, "prune deleted blocks a kept snapshot needs");
     restore_latest(&e, &e.out);
     assert_eq!(tree(&e.src), tree(&e.out));
@@ -294,9 +314,9 @@ fn prune_keeps_blocks_of_identical_folders() {
 #[test]
 fn restores_with_six_pieces_missing_from_every_block() {
     let e = env();
-    backup(&e.repo, &e.key, &e.src, &opts(), T0).unwrap();
-    for id in e.repo.store().list_blocks().unwrap() {
-        let dir = e.repo.store().block_dir(&id);
+    backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
+    for b in e.repo.store().list_blocks().unwrap() {
+        let dir = e.repo.store().block_dir(&b.id);
         for i in 0..PARITY_SHARDS {
             fs::remove_file(dir.join(format!("p{:02}.piece", i * 2))).unwrap();
         }
@@ -308,7 +328,7 @@ fn restores_with_six_pieces_missing_from_every_block() {
 #[test]
 fn partial_restore_of_a_folder_and_a_file() {
     let e = env();
-    let (_, h, _) = backup(&e.repo, &e.key, &e.src, &opts(), T0).unwrap();
+    let (_, h, _) = backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
     let rs = restore(&e.repo, &e.key, &h, &e.out, Some("docs")).unwrap();
     assert_eq!(rs.files, 3);
     let got = tree(&e.out);
@@ -325,7 +345,7 @@ fn partial_restore_of_a_folder_and_a_file() {
 #[test]
 fn listing_shows_every_entry() {
     let e = env();
-    let (_, h, _) = backup(&e.repo, &e.key, &e.src, &opts(), T0).unwrap();
+    let (_, h, _) = backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
     let l = listing(&e, &h);
     assert_eq!(l.len(), 106 + 7);
     assert_eq!(l["photos/big.bin"].size, 300_000);
@@ -335,14 +355,14 @@ fn listing_shows_every_entry() {
 #[test]
 fn another_key_cannot_read_the_repository() {
     let e = env();
-    let (r, _, _) = backup(&e.repo, &e.key, &e.src, &opts(), T0).unwrap();
+    let (r, _, _) = backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
     assert!(e.repo.load_header(&MasterKey::generate(), &r).is_err());
 }
 
 #[test]
 fn repository_contains_no_readable_names_or_content() {
     let e = env();
-    backup(&e.repo, &e.key, &e.src, &opts(), T0).unwrap();
+    backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
     let needles: [&[u8]; 5] = [b"docs", b"notes.md", b"Sparepact secret plans", b"quick brown fox", b"small file 42"];
     let mut stack = vec![e.repo.root().to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -368,7 +388,7 @@ fn repository_contains_no_readable_names_or_content() {
 #[test]
 fn unreadable_previous_snapshot_falls_back_to_a_full_backup() {
     let e = env();
-    let (r1, _, _) = backup(&e.repo, &e.key, &e.src, &opts(), T0).unwrap();
+    let (r1, _, _) = backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
     // Lose 7 of 16 pieces of the block holding the snapshot header.
     let dir = e.repo.store().block_dir(&parse_block_id(&r1.header.block).unwrap());
     for i in 0..7 {
@@ -376,7 +396,7 @@ fn unreadable_previous_snapshot_falls_back_to_a_full_backup() {
     }
     write(&e.src, "after.txt", b"written after the first backup");
 
-    let (_, h2, s2) = backup(&e.repo, &e.key, &e.src, &opts(), T0 + 60).unwrap();
+    let (_, h2, s2) = backup(&e.repo, &e.key, &e.src, &opts(), t0() + 60).unwrap();
     assert_eq!(s2.warnings.len(), 1, "{:?}", s2.warnings);
     assert!(s2.warnings[0].contains("unreadable"));
     assert!(s2.new_snapshot && h2.parent.is_none());
@@ -390,7 +410,7 @@ fn unreadable_previous_snapshot_falls_back_to_a_full_backup() {
 fn symlinks_are_reported_not_followed() {
     let e = env();
     std::os::unix::fs::symlink("/etc/passwd", e.src.join("link")).unwrap();
-    let (_, h, s) = backup(&e.repo, &e.key, &e.src, &opts(), T0).unwrap();
+    let (_, h, s) = backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
     assert_eq!(s.skipped, 1);
     assert!(h.skipped[0].starts_with("link: symlinks"));
     assert!(!listing(&e, &h).contains_key("link"));
@@ -402,7 +422,7 @@ fn many_files_restore_in_batches() {
     for i in 0..5_000 {
         write(&e.src, &format!("many/d{:02}/f{i:05}.txt", i % 50), format!("{i}").as_bytes());
     }
-    let (_, h, _) = backup(&e.repo, &e.key, &e.src, &opts(), T0).unwrap();
+    let (_, h, _) = backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
     let rs = restore(&e.repo, &e.key, &h, &e.out, None).unwrap();
     assert!(rs.failed.is_empty());
     assert_eq!(rs.verified, 5_106);

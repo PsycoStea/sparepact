@@ -20,7 +20,7 @@ use sparepact_core::MasterKey;
 
 use crate::{
     backup::hash_file,
-    repo::Repo,
+    repo::{Repo, SnapshotIndex},
     store::{BlockStore, parse_block_id},
     tree::{Entry, Kind, Node, NodeRef, SnapshotHeader, TreeReader},
 };
@@ -44,8 +44,8 @@ pub struct RestoreStats {
 
 /// Restores a snapshot, or just the file or folder at `include` (a relative
 /// `/`-separated path), into `target`, keeping relative paths.
-pub fn restore(
-    repo: &Repo,
+pub fn restore<S: BlockStore, I: SnapshotIndex>(
+    repo: &Repo<S, I>,
     key: &MasterKey,
     header: &SnapshotHeader,
     target: &Path,

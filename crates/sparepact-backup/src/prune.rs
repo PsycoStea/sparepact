@@ -4,10 +4,13 @@ use anyhow::Result;
 use sparepact_core::MasterKey;
 
 use crate::{
-    repo::{Repo, SnapshotRef},
+    repo::{Repo, SnapshotIndex, SnapshotRef},
     store::BlockStore,
     tree::{Kind, Node, NodeRef, TreeReader},
 };
+
+/// Unreferenced blocks younger than this are never deleted.
+pub const UNREFERENCED_GRACE_SECS: i64 = 24 * 60 * 60;
 
 #[derive(Clone, Debug, Default)]
 pub struct PruneStats {
@@ -15,6 +18,8 @@ pub struct PruneStats {
     pub snapshots_removed: usize,
     pub blocks_kept: usize,
     pub blocks_removed: usize,
+    /// Unreferenced but younger than the grace period, so left alone.
+    pub blocks_too_new: usize,
     /// Folder nodes read (folders shared between snapshots are read once).
     pub nodes_visited: usize,
 }
@@ -29,9 +34,17 @@ pub struct PruneStats {
 /// from creation would expire a deleted file immediately whenever backups
 /// were more than `keep_secs` apart, e.g. after a machine was off for weeks.)
 ///
-/// Every kept snapshot's tree is read before anything is deleted. Must not
-/// run at the same time as a backup into the same repository.
-pub fn prune(repo: &Repo, key: &MasterKey, keep_secs: i64, now: i64) -> Result<PruneStats> {
+/// Every kept snapshot's tree is read before anything is deleted. An
+/// unreferenced block younger than [`UNREFERENCED_GRACE_SECS`] is left alone:
+/// it may belong to a backup still in progress (here or on another device of
+/// the account) whose snapshot isn't recorded yet. Must not run at the same
+/// time as a backup into the same repository on this device.
+pub fn prune<S: BlockStore, I: SnapshotIndex>(
+    repo: &Repo<S, I>,
+    key: &MasterKey,
+    keep_secs: i64,
+    now: i64,
+) -> Result<PruneStats> {
     let snaps = repo.snapshots()?; // oldest first
     let mut by_folder: HashMap<&str, Vec<&SnapshotRef>> = HashMap::new();
     for s in &snaps {
@@ -62,11 +75,13 @@ pub fn prune(repo: &Repo, key: &MasterKey, keep_secs: i64, now: i64) -> Result<P
         repo.delete_snapshot(s)?;
         stats.snapshots_removed += 1;
     }
-    for id in store.list_blocks()? {
-        if live.contains(&hex::encode(id)) {
+    for b in store.list_blocks()? {
+        if live.contains(&hex::encode(b.id)) {
             stats.blocks_kept += 1;
+        } else if now - b.created < UNREFERENCED_GRACE_SECS {
+            stats.blocks_too_new += 1;
         } else {
-            store.delete_block(&id)?;
+            store.delete_block(&b.id)?;
             stats.blocks_removed += 1;
         }
     }

@@ -20,10 +20,10 @@ pub mod store;
 pub mod tree;
 
 pub use backup::{BackupOptions, BackupStats, backup};
-pub use prune::{PruneStats, prune};
-pub use repo::{Repo, SnapshotRef};
+pub use prune::{PruneStats, UNREFERENCED_GRACE_SECS, prune};
+pub use repo::{LocalIndex, Repo, SnapshotIndex, SnapshotRef};
 pub use restore::{RestoreStats, restore};
-pub use store::{BlockSink, BlockStore, LocalStore};
+pub use store::{BlockKind, BlockListing, BlockSink, BlockStore, LocalStore};
 pub use tree::{Entry, Extent, Kind, Node, NodeRef, SnapshotHeader, TreeReader, walk};
 
 /// Deleted files stay restorable this long (DESIGN.md §3).

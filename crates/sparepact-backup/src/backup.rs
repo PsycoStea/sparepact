@@ -18,8 +18,9 @@ use sparepact_core::{EncodeOptions, MasterKey, keys::random_bytes, suite::DEFAUL
 
 use crate::{
     fsmeta::{mode, mtime},
+    repo::SnapshotIndex,
     repo::{Repo, SnapshotRef, source_tag},
-    store::{BlockSink, BlockStore},
+    store::{BlockKind, BlockSink, BlockStore},
     tree::{Entry, Extent, Kind, Node, NodeRef, SnapshotHeader, TREE_FORMAT, TreeReader, TreeWriter},
 };
 
@@ -73,8 +74,8 @@ pub struct BackupStats {
 }
 
 /// Backs up `source` into `repo` as a new snapshot. `now` is Unix seconds.
-pub fn backup(
-    repo: &Repo,
+pub fn backup<S: BlockStore, I: SnapshotIndex>(
+    repo: &Repo<S, I>,
     key: &MasterKey,
     source: &Path,
     opts: &BackupOptions,
@@ -421,7 +422,7 @@ impl<'s> DataPacker<'s> {
             let mut chunk = &buf[..n];
             while !chunk.is_empty() {
                 if self.sink.is_none() {
-                    self.sink = Some(self.store.begin_block(self.key, &self.opts)?);
+                    self.sink = Some(self.store.begin_block(self.key, &self.opts, BlockKind::Data)?);
                 }
                 let sink = self.sink.as_mut().unwrap();
                 let offset = sink.plain_len();
