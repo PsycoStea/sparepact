@@ -4,7 +4,7 @@
 
 A decentralised, **storage-only** backup network. No file sharing, no tokens, no ads.
 
-> Status: **design phase**. The first networking spike ([spike/iroh-transfer](spike/iroh-transfer)) works across networks through home routers with no setup (via relay; direct hole-punching not yet achieved on the pair tested).
+> Status: **design phase**. The first networking spike ([spike/iroh-transfer](spike/iroh-transfer)) works across networks with no router setup: **direct** between two ordinary home connections, relayed on a network that blocks hole-punching.
 
 ## Documents
 
