@@ -100,13 +100,22 @@ impl NetworkStore {
             unique.entry(id).or_insert(dial);
         }
         let futs = unique.into_iter().map(|(id, dial)| async move {
-            let conn = async {
+            // One retry after a short pause: a donor that just restarted (or
+            // whose program was just replaced on Windows) has been seen to
+            // time out once and then answer normally.
+            let attempt = || async {
                 self.endpoint
                     .connect(endpoint_addr(id, dial)?, PIECE_ALPN)
                     .await
                     .map_err(|e| anyhow!("can't reach device {}: {e:#}", &id[..8]))
-            }
-            .await;
+            };
+            let conn = match attempt().await {
+                Ok(c) => Ok(c),
+                Err(_) => {
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    attempt().await
+                }
+            };
             (id.to_string(), conn)
         });
         join_all(futs).await.into_iter().collect()
