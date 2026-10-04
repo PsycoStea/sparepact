@@ -16,7 +16,7 @@ A decentralised, **storage-only** backup network. No file sharing, no tokens, no
 | [spike/](spike/) | Throwaway prototypes that proved networking, erasure coding and storage checks |
 
 ```sh
-cargo test --release --workspace           # 30 tests, including all 8008 piece-loss patterns
+cargo test --release --workspace           # 31 tests, including all 8008 piece-loss patterns
 cargo build --release
 
 # Back up a folder into a local repository (stands in for the network)

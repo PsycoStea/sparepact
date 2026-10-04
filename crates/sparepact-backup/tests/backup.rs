@@ -274,6 +274,23 @@ fn prune_reads_shared_folders_once() {
     assert_eq!(p.nodes_visited, 8 + 2);
 }
 
+/// Identical folders (here: empty ones) have the same node hash but each copy
+/// is stored separately. With one node per tree block, prune must keep every
+/// copy's block, not just the first one it visits.
+#[test]
+fn prune_keeps_blocks_of_identical_folders() {
+    let e = env();
+    for name in ["a", "b", "c", "d"] {
+        fs::create_dir_all(e.src.join("same").join(name).join("cache")).unwrap();
+    }
+    let one_node_per_block = BackupOptions { tree_block_len: 1, ..opts() };
+    backup(&e.repo, &e.key, &e.src, &one_node_per_block, T0).unwrap();
+    let p = prune(&e.repo, &e.key, DEFAULT_RETENTION_SECS, T0 + 60).unwrap();
+    assert_eq!(p.blocks_removed, 0, "prune deleted blocks a kept snapshot needs");
+    restore_latest(&e, &e.out);
+    assert_eq!(tree(&e.src), tree(&e.out));
+}
+
 #[test]
 fn restores_with_six_pieces_missing_from_every_block() {
     let e = env();

@@ -74,7 +74,8 @@ pub fn prune(repo: &Repo, key: &MasterKey, keep_secs: i64, now: i64) -> Result<P
 }
 
 /// Adds every tree and data block reachable from `root` to `live`. A folder
-/// already visited (via another snapshot) is skipped with everything below it.
+/// already visited (identical content, e.g. via another snapshot) isn't
+/// descended into again.
 fn mark_live(
     reader: &mut TreeReader,
     root: &NodeRef,
@@ -83,10 +84,14 @@ fn mark_live(
 ) -> Result<()> {
     let mut stack = vec![root.clone()];
     while let Some(r) = stack.pop() {
+        // Mark the block before the visited check: identical folders (e.g. empty
+        // ones) share a hash but each copy is stored at its own location, so
+        // every copy's block must stay. Skipping the descent is still safe,
+        // since identical nodes point at identical children.
+        live.insert(r.block.clone());
         if !visited.insert(r.hash.clone()) {
             continue;
         }
-        live.insert(r.block.clone());
         let node: Node = reader.read(&r)?;
         for e in node.entries {
             match e.kind {

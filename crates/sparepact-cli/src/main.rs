@@ -183,6 +183,9 @@ fn main() -> Result<()> {
                 s.block_decodes
             );
             println!("  verified {} of {} files", s.verified, s.files);
+            for w in &s.warnings {
+                println!("  warning: {w}");
+            }
             for f in &s.failed {
                 println!("  FAILED {f}");
             }

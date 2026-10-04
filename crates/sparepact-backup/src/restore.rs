@@ -36,6 +36,8 @@ pub struct RestoreStats {
     pub verified: u64,
     /// Files that didn't verify, with the reason.
     pub failed: Vec<String>,
+    /// Non-fatal problems, e.g. a folder's timestamp couldn't be set.
+    pub warnings: Vec<String>,
     /// Data blocks rebuilt (a block may be rebuilt once per batch that needs it).
     pub block_decodes: usize,
 }
@@ -99,8 +101,12 @@ pub fn restore(
     r.flush()?;
     // Folder timestamps and permissions last: writing files inside a folder
     // would change its modified time, and a read-only folder would block them.
+    // Not fatal: some platforms can't set a folder's timestamp (e.g. opening a
+    // folder as a file fails on Windows), and the files themselves are fine.
     for (path, e) in &r.dir_meta {
-        set_metadata(path, e)?;
+        if let Err(err) = set_metadata(path, e) {
+            r.stats.warnings.push(format!("{}: couldn't restore folder timestamp/permissions: {err}", path.display()));
+        }
     }
     Ok(r.stats)
 }
