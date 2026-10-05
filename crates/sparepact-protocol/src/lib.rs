@@ -114,6 +114,14 @@ pub struct CheckinResponse {
     /// Storage checks to answer now (`POST /v0/challenges/{id}`).
     #[serde(default)]
     pub challenges: Vec<Challenge>,
+    /// Owner devices: blocks of this account to repair (docs/research/repair.md).
+    #[serde(default)]
+    pub repairs: Vec<RepairJob>,
+    /// Donor devices: send a reconcile (`POST /v0/reconcile`) now. Devices
+    /// also reconcile on their own at startup and when a storage location
+    /// goes offline or comes back.
+    #[serde(default)]
+    pub reconcile: bool,
 }
 
 /// A storage check (DESIGN.md §5): prove this device still holds a piece by
@@ -263,6 +271,125 @@ pub struct SnapshotList {
     pub snapshots: Vec<SnapshotRecord>,
 }
 
+/// A piece a donor actually holds, for reconcile.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HeldPiece {
+    pub block_id: String,
+    pub index: u8,
+    /// When it was stored here (Unix seconds). The coordinator leaves young
+    /// unknown pieces alone: their block's commit may still be on its way.
+    pub stored_at: i64,
+}
+
+/// `POST /v0/reconcile`, from a donor device: the pieces it actually holds,
+/// so the coordinator can find lost pieces and surplus ones.
+///
+/// Sent in pages, each covering the block IDs in `(after, through]` (either
+/// end open when `None`). Pages split only between blocks, never inside one,
+/// and together cover every block ID, so the coordinator can compare each
+/// page on its own: nothing is kept between requests. Build them with
+/// [`reconcile_pages`]. IDs compare as byte strings: in SQL use byte-order
+/// collation (Postgres `COLLATE "C"`), or the two sides may disagree on ranges.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReconcileRequest {
+    pub after: Option<String>,
+    pub through: Option<String>,
+    /// Every held piece with a block ID in the range.
+    pub held: Vec<HeldPiece>,
+    /// Set while one of this device's storage locations is offline (a drive
+    /// unplugged or missing), from the time it went offline. Expected pieces
+    /// not listed may be on it, so they count as unavailable from then, not
+    /// lost now (DESIGN.md §5: lost after the offline grace).
+    pub offline_since: Option<i64>,
+}
+
+impl ReconcileRequest {
+    /// Is `block_id` inside this page's range?
+    pub fn covers(&self, block_id: &str) -> bool {
+        self.after.as_deref().is_none_or(|a| block_id > a) && self.through.as_deref().is_none_or(|t| block_id <= t)
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReconcileResponse {
+    /// Held here but not expected here: left over from an upload whose commit
+    /// failed, or already rebuilt elsewhere by repair. Delete them; nothing
+    /// needs to be reported back (a later reconcile would list them again).
+    pub delete: Vec<PieceAddr>,
+    /// Expected here but not listed: now counted lost (or unavailable, with
+    /// `offline_since`).
+    pub missing: u32,
+    /// Unknown pieces younger than the coordinator's orphan window, left
+    /// alone this time.
+    pub kept_young: u32,
+}
+
+/// Splits a donor's held pieces into reconcile pages of at most about
+/// `max_pieces` each (a block's pieces always stay together, so a page can go
+/// over when one block has many), covering every block ID between them.
+/// Always returns at least one page, so a donor holding nothing still tells
+/// the coordinator so.
+pub fn reconcile_pages(
+    mut held: Vec<HeldPiece>,
+    max_pieces: usize,
+    offline_since: Option<i64>,
+) -> Vec<ReconcileRequest> {
+    held.sort_by(|a, b| (&a.block_id, a.index).cmp(&(&b.block_id, b.index)));
+    let max_pieces = max_pieces.max(1);
+    let mut pages = Vec::new();
+    let mut after: Option<String> = None;
+    let mut page: Vec<HeldPiece> = Vec::new();
+    let mut rest = held.into_iter().peekable();
+    while let Some(p) = rest.next() {
+        let block_ends = rest.peek().is_none_or(|n| n.block_id != p.block_id);
+        let block_id = p.block_id.clone();
+        page.push(p);
+        if block_ends && page.len() >= max_pieces && rest.peek().is_some() {
+            let through = Some(block_id);
+            pages.push(ReconcileRequest {
+                after: after.clone(),
+                through: through.clone(),
+                held: std::mem::take(&mut page),
+                offline_since,
+            });
+            after = through;
+        }
+    }
+    pages.push(ReconcileRequest { after, through: None, held: page, offline_since });
+    pages
+}
+
+/// A block of the caller's account that has lost pieces, leased to this
+/// device to repair: fetch any 10 of its pieces (`GET /v0/blocks/{id}`),
+/// regenerate the `missing` ones (no key needed), ask where they go, upload
+/// them and commit. Another device gets the job if the lease runs out.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RepairJob {
+    pub id: String,
+    pub block_id: String,
+    /// Piece indices to regenerate.
+    pub missing: Vec<u8>,
+    pub lease_expires: i64,
+}
+
+/// `POST /v0/blocks/{block_id}/repair-placement`: where should the
+/// regenerated pieces go? Placement counts the block's surviving pieces
+/// against its limits (DESIGN.md §4).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RepairPlacementRequest {
+    pub job_id: String,
+    pub indices: Vec<u8>,
+}
+
+/// `POST /v0/blocks/{block_id}/repair`: record where the regenerated pieces
+/// went. Each must carry its new donor's receipt, and its hash must equal the
+/// one recorded when the block was first committed.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RepairCommitRequest {
+    pub job_id: String,
+    pub pieces: Vec<CommittedPiece>,
+}
+
 /// Body of every non-2xx response.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ErrorBody {
@@ -272,4 +399,67 @@ pub struct ErrorBody {
 /// True for lowercase hex of exactly `bytes` bytes.
 pub fn is_hex_id(s: &str, bytes: usize) -> bool {
     s.len() == bytes * 2 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn held(block: &str, index: u8) -> HeldPiece {
+        HeldPiece { block_id: block.repeat(32), index, stored_at: 0 }
+    }
+
+    #[test]
+    fn empty_holder_still_sends_one_open_page() {
+        let pages = reconcile_pages(Vec::new(), 100, None);
+        assert_eq!(pages.len(), 1);
+        assert!(pages[0].after.is_none() && pages[0].through.is_none() && pages[0].held.is_empty());
+        assert!(pages[0].covers(&"7".repeat(32)));
+    }
+
+    /// Pages tile the whole ID space, never split a block, and every piece
+    /// lands in the one page that covers its block.
+    #[test]
+    fn pages_tile_the_id_space_and_keep_blocks_together() {
+        let mut pieces = Vec::new();
+        for b in ["0", "3", "5", "9", "a", "c", "f"] {
+            for i in 0..3 {
+                pieces.push(held(b, i));
+            }
+        }
+        pieces.reverse(); // order doesn't matter
+        let pages = reconcile_pages(pieces.clone(), 4, Some(42));
+        assert!(pages.len() > 1);
+        assert!(pages[0].after.is_none());
+        assert!(pages.last().unwrap().through.is_none());
+        for w in pages.windows(2) {
+            assert_eq!(w[0].through, w[1].after, "pages must be contiguous");
+        }
+        for p in &pieces {
+            let covering: Vec<_> = pages.iter().filter(|pg| pg.covers(&p.block_id)).collect();
+            assert_eq!(covering.len(), 1, "exactly one page covers {}", p.block_id);
+            assert!(covering[0].held.contains(p));
+        }
+        // An ID between held blocks is covered by exactly one page too.
+        assert_eq!(pages.iter().filter(|pg| pg.covers(&"4".repeat(32))).count(), 1);
+        assert!(pages.iter().all(|pg| pg.offline_since == Some(42)));
+        assert_eq!(pages.iter().map(|pg| pg.held.len()).sum::<usize>(), pieces.len());
+    }
+
+    #[test]
+    fn a_big_block_is_never_split() {
+        let pieces: Vec<_> = (0..16).map(|i| held("b", i)).collect();
+        let pages = reconcile_pages(pieces, 4, None);
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[0].held.len(), 16);
+    }
+
+    /// New response fields default, so agents and coordinators of different
+    /// versions keep understanding each other.
+    #[test]
+    fn checkin_response_without_new_fields_still_parses() {
+        let old = r#"{"server_time":1,"observed_ip":"10.0.0.1","delete_pieces":[],"next_checkin_secs":300}"#;
+        let r: CheckinResponse = serde_json::from_str(old).unwrap();
+        assert!(r.challenges.is_empty() && r.repairs.is_empty() && !r.reconcile);
+    }
 }

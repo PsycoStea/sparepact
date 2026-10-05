@@ -3029,6 +3029,7 @@ dependencies = [
  "ed25519-dalek",
  "hex",
  "serde",
+ "serde_json",
  "sparepact-core",
  "thiserror 2.0.21",
 ]

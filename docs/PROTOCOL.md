@@ -1,6 +1,6 @@
 # Sparepact Coordinator Protocol (v0)
 
-> Status: **draft v0** (2026-10-04), alpha only. This is the published spec referred to in DESIGN.md §8: the coordinator's code is separate, but anything that speaks this protocol can talk to it. The machine-readable version is the [`sparepact-protocol`](../crates/sparepact-protocol) crate.
+> Status: **draft v0** (2026-10-04; reconcile and repair types added 2026-10-05, not yet served), alpha only. This is the published spec referred to in DESIGN.md §8: the coordinator's code is separate, but anything that speaks this protocol can talk to it. The machine-readable version is the [`sparepact-protocol`](../crates/sparepact-protocol) crate.
 
 The coordinator only handles **metadata**: accounts, devices, where pieces are, and snapshot pointers. File data never passes through it. Pieces travel device-to-device over iroh.
 
@@ -68,11 +68,14 @@ sparepact-v0-receipt
 | `DELETE /v0/devices/{device_id}` | any account device | → 204 | Remove a device |
 | `POST /v0/checkin` | any device | `CheckinRequest` → `CheckinResponse` | Every few minutes: free space, how to dial it, and acknowledgement of deleted pieces |
 | `POST /v0/challenges/{id}` | the challenged device | `ChallengeAnswer` → `ChallengeResult` | Answer a storage check from `CheckinResponse.challenges` |
+| `POST /v0/reconcile` | donor device | `ReconcileRequest` → `ReconcileResponse` | **Repair (in progress):** what the donor actually holds, one page of block IDs at a time; the reply says what to delete |
 | `POST /v0/placements` | owner device | `PlacementRequest` → `Placement` | Choose 16 target devices for a block |
 | `POST /v0/blocks/{block_id}` | owner device | `CommitBlockRequest` → 201 | Record where a block's pieces were stored (with receipts) |
 | `GET /v0/blocks` | owner device | → `BlockList` | The account's blocks: ID, kind, commit time (prune uses the time for its grace period) |
 | `GET /v0/blocks/{block_id}` | owner device | → `BlockLocation` | Where to fetch a block's pieces |
 | `DELETE /v0/blocks/{block_id}` | owner device | → 204 | Delete a block. Its donors are told at their next check-in |
+| `POST /v0/blocks/{block_id}/repair-placement` | owner device holding the repair job | `RepairPlacementRequest` → `Placement` | **Repair (in progress):** targets for the regenerated pieces only |
+| `POST /v0/blocks/{block_id}/repair` | owner device holding the repair job | `RepairCommitRequest` → 204 | **Repair (in progress):** record where the regenerated pieces went |
 | `POST /v0/snapshots` | owner device | `SnapshotRecord` → 201 | Record a snapshot pointer |
 | `GET /v0/snapshots` | owner device | → `SnapshotList` | List the account's snapshots |
 | `DELETE /v0/snapshots/{id}` | owner device | → 204 | Remove a snapshot pointer |
@@ -110,6 +113,34 @@ At a check-in, the coordinator may include challenges. Each names a piece the de
 
 v0 records and displays results. Strikes and penalties come later.
 
+### Reconcile (repair, in progress)
+
+A donor tells the coordinator what it **actually** holds, so that lost pieces and leftover ones are found without waiting for a storage check to land on them. It does this at startup, when a storage location goes offline or comes back, and whenever a check-in response sets `reconcile`.
+
+- **Pages:** each `ReconcileRequest` covers the block IDs in `(after, through]` (open at either end when null) and lists every held piece in that range with when it was stored. Pages split only between blocks and together cover every block ID, so the coordinator compares each page on its own. A donor holding nothing still sends one open page. `reconcile_pages` in the protocol crate builds them. Block IDs compare as plain byte strings (lowercase hex, so byte order is numeric order); a coordinator storing them in SQL must compare with byte-order collation (Postgres: `COLLATE "C"`), or it may disagree with the device about which page a block is in.
+- **Comparing one page:**
+
+| Coordinator expects it here | Device lists it | Result |
+|---|---|---|
+| yes | yes | nothing |
+| yes | no | **lost** (self-reported: no strike under the penalty policy). With `offline_since` set, **unavailable** from that time instead, and lost after the offline grace |
+| no | yes, stored more than the orphan window ago | in `delete` (an upload whose commit failed, or a piece already rebuilt elsewhere) |
+| no | yes, younger | left alone (`kept_young`): its block's commit may still be on its way |
+
+The device deletes what's in `delete` and frees the space. Nothing is acknowledged: if a deletion fails, the next reconcile lists the piece again.
+
+### Repair (in progress)
+
+When a block's pieces that aren't lost drop to 12 of 16, the coordinator gives one of the owner's devices a `RepairJob` at check-in (`CheckinResponse.repairs`), leased for a time. The device:
+
+1. fetches any 10 available pieces (`GET /v0/blocks/{id}`), checking each against its recorded hash;
+2. regenerates the `missing` indices with `sparepact_core::regenerate_pieces`. Nothing is decrypted, so no key is needed, and each regenerated piece is byte-identical to the one that was lost;
+3. asks `POST /v0/blocks/{id}/repair-placement` where they go. Placement counts the surviving pieces against its limits;
+4. uploads them with the piece protocol, as for a new block, collecting receipts;
+5. commits with `POST /v0/blocks/{id}/repair`. The coordinator checks each receipt and that each piece's hash equals the one recorded at the first commit, then moves those pieces to their new holders.
+
+If the lease runs out first, the job goes to another of the owner's devices. Devices that still hold an old copy of a repaired piece are told to delete it at their next reconcile.
+
 ## Placement (DESIGN.md §4)
 
 The coordinator applies the production rules:
@@ -129,4 +160,4 @@ ALPN `sparepact/piece/0`, one bidirectional stream per request. STORE sends a he
 
 ## Not in v0 (planned)
 
-Repair scheduling, storage-check penalties (strikes, stars), credit/stars/allowance enforcement, email verification, legal-order deletion tooling, and graceful device exit.
+Peer repair (owner offline), storage-check penalties (strikes, stars), credit/stars/allowance enforcement, email verification, legal-order deletion tooling, and graceful device exit.
