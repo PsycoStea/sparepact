@@ -86,6 +86,16 @@ pub async fn run(state: &State, opts: RunOptions) -> Result<()> {
             warn!("storage location: {event}");
             reconcile_due = cfg.can_donate;
         }
+        // Reconcile before checking in when this device knows its holdings
+        // changed (startup, a drive gone or back): the coordinator then knows
+        // which pieces are gone before it picks storage checks, so it never
+        // challenges one this device is about to report (lab tests 4 and 5).
+        if reconcile_due {
+            match reconcile(&store, &coord).await {
+                Ok(()) => reconcile_due = false,
+                Err(e) => warn!("reconcile failed: {e:#}"),
+            }
+        }
         let req = CheckinRequest {
             offered_bytes: store.offered(),
             free_bytes: store.free(),
@@ -129,6 +139,8 @@ pub async fn run(state: &State, opts: RunOptions) -> Result<()> {
                         start_repair(net.clone(), repairing.clone(), job);
                     }
                 }
+                // Asked for by the coordinator (its interval, or this device
+                // just came back), or still due after a failed attempt.
                 if cfg.can_donate && (reconcile_due || r.reconcile) {
                     match reconcile(&store, &coord).await {
                         Ok(()) => reconcile_due = false,
