@@ -22,7 +22,6 @@ use std::{
 };
 
 use anyhow::{Result, bail};
-use fs4::FileExt;
 use serde::{Deserialize, Serialize};
 
 pub const RESERVATION_FILE: &str = "sparepact-reserved.bin";
@@ -367,11 +366,59 @@ fn set_reservation(dir: &Path, len: u64) -> io::Result<u64> {
     if len < current {
         f.set_len(len)?;
     } else if len > current {
-        f.allocate(len)?;
+        preallocate(&f, len)?;
         f.set_len(len)?;
     }
     f.sync_all()?;
+    check_allocated(&f, len)?;
     Ok(len)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn preallocate(f: &File, len: u64) -> io::Result<()> {
+    fs4::FileExt::allocate(f, len)
+}
+
+/// fs4 (via rustix) asks APFS for contiguous space first, without
+/// F_ALLOCATEALL. When the disk is busy that can succeed with only part of
+/// the space allocated, and the rest of the file is left sparse. Ask for all
+/// of it, contiguous or not: all-or-nothing.
+#[cfg(target_os = "macos")]
+fn preallocate(f: &File, len: u64) -> io::Result<()> {
+    use std::os::unix::{fs::MetadataExt, io::AsRawFd};
+    let have = f.metadata()?.blocks() * 512;
+    if have >= len {
+        return Ok(());
+    }
+    let mut store = libc::fstore_t {
+        fst_flags: libc::F_ALLOCATEALL,
+        fst_posmode: libc::F_PEOFPOSMODE,
+        fst_offset: 0,
+        fst_length: libc::off_t::try_from(len - have).map_err(io::Error::other)?,
+        fst_bytesalloc: 0,
+    };
+    // SAFETY: F_PREALLOCATE takes a pointer to an fstore_t that outlives the call.
+    if unsafe { libc::fcntl(f.as_raw_fd(), libc::F_PREALLOCATE, &mut store) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// A reservation that is partly sparse reserves nothing for that part, so
+/// treat it as a failure (the caller falls back to an honest quota).
+#[cfg(unix)]
+fn check_allocated(f: &File, len: u64) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let have = f.metadata()?.blocks() * 512;
+    if have < len {
+        return Err(io::Error::other(format!("only {have} of {len} bytes could really be reserved")));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn check_allocated(_f: &File, _len: u64) -> io::Result<()> {
+    Ok(())
 }
 
 #[cfg(test)]
@@ -532,7 +579,11 @@ mod tests {
         let l = Locations::open(&[cfg(t.path(), 1 << 50)]); // a petabyte
         assert!(matches!(l.locations()[0].reservation, Reservation::QuotaOnly(_)));
         assert!(!t.path().join(RESERVATION_FILE).exists());
+        // Tests running in parallel share the disk and may claim space between
+        // the two readings, so allow some slack: the point is that the
+        // petabyte offered is never promised.
         let disk = fs4::available_space(t.path()).unwrap();
-        assert!(l.free() <= disk.saturating_sub(QUOTA_ONLY_MARGIN), "never promise more than the disk has");
+        let slack = 200_000_000;
+        assert!(l.free() <= (disk + slack).saturating_sub(QUOTA_ONLY_MARGIN), "never promise more than the disk has");
     }
 }

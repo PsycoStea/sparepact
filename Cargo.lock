@@ -2971,6 +2971,7 @@ dependencies = [
  "futures",
  "hex",
  "iroh",
+ "libc",
  "reqwest",
  "rustls",
  "serde",
