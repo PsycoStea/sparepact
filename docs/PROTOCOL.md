@@ -117,6 +117,7 @@ v0 records and displays results. Strikes and penalties come later.
 
 A donor tells the coordinator what it **actually** holds, so that lost pieces and leftover ones are found without waiting for a storage check to land on them. It does this at startup, when a storage location goes offline or comes back, and whenever a check-in response sets `reconcile`.
 
+- **Size:** a request body is limited to 1 MiB, so a page should list at most about 5,000 pieces.
 - **Pages:** each `ReconcileRequest` covers the block IDs in `(after, through]` (open at either end when null) and lists every held piece in that range with when it was stored. Pages split only between blocks and together cover every block ID, so the coordinator compares each page on its own. A donor holding nothing still sends one open page. `reconcile_pages` in the protocol crate builds them. Block IDs compare as plain byte strings (lowercase hex, so byte order is numeric order); a coordinator storing them in SQL must compare with byte-order collation (Postgres: `COLLATE "C"`), or it may disagree with the device about which page a block is in.
 - **Comparing one page:**
 
@@ -124,8 +125,9 @@ A donor tells the coordinator what it **actually** holds, so that lost pieces an
 |---|---|---|
 | yes | yes | nothing |
 | yes | no | **lost** (self-reported: no strike under the penalty policy). With `offline_since` set, **unavailable** from that time instead, and lost after the offline grace |
-| no | yes, stored more than the orphan window ago | in `delete` (an upload whose commit failed, or a piece already rebuilt elsewhere) |
-| no | yes, younger | left alone (`kept_young`): its block's commit may still be on its way |
+| no: the block exists but this piece now belongs to another device | yes | in `delete` (already rebuilt elsewhere by repair) |
+| no | yes, but its upload is still open (a placement for it exists) or it's younger than the orphan window | left alone (`kept`): its block's commit may still be on its way |
+| no, and the coordinator has no record of the block | yes, old | in `delete`, but only up to a safety limit per reconcile; the rest are `kept` and shown on the status page. Guards against mass deletion if the coordinator's database were ever restored from an older copy |
 
 The device deletes what's in `delete` and frees the space. Nothing is acknowledged: if a deletion fails, the next reconcile lists the piece again.
 

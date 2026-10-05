@@ -319,9 +319,10 @@ pub struct ReconcileResponse {
     /// Expected here but not listed: now counted lost (or unavailable, with
     /// `offline_since`).
     pub missing: u32,
-    /// Unknown pieces younger than the coordinator's orphan window, left
-    /// alone this time.
-    pub kept_young: u32,
+    /// Unknown pieces left alone this time: young ones (their block's commit
+    /// may still be on its way) and any held back by the coordinator's safety
+    /// limit on deleting pieces of blocks it has no record of.
+    pub kept: u32,
 }
 
 /// Splits a donor's held pieces into reconcile pages of at most about
