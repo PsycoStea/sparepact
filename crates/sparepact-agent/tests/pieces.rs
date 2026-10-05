@@ -163,3 +163,34 @@ async fn storage_check_proofs_verify_against_the_piece_hash() {
     assert!(d.store.prove(&block, 5, 0, 1024).unwrap_err().to_string().contains("not held"));
     assert!(d.store.prove(&block, 4, payload_len, 1024).is_err());
 }
+
+/// Reconcile's view of the donor: pieces still on disk are listed with their
+/// file time; one deleted by hand is left out and forgotten, so its space
+/// goes back to the reservation (no restart needed).
+#[tokio::test(flavor = "multi_thread")]
+async fn reconcile_inventory_lists_held_pieces_and_forgets_deleted_ones() {
+    let t = tempfile::tempdir().unwrap();
+    let d = donor(t.path(), 10_000_000).await;
+    let (block, hs) = pieces(t.path());
+    let (_ep, conn) = owner_conn(&d).await;
+    for i in [1usize, 4, 7] {
+        store_piece(&conn, &hs[i], &t.path().join(format!("p{i:02}.piece"))).await.unwrap();
+    }
+    let start = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+
+    let (mut held, forgotten, offline) = d.store.reconcile_inventory();
+    held.sort_by_key(|p| p.index);
+    assert_eq!(held.iter().map(|p| p.index).collect::<Vec<_>>(), [1, 4, 7]);
+    assert!(held.iter().all(|p| p.block_id == block && (start - p.stored_at).abs() < 60));
+    assert_eq!((forgotten, offline), (0, None));
+
+    // Someone deletes piece 4 by hand while the agent runs.
+    let piece4 = t.path().join("pieces").join(&block).join("04.piece");
+    std::fs::remove_file(&piece4).unwrap();
+    let used_before = d.store.used();
+    let (held, forgotten, _) = d.store.reconcile_inventory();
+    assert_eq!(forgotten, 1);
+    assert_eq!(held.iter().map(|p| p.index).filter(|&i| i == 4).count(), 0);
+    assert_eq!(d.store.used(), used_before - hs[4].piece_len, "its space goes back to the reservation");
+    assert_eq!(d.store.reconcile_inventory().1, 0, "forgotten once");
+}

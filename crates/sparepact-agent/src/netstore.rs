@@ -12,8 +12,11 @@
 //! must be called from a blocking thread (e.g. `spawn_blocking`); they drive
 //! async work with the runtime `Handle`.
 //!
-//! v0 limitation: pieces uploaded for a block whose commit then fails stay on
-//! their donors as orphans until donors reconcile with the coordinator.
+//! Repairing a block ([`NetworkStore::repair`]) reuses both halves: fetch any
+//! 10 pieces, regenerate the lost ones without the key, upload, commit.
+//!
+//! Pieces uploaded for a block whose commit then fails stay on their donors
+//! until the donors reconcile with the coordinator (after its orphan window).
 
 use std::{
     collections::HashMap,
@@ -33,11 +36,13 @@ use sparepact_core::{
     BlockInfo, BlockWriter, DecodeReport, EncodeOptions, MasterKey, decode_block,
     keys::random_bytes,
     piece::verify_piece,
+    regenerate_pieces,
     suite::{DATA_SHARDS, TOTAL_SHARDS},
 };
 use sparepact_protocol::{
     BlockKind as WireKind, BlockList, BlockLocation, CommitBlockRequest, CommittedPiece, DialInfo, HeaderPointer,
-    PieceLocation, Placement, PlacementRequest, SnapshotList, SnapshotRecord,
+    PieceLocation, PieceTarget, Placement, PlacementRequest, RepairCommitRequest, RepairJob, RepairPlacementRequest,
+    SnapshotList, SnapshotRecord,
 };
 use tokio::runtime::Handle;
 
@@ -134,14 +139,44 @@ impl NetworkStore {
         if placement.targets.len() != TOTAL_SHARDS {
             bail!("placement returned {} targets", placement.targets.len());
         }
-        let conns = self.connect_all(placement.targets.iter().map(|t| (t.device_id.as_str(), &t.dial))).await;
-        let uploads = placement.targets.iter().map(|t| {
+        let hashes: HashMap<u8, String> =
+            (0..TOTAL_SHARDS).map(|i| (i as u8, info.piece_hashes[i].to_hex().to_string())).collect();
+        let pieces = self
+            .store_on(&block_id, &placement.targets, &hashes, info.piece_len, dir)
+            .await
+            .with_context(|| format!("uploading block {}", &block_id[..8]))?;
+        self.coord
+            .send_empty(
+                "POST",
+                &format!("/v0/blocks/{block_id}"),
+                Some(&CommitBlockRequest { kind, piece_len: info.piece_len, pieces }),
+            )
+            .await?;
+        let mut s = self.stats.lock().unwrap();
+        s.blocks_stored += 1;
+        s.pieces_up += TOTAL_SHARDS;
+        s.bytes_up += info.piece_len * TOTAL_SHARDS as u64;
+        Ok(())
+    }
+
+    /// Sends the piece files `dir/pNN.piece` to their placement targets in
+    /// parallel (one retry each) and returns them with the donors' receipts.
+    async fn store_on(
+        &self,
+        block_id: &str,
+        targets: &[PieceTarget],
+        hashes: &HashMap<u8, String>,
+        piece_len: u64,
+        dir: &Path,
+    ) -> Result<Vec<CommittedPiece>> {
+        let conns = self.connect_all(targets.iter().map(|t| (t.device_id.as_str(), &t.dial))).await;
+        let uploads = targets.iter().map(|t| {
             let conn = conns.get(&t.device_id);
             let header = StoreHeader {
-                block_id: block_id.clone(),
+                block_id: block_id.to_string(),
                 index: t.index,
-                piece_hash: info.piece_hashes[t.index as usize].to_hex().to_string(),
-                piece_len: info.piece_len,
+                piece_hash: hashes.get(&t.index).cloned().unwrap_or_default(),
+                piece_len,
             };
             let path = dir.join(format!("p{:02}.piece", t.index));
             async move {
@@ -162,19 +197,69 @@ impl NetworkStore {
                 })
             }
         });
-        let pieces = try_join_all(uploads).await.with_context(|| format!("uploading block {}", &block_id[..8]))?;
+        try_join_all(uploads).await
+    }
+
+    /// Owner repair (docs/research/repair.md §4): fetches any 10 of the
+    /// block's pieces, regenerates the lost ones byte for byte (no key needed:
+    /// nothing is decrypted), asks where they go, uploads them and commits.
+    /// Returns how many pieces were rebuilt.
+    pub async fn repair(&self, job: &RepairJob) -> Result<usize> {
+        let dir = self.scratch()?;
+        let result = self.repair_in(job, &dir).await;
+        let _ = fs::remove_dir_all(&dir);
+        result.with_context(|| format!("repairing block {}", &job.block_id[..8.min(job.block_id.len())]))
+    }
+
+    async fn repair_in(&self, job: &RepairJob, dir: &Path) -> Result<usize> {
+        let fetched = dir.join("fetched");
+        let rebuilt = dir.join("rebuilt");
+        fs::create_dir_all(&fetched)?;
+        fs::create_dir_all(&rebuilt)?;
+        let (paths, _) = self.download(&job.block_id, &fetched).await?;
+
+        let (missing, out) = (job.missing.clone(), rebuilt.clone());
+        let report = tokio::task::spawn_blocking(move || -> Result<_> {
+            let inputs =
+                paths.iter().map(|p| File::open(p).map(BufReader::new)).collect::<std::io::Result<Vec<_>>>()?;
+            let sinks = missing
+                .iter()
+                .map(|&i| Ok((i, BufWriter::new(File::create(out.join(format!("p{i:02}.piece")))?))))
+                .collect::<std::io::Result<Vec<_>>>()?;
+            let (report, sinks) = regenerate_pieces(inputs, sinks)?;
+            for (_, s) in sinks {
+                s.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+            }
+            Ok(report)
+        })
+        .await??;
+        if hex::encode(report.block_id) != job.block_id {
+            bail!("the fetched pieces belong to another block");
+        }
+
+        let block_id = &job.block_id;
+        let placement: Placement = self
+            .coord
+            .send(
+                "POST",
+                &format!("/v0/blocks/{block_id}/repair-placement"),
+                Some(&RepairPlacementRequest { job_id: job.id.clone(), indices: job.missing.clone() }),
+            )
+            .await?;
+        let hashes: HashMap<u8, String> = report.rebuilt.iter().map(|(i, h)| (*i, h.to_hex().to_string())).collect();
+        let pieces = self.store_on(block_id, &placement.targets, &hashes, report.piece_len, &rebuilt).await?;
+        let n = pieces.len();
         self.coord
             .send_empty(
                 "POST",
-                &format!("/v0/blocks/{block_id}"),
-                Some(&CommitBlockRequest { kind, piece_len: info.piece_len, pieces }),
+                &format!("/v0/blocks/{block_id}/repair"),
+                Some(&RepairCommitRequest { job_id: job.id.clone(), pieces }),
             )
             .await?;
         let mut s = self.stats.lock().unwrap();
-        s.blocks_stored += 1;
-        s.pieces_up += TOTAL_SHARDS;
-        s.bytes_up += info.piece_len * TOTAL_SHARDS as u64;
-        Ok(())
+        s.pieces_up += n;
+        s.bytes_up += report.piece_len * n as u64;
+        Ok(n)
     }
 
     /// Fetches enough verified pieces of a block into `dir`.

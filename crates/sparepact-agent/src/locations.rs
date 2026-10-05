@@ -51,6 +51,8 @@ pub struct Location {
     pub used: u64,
     pub reservation: Reservation,
     pub online: bool,
+    /// When it went offline (Unix seconds), while it is.
+    pub offline_since: Option<i64>,
     pub problem: Option<String>,
 }
 
@@ -82,6 +84,7 @@ impl Locations {
             used: 0,
             reservation: Reservation::QuotaOnly(String::new()),
             online: false,
+            offline_since: None,
             problem: None,
         };
         let scanned = (|| -> io::Result<Vec<((String, u8), u64)>> {
@@ -106,7 +109,10 @@ impl Locations {
                     }
                 };
             }
-            Err(e) => loc.problem = Some(format!("unavailable: {e}")),
+            Err(e) => {
+                loc.problem = Some(format!("unavailable: {e}"));
+                loc.offline_since = Some(unix_now());
+            }
         }
         loc
     }
@@ -142,6 +148,21 @@ impl Locations {
     /// Donated space on locations that are online.
     pub fn offered(&self) -> u64 {
         self.locs.iter().filter(|l| l.online).map(|l| l.quota).sum()
+    }
+
+    /// Since when a storage location has been offline (the earliest, if
+    /// several are), for reconcile: pieces this device can't list may be there.
+    pub fn offline_since(&self) -> Option<i64> {
+        self.locs.iter().filter(|l| !l.online).map(|l| l.offline_since.unwrap_or_else(unix_now)).min()
+    }
+
+    /// Held pieces on online locations, with where each should be on disk.
+    pub fn inventory(&self) -> Vec<(String, u8, PathBuf)> {
+        self.index
+            .iter()
+            .filter(|(_, (i, _))| self.locs[*i].online)
+            .map(|((b, idx), (i, _))| (b.clone(), *idx, self.piece_path(*i, b, *idx)))
+            .collect()
     }
 
     pub fn piece_path(&self, i: usize, block_id: &str, index: u8) -> PathBuf {
@@ -238,6 +259,7 @@ impl Locations {
             let present = cfg.path.is_dir();
             if self.locs[i].online && !present {
                 self.locs[i].online = false;
+                self.locs[i].offline_since = Some(unix_now());
                 self.locs[i].problem = Some("drive or folder disappeared".into());
                 events.push(format!("{}: drive or folder disappeared; its pieces are unavailable", cfg.path.display()));
             } else if !self.locs[i].online && present {
@@ -421,6 +443,10 @@ fn check_allocated(_f: &File, _len: u64) -> io::Result<()> {
     Ok(())
 }
 
+fn unix_now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -485,6 +511,37 @@ mod tests {
         assert_eq!(put(&mut l, "cc", 0, 4_000_000), 1, "b had more room");
         assert_eq!(put(&mut l, "cc", 1, 4_000_000), 0, "now a has more room");
         assert!(l.begin_store(6_000_000).is_err(), "no single location has 6 MB left");
+    }
+
+    #[test]
+    fn inventory_lists_online_pieces_and_offline_since_tracks_drives() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let bdir = b.path().join("drive");
+        fs::create_dir(&bdir).unwrap();
+        let cfgs = [cfg(a.path(), 10_000_000), cfg(&bdir, 10_000_000)];
+        let mut l = Locations::open(&cfgs);
+        assert_eq!(l.offline_since(), None);
+        let i = put(&mut l, "aa", 0, 1000);
+        let j = put(&mut l, "bb", 1, 1000);
+        let mut inv = l.inventory();
+        inv.sort();
+        assert_eq!(inv.len(), 2);
+        assert_eq!(inv[0].2, l.piece_path(i, "aa", 0));
+        assert_eq!(inv[1].2, l.piece_path(j, "bb", 1));
+
+        // The second drive disappears: its piece leaves the inventory and the
+        // time it went offline is reported.
+        let gone = if j == 1 { "bb" } else { "aa" };
+        fs::rename(&bdir, b.path().join("away")).unwrap();
+        l.refresh(&cfgs);
+        let since = l.offline_since().expect("a location is offline");
+        assert!((unix_now() - since).abs() < 5);
+        assert!(l.inventory().iter().all(|(blk, _, _)| blk != gone));
+        fs::rename(b.path().join("away"), &bdir).unwrap();
+        l.refresh(&cfgs);
+        assert_eq!(l.offline_since(), None);
+        assert_eq!(l.inventory().len(), 2);
     }
 
     #[test]

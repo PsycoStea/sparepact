@@ -1,19 +1,36 @@
 //! `sparepact-agent run`: the always-on part. Holds pieces for others
 //! (donors), checks in with the coordinator every few minutes, and deletes
 //! pieces whose owners deleted them.
+//!
+//! Donors also **reconcile** (PROTOCOL.md "Reconcile"): at startup, when a
+//! storage location goes offline or comes back, and whenever the coordinator
+//! asks, they report what they really hold. Backup devices **repair** their
+//! own blocks when the coordinator hands them a job (PROTOCOL.md "Repair").
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    collections::HashSet,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 use anyhow::Result;
-use sparepact_protocol::{ChallengeAnswer, ChallengeResult, CheckinRequest, CheckinResponse, PieceAddr};
+use sparepact_protocol::{
+    ChallengeAnswer, ChallengeResult, CheckinRequest, CheckinResponse, PieceAddr, ReconcileResponse, RepairJob,
+    reconcile_pages,
+};
+use tokio::runtime::Handle;
 use tracing::{debug, info, warn};
 
 use crate::{
     coord::Coordinator,
     device_endpoint, dial_info,
+    netstore::NetworkStore,
     pieces::{PIECE_ALPN, PieceStore},
     state::State,
 };
+
+/// Pieces per reconcile page (the coordinator's body limit is 1 MiB).
+const RECONCILE_PAGE: usize = 5000;
 
 pub struct RunOptions {
     /// Check in this often instead of what the coordinator asks (testing).
@@ -26,7 +43,21 @@ pub async fn run(state: &State, opts: RunOptions) -> Result<()> {
     let alpns = if cfg.can_donate { vec![PIECE_ALPN.to_vec()] } else { vec![] };
     let ep = device_endpoint(&key, alpns).await?;
     let store = Arc::new(PieceStore::open(state.donation_locations(), state.device_key()?)?);
-    let coord = Coordinator::new(&cfg.coordinator, key);
+    let coord = Arc::new(Coordinator::new(&cfg.coordinator, key));
+    // Backup devices repair their own blocks; the daemon's endpoint dials out.
+    let repairer = if cfg.can_backup {
+        Some(Arc::new(NetworkStore::new(
+            Handle::current(),
+            coord.clone(),
+            ep.clone(),
+            state.tmp_dir().join("repair"),
+            None,
+        )?))
+    } else {
+        None
+    };
+    let repairing: Arc<Mutex<HashSet<String>>> = Arc::default();
+    let mut reconcile_due = cfg.can_donate;
     info!(device = &cfg.device_id[..8], name = %cfg.name, offered = store.offered(), used = store.used(), "agent running");
     for l in store.locations() {
         info!(location = %l.dir.display(), quota = l.quota, used = l.used, online = l.online, reservation = ?l.reservation, problem = l.problem.as_deref().unwrap_or(""), "storage location");
@@ -53,6 +84,7 @@ pub async fn run(state: &State, opts: RunOptions) -> Result<()> {
     loop {
         for event in store.refresh() {
             warn!("storage location: {event}");
+            reconcile_due = cfg.can_donate;
         }
         let req = CheckinRequest {
             offered_bytes: store.offered(),
@@ -92,6 +124,17 @@ pub async fn run(state: &State, opts: RunOptions) -> Result<()> {
                         Err(e) => warn!("answering storage check: {e:#}"),
                     }
                 }
+                if let Some(net) = &repairer {
+                    for job in r.repairs {
+                        start_repair(net.clone(), repairing.clone(), job);
+                    }
+                }
+                if cfg.can_donate && (reconcile_due || r.reconcile) {
+                    match reconcile(&store, &coord).await {
+                        Ok(()) => reconcile_due = false,
+                        Err(e) => warn!("reconcile failed: {e:#}"),
+                    }
+                }
                 opts.checkin_secs.unwrap_or(u64::from(r.next_checkin_secs))
             }
             Err(e) => {
@@ -110,4 +153,59 @@ pub async fn run(state: &State, opts: RunOptions) -> Result<()> {
     accept.abort();
     ep.close().await;
     Ok(())
+}
+
+/// Reports what this donor really holds, page by page, and deletes what the
+/// coordinator says it no longer needs. Logs how long it took, for choosing
+/// the reconcile interval (docs/research/repair.md decision 5).
+async fn reconcile(store: &Arc<PieceStore>, coord: &Coordinator) -> Result<()> {
+    let started = Instant::now();
+    let s = store.clone();
+    let (held, forgotten, offline_since) = tokio::task::spawn_blocking(move || s.reconcile_inventory()).await?;
+    let scan_ms = started.elapsed().as_millis() as u64;
+    let pieces = held.len();
+    let pages = reconcile_pages(held, RECONCILE_PAGE, offline_since);
+    let (n_pages, mut bytes, mut missing, mut kept, mut deleted) = (pages.len(), 0usize, 0u32, 0u32, 0usize);
+    for page in &pages {
+        bytes += serde_json::to_vec(page).map_or(0, |b| b.len());
+        let r: ReconcileResponse = coord.send("POST", "/v0/reconcile", Some(page)).await?;
+        missing += r.missing;
+        kept += r.kept;
+        for p in r.delete {
+            match store.delete(&p.block_id, p.index) {
+                Ok(()) => deleted += 1,
+                Err(e) => warn!("deleting piece {}/{}: {e:#}", &p.block_id[..8], p.index),
+            }
+        }
+    }
+    info!(
+        pieces,
+        pages = n_pages,
+        bytes,
+        scan_ms,
+        total_ms = started.elapsed().as_millis() as u64,
+        forgotten,
+        missing,
+        deleted,
+        kept,
+        offline = offline_since.is_some(),
+        "reconciled"
+    );
+    Ok(())
+}
+
+/// Runs a repair job in the background, once at a time per job.
+fn start_repair(net: Arc<NetworkStore>, repairing: Arc<Mutex<HashSet<String>>>, job: RepairJob) {
+    if !repairing.lock().unwrap().insert(job.id.clone()) {
+        return;
+    }
+    tokio::spawn(async move {
+        let started = Instant::now();
+        info!(block = %&job.block_id[..8], missing = job.missing.len(), "repair started");
+        match net.repair(&job).await {
+            Ok(n) => info!(block = %&job.block_id[..8], pieces = n, secs = started.elapsed().as_secs(), "repair done"),
+            Err(e) => warn!("{e:#}"),
+        }
+        repairing.lock().unwrap().remove(&job.id);
+    });
 }

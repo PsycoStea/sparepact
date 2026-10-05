@@ -27,7 +27,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sparepact_core::{keys::random_bytes, piece::verify_piece, suite::TOTAL_SHARDS};
-use sparepact_protocol::{auth::DeviceKey, is_hex_id};
+use sparepact_protocol::{HeldPiece, auth::DeviceKey, is_hex_id};
 
 use crate::locations::{Location, LocationConfig, Locations};
 use tokio::{
@@ -124,6 +124,42 @@ impl PieceStore {
     /// that were deleted or altered. Returns what changed, for the log.
     pub fn refresh(&self) -> Vec<String> {
         self.locs.lock().unwrap().refresh(&self.cfgs)
+    }
+
+    /// What this device really holds, for reconcile: every piece it knows of
+    /// on an online storage location that is still on disk, with its file
+    /// time as when it was stored, plus since when a location has been
+    /// offline. Pieces gone from disk (deleted by hand, removed by cleanup or
+    /// antivirus software) are forgotten here, which gives their space back to
+    /// the reservation, and left out so the coordinator counts them lost.
+    /// Returns (held, forgotten, offline_since).
+    pub fn reconcile_inventory(&self) -> (Vec<HeldPiece>, usize, Option<i64>) {
+        let (entries, offline_since) = {
+            let l = self.locs.lock().unwrap();
+            (l.inventory(), l.offline_since())
+        };
+        let mut held = Vec::with_capacity(entries.len());
+        let mut gone = Vec::new();
+        for (block_id, index, path) in entries {
+            match std::fs::metadata(&path) {
+                Ok(m) => {
+                    let stored_at = m
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map_or(0, |d| d.as_secs() as i64);
+                    held.push(HeldPiece { block_id, index, stored_at });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => gone.push((block_id, index)),
+                // Unreadable for some other reason: still list it, and let
+                // storage checks find out whether it can be served.
+                Err(_) => held.push(HeldPiece { block_id, index, stored_at: 0 }),
+            }
+        }
+        for (b, i) in &gone {
+            let _ = self.delete(b, *i);
+        }
+        (held, gone.len(), offline_since)
     }
 
     fn locate(&self, block_id: &str, index: u8) -> Result<Option<(PathBuf, u64)>> {
