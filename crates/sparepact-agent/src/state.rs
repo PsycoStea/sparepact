@@ -119,31 +119,31 @@ impl State {
         self.dir.join("tmp")
     }
 
-    /// Exclusive lock for backup/prune on this device. Removed when dropped.
+    /// Exclusive lock for backup/prune on this device. An OS file lock, so
+    /// it's released when the process ends however it ends: a backup killed
+    /// mid-run can't leave it stuck (lab test 6, 2026-10-05). The file itself
+    /// stays and records who holds the lock.
     pub fn lock(&self, what: &str) -> Result<Lock> {
         let path = self.dir.join("lock");
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(mut f) => {
+        let mut f = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path)?;
+        match fs4::FileExt::try_lock(&f) {
+            Ok(()) => {
+                f.set_len(0)?;
                 writeln!(f, "{} {what}", std::process::id())?;
-                Ok(Lock { path })
+                Ok(Lock { _file: f })
             }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err(fs4::TryLockError::WouldBlock) => {
                 let holder = fs::read_to_string(&path).unwrap_or_default();
-                bail!("another backup or prune is running ({}). If it isn't, delete {}", holder.trim(), path.display())
+                bail!("another backup or prune is running ({})", holder.trim())
             }
-            Err(e) => Err(e.into()),
+            Err(fs4::TryLockError::Error(e)) => Err(e.into()),
         }
     }
 }
 
+/// Held while a backup or prune runs; closing the file releases the lock.
 pub struct Lock {
-    path: PathBuf,
-}
-
-impl Drop for Lock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
+    _file: fs::File,
 }
 
 fn read_key(path: &Path) -> Result<[u8; 32]> {
@@ -242,5 +242,18 @@ mod tests {
         assert!(s.lock("prune").is_err());
         drop(l);
         assert!(s.lock("prune").is_ok());
+    }
+
+    #[test]
+    fn the_lock_is_exclusive_and_a_leftover_file_does_not_block() {
+        let t = tempfile::tempdir().unwrap();
+        let st = State { dir: t.path().to_path_buf(), config: cfg() };
+        // A file left by a killed backup (the old lock's failure mode).
+        fs::write(t.path().join("lock"), "351018 backup\n").unwrap();
+        let held = st.lock("backup").expect("a leftover file doesn't block");
+        let err = st.lock("prune").err().expect("second lock refused");
+        assert!(err.to_string().contains("another backup or prune is running"), "{err}");
+        drop(held);
+        st.lock("prune").expect("released when dropped");
     }
 }
