@@ -9,17 +9,22 @@
 //! Each piece ends with a [`piece::Footer`] holding the algorithm suite, the
 //! block's parameters and the BLAKE3 hash of the piece's payload (the root used
 //! for storage checks, DESIGN.md §5).
+//!
+//! [`regenerate_pieces`] rebuilds lost pieces for repair from any 10 others,
+//! byte for byte and without the key.
 
 mod decode;
 mod encode;
 mod error;
 pub mod keys;
 pub mod piece;
+mod regen;
 pub mod suite;
 
 pub use decode::{DecodeReport, decode_block};
 pub use encode::{BlockInfo, BlockWriter, EncodeOptions, encode_block};
 pub use error::Error;
 pub use keys::MasterKey;
+pub use regen::{RegenReport, regenerate_pieces};
 
 pub type Result<T> = std::result::Result<T, Error>;

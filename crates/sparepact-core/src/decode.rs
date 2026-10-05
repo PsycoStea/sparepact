@@ -35,36 +35,7 @@ pub struct DecodeReport {
 /// Every piece is verified against its own hash first; corrupted, truncated
 /// or foreign pieces are set aside and treated as missing.
 pub fn decode_block<R: Read + Seek, W: Write>(master: &MasterKey, pieces: Vec<R>, out: &mut W) -> Result<DecodeReport> {
-    let mut rejected = Vec::new();
-    let mut valid = Vec::new();
-    for (pos, mut r) in pieces.into_iter().enumerate() {
-        match verify_piece(&mut r) {
-            Ok(f) => valid.push((pos, f, r)),
-            Err(e) => rejected.push((pos, e.to_string())),
-        }
-    }
-
-    // If pieces from several blocks were mixed in, decode the best-represented one.
-    let mut counts: HashMap<[u8; 16], usize> = HashMap::new();
-    for (_, f, _) in &valid {
-        *counts.entry(f.block_id).or_default() += 1;
-    }
-    let Some((&block_id, _)) = counts.iter().max_by_key(|(_, n)| **n) else {
-        return Err(Error::NotEnoughPieces { have: 0, need: DATA_SHARDS });
-    };
-    let reference = valid.iter().find(|(_, f, _)| f.block_id == block_id).map(|(_, f, _)| f.clone()).unwrap();
-
-    let mut slots: Vec<Option<R>> = (0..TOTAL_SHARDS).map(|_| None).collect();
-    for (pos, f, r) in valid {
-        if !f.same_block(&reference) {
-            rejected.push((pos, "belongs to a different block".into()));
-        } else if slots[f.index as usize].is_some() {
-            rejected.push((pos, format!("duplicate of piece {}", f.index)));
-        } else {
-            slots[f.index as usize] = Some(r);
-        }
-    }
-
+    let Gathered { block_id, reference, mut slots, rejected } = gather(pieces)?;
     let have = slots.iter().filter(|s| s.is_some()).count();
     if have < DATA_SHARDS {
         return Err(Error::NotEnoughPieces { have, need: DATA_SHARDS });
@@ -84,6 +55,51 @@ pub fn decode_block<R: Read + Seek, W: Write>(master: &MasterKey, pieces: Vec<R>
     out.flush()?;
 
     Ok(DecodeReport { block_id, plain_len, used: used.iter().map(|&i| i as u8).collect(), missing, rejected })
+}
+
+/// A block's verified pieces, by index.
+pub(crate) struct Gathered<R> {
+    pub block_id: [u8; 16],
+    /// Footer of one of the block's pieces (the shared fields are the same in all).
+    pub reference: Footer,
+    pub slots: Vec<Option<R>>,
+    /// Supplied pieces that were set aside: (position in input, reason).
+    pub rejected: Vec<(usize, String)>,
+}
+
+/// Verifies every piece against its own hash and sorts the good ones by index.
+/// Corrupted, truncated, foreign and duplicate pieces are set aside. If pieces
+/// from several blocks were mixed in, the best-represented block wins.
+pub(crate) fn gather<R: Read + Seek>(pieces: Vec<R>) -> Result<Gathered<R>> {
+    let mut rejected = Vec::new();
+    let mut valid = Vec::new();
+    for (pos, mut r) in pieces.into_iter().enumerate() {
+        match verify_piece(&mut r) {
+            Ok(f) => valid.push((pos, f, r)),
+            Err(e) => rejected.push((pos, e.to_string())),
+        }
+    }
+
+    let mut counts: HashMap<[u8; 16], usize> = HashMap::new();
+    for (_, f, _) in &valid {
+        *counts.entry(f.block_id).or_default() += 1;
+    }
+    let Some((&block_id, _)) = counts.iter().max_by_key(|(_, n)| **n) else {
+        return Err(Error::NotEnoughPieces { have: 0, need: DATA_SHARDS });
+    };
+    let reference = valid.iter().find(|(_, f, _)| f.block_id == block_id).map(|(_, f, _)| f.clone()).unwrap();
+
+    let mut slots: Vec<Option<R>> = (0..TOTAL_SHARDS).map(|_| None).collect();
+    for (pos, f, r) in valid {
+        if !f.same_block(&reference) {
+            rejected.push((pos, "belongs to a different block".into()));
+        } else if slots[f.index as usize].is_some() {
+            rejected.push((pos, format!("duplicate of piece {}", f.index)));
+        } else {
+            slots[f.index as usize] = Some(r);
+        }
+    }
+    Ok(Gathered { block_id, reference, slots, rejected })
 }
 
 /// Reads one stripe at a time from exactly 10 pieces and yields the original
