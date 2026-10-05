@@ -73,6 +73,9 @@ pub struct DeviceSummary {
     pub last_seen: Option<i64>,
     /// Uptime over the last 30 days, in percent (0–100).
     pub uptime_pct: u8,
+    /// Set while the device is leaving properly (moving its pieces away).
+    #[serde(default)]
+    pub leaving_since: Option<i64>,
 }
 
 /// How other devices reach this one over iroh.
@@ -100,6 +103,12 @@ pub struct CheckinRequest {
     /// Pieces from earlier `delete_pieces` lists that have now been deleted.
     pub deleted: Vec<PieceAddr>,
     pub client_version: String,
+    /// This device will do repair duty: rebuild blocks of other accounts whose
+    /// owners are away (docs/research/leave-and-peer-repair.md). Agents send
+    /// `true` unless their user opted out; older agents, which can't, send
+    /// nothing and so never get peer jobs.
+    #[serde(default)]
+    pub peer_repair: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -122,6 +131,9 @@ pub struct CheckinResponse {
     /// goes offline or comes back.
     #[serde(default)]
     pub reconcile: bool,
+    /// A device that is leaving properly: pieces to copy to new holders.
+    #[serde(default)]
+    pub moves: Vec<MoveJob>,
 }
 
 /// A storage check (DESIGN.md §5): prove this device still holds a piece by
@@ -371,6 +383,10 @@ pub struct RepairJob {
     /// Piece indices to regenerate.
     pub missing: Vec<u8>,
     pub lease_expires: i64,
+    /// Repair duty for another account's block (its owner is away), rather
+    /// than one of this device's own account's blocks.
+    #[serde(default)]
+    pub peer: bool,
 }
 
 /// `POST /v0/blocks/{block_id}/repair-placement`: where should the
@@ -389,6 +405,40 @@ pub struct RepairPlacementRequest {
 pub struct RepairCommitRequest {
     pub job_id: String,
     pub pieces: Vec<CommittedPiece>,
+}
+
+/// One piece a leaving device should copy, as it is, to `target` (piece
+/// protocol STORE), then commit with `POST /v0/moves/{id}` and the new
+/// holder's receipt. Leased: if the lease runs out the piece is offered again,
+/// possibly with another target.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MoveJob {
+    pub id: String,
+    pub block_id: String,
+    pub index: u8,
+    pub piece_hash: String,
+    /// Whole piece file: payload + footer.
+    pub piece_len: u64,
+    pub target: PieceTarget,
+    pub lease_expires: i64,
+}
+
+/// `POST /v0/moves/{id}`: the piece is stored on the target.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MoveCommitRequest {
+    /// The target's signature, see [`auth::receipt_message`].
+    pub receipt: String,
+}
+
+/// `POST` / `GET` / `DELETE /v0/devices/{device_id}/leave`: start leaving
+/// properly, see how far it has got, or change one's mind.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LeaveStatus {
+    /// `None` when the device isn't leaving (after a cancel).
+    pub leaving_since: Option<i64>,
+    /// Pieces still held here. At 0 the device is removed (event `left`).
+    pub pieces_left: u64,
+    pub bytes_left: u64,
 }
 
 /// Body of every non-2xx response.
@@ -457,10 +507,20 @@ mod tests {
 
     /// New response fields default, so agents and coordinators of different
     /// versions keep understanding each other.
+    /// Older agents send no `peer_repair`: they never get peer jobs.
+    #[test]
+    fn checkin_request_without_peer_repair_means_no_duty() {
+        let old = r#"{"offered_bytes":1,"free_bytes":1,"dial":{"relay_url":null,"direct_addrs":[]},"deleted":[],"client_version":"0.1.0"}"#;
+        let r: CheckinRequest = serde_json::from_str(old).unwrap();
+        assert!(!r.peer_repair);
+        let job = r#"{"id":"j","block_id":"b","missing":[1],"lease_expires":5}"#;
+        assert!(!serde_json::from_str::<RepairJob>(job).unwrap().peer);
+    }
+
     #[test]
     fn checkin_response_without_new_fields_still_parses() {
         let old = r#"{"server_time":1,"observed_ip":"10.0.0.1","delete_pieces":[],"next_checkin_secs":300}"#;
         let r: CheckinResponse = serde_json::from_str(old).unwrap();
-        assert!(r.challenges.is_empty() && r.repairs.is_empty() && !r.reconcile);
+        assert!(r.challenges.is_empty() && r.repairs.is_empty() && !r.reconcile && r.moves.is_empty());
     }
 }

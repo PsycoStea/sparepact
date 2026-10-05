@@ -102,6 +102,8 @@ pub async fn run(state: &State, opts: RunOptions) -> Result<()> {
             dial: dial_info(&ep),
             deleted: acks.clone(),
             client_version: env!("CARGO_PKG_VERSION").to_string(),
+            // Repair duty comes with the peer-repair worker (step 3).
+            peer_repair: false,
         };
         let wait = match coord.send::<_, CheckinResponse>("POST", "/v0/checkin", Some(&req)).await {
             Ok(r) => {

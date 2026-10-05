@@ -1,6 +1,6 @@
 # Sparepact Coordinator Protocol (v0)
 
-> Status: **draft v0** (2026-10-04; reconcile and repair added 2026-10-05, served by the coordinator since then; agents don't use them yet), alpha only. This is the published spec referred to in DESIGN.md §8: the coordinator's code is separate, but anything that speaks this protocol can talk to it. The machine-readable version is the [`sparepact-protocol`](../crates/sparepact-protocol) crate.
+> Status: **draft v0** (2026-10-04; reconcile and repair added and served 2026-10-05; leave and peer repair types added 2026-10-05, not yet served), alpha only. This is the published spec referred to in DESIGN.md §8: the coordinator's code is separate, but anything that speaks this protocol can talk to it. The machine-readable version is the [`sparepact-protocol`](../crates/sparepact-protocol) crate.
 
 The coordinator only handles **metadata**: accounts, devices, where pieces are, and snapshot pointers. File data never passes through it. Pieces travel device-to-device over iroh.
 
@@ -65,17 +65,21 @@ sparepact-v0-receipt
 | `POST /v0/link-codes` | an existing device | → `LinkCode` | Approve one new device: a 6-digit code, valid 10 minutes |
 | `POST /v0/devices/link` | the new device | `LinkDeviceRequest` → `AccountCreated` | Join the account using the code. After 10 failed codes from one address within 10 minutes, the response is **429** until the window passes |
 | `GET /v0/devices` | any account device | → `DeviceList` | List the account's devices |
-| `DELETE /v0/devices/{device_id}` | any account device | → 204 | Remove a device |
+| `DELETE /v0/devices/{device_id}` | any account device | → 204 | Remove a device ("leave now": its pieces are lost and repaired) |
+| `POST /v0/devices/{device_id}/leave` | any account device | → `LeaveStatus` | **Leave properly:** stop getting pieces and move the ones held to other donors first |
+| `GET /v0/devices/{device_id}/leave` | any account device | → `LeaveStatus` | How far a leave has got |
+| `DELETE /v0/devices/{device_id}/leave` | any account device | → `LeaveStatus` | Cancel a leave; the device carries on as a donor |
 | `POST /v0/checkin` | any device | `CheckinRequest` → `CheckinResponse` | Every few minutes: free space, how to dial it, and acknowledgement of deleted pieces |
 | `POST /v0/challenges/{id}` | the challenged device | `ChallengeAnswer` → `ChallengeResult` | Answer a storage check from `CheckinResponse.challenges` |
 | `POST /v0/reconcile` | donor device | `ReconcileRequest` → `ReconcileResponse` | **Repair:** what the donor actually holds, one page of block IDs at a time; the reply says what to delete |
 | `POST /v0/placements` | owner device | `PlacementRequest` → `Placement` | Choose 16 target devices for a block |
 | `POST /v0/blocks/{block_id}` | owner device | `CommitBlockRequest` → 201 | Record where a block's pieces were stored (with receipts) |
 | `GET /v0/blocks` | owner device | → `BlockList` | The account's blocks: ID, kind, commit time (prune uses the time for its grace period) |
-| `GET /v0/blocks/{block_id}` | owner device | → `BlockLocation` | Where to fetch a block's pieces |
+| `GET /v0/blocks/{block_id}` | owner device, or a peer holding an open repair job for this block | → `BlockLocation` | Where to fetch a block's pieces |
 | `DELETE /v0/blocks/{block_id}` | owner device | → 204 | Delete a block. Its donors are told at their next check-in |
-| `POST /v0/blocks/{block_id}/repair-placement` | owner device holding the repair job | `RepairPlacementRequest` → `Placement` | **Repair:** targets for the regenerated pieces only |
-| `POST /v0/blocks/{block_id}/repair` | owner device holding the repair job | `RepairCommitRequest` → 204 | **Repair:** record where the regenerated pieces went |
+| `POST /v0/blocks/{block_id}/repair-placement` | the device holding the repair job | `RepairPlacementRequest` → `Placement` | **Repair:** targets for the regenerated pieces only |
+| `POST /v0/blocks/{block_id}/repair` | the device holding the repair job | `RepairCommitRequest` → 204 | **Repair:** record where the regenerated pieces went |
+| `POST /v0/moves/{id}` | the leaving device holding the move job | `MoveCommitRequest` → 204 | **Leave:** a piece is now on its new holder |
 | `POST /v0/snapshots` | owner device | `SnapshotRecord` → 201 | Record a snapshot pointer |
 | `GET /v0/snapshots` | owner device | → `SnapshotList` | List the account's snapshots |
 | `DELETE /v0/snapshots/{id}` | owner device | → 204 | Remove a snapshot pointer |
@@ -143,6 +147,25 @@ When a block's pieces that aren't lost drop to 12 of 16, the coordinator gives o
 
 If the lease runs out first, the job goes to another of the owner's devices. Devices that still hold an old copy of a repaired piece are told to delete it at their next reconcile.
 
+### Leaving properly
+
+A donor that wants to stop donating moves its pieces to other donors first (docs/research/leave-and-peer-repair.md), instead of being removed and leaving owners to rebuild them.
+
+1. `POST /v0/devices/{id}/leave` (from the device or another of its account's devices) marks it leaving. It gets no new pieces. Its pieces still count toward block health, so nothing is repaired, and storage checks continue.
+2. At each check-in the leaving device gets a batch of `MoveJob`s in `CheckinResponse.moves`: a piece, its hash and length, and a target chosen by placement (counting the block's other holders, never the leaving device). Jobs are leased; an expired one is offered again.
+3. The device sends each piece file as it is to its target (piece protocol STORE) and commits it with `POST /v0/moves/{id}` and the target's receipt. The coordinator checks the receipt against the recorded hash and length, moves the piece to the target, and queues a delete of the leaving device's copy.
+4. When it holds no pieces, the device is removed with a `left` event, which isn't held against the account.
+
+If the device goes away partway (offline past the grace), its remaining pieces are lost and repaired as usual and the leave counts as `disappeared`. If it comes back still leaving, it carries on. `DELETE .../leave` cancels.
+
+### Peer repair
+
+When a block is due for repair and **none of its owner's backup devices has been online for the offline grace**, the coordinator gives the job to an eligible donor of another account instead (`RepairJob.peer = true`). It's the same flow as owner repair: regeneration needs no key, and the commit requires each rebuilt piece to have the original hash. Only devices that send `peer_repair: true` in their check-ins get peer jobs.
+
+- **Eligible** (until stars exist): online, donating, another account, past probation, high 30-day uptime and no failed storage checks for missing or bad data in 30 days; thresholds are coordinator settings.
+- **Limits:** one peer job per device at a time; the repairer may `GET` only the block of an open job it holds; placement never puts the rebuilt pieces on the repairer; three failed jobs in a row pause it for 24 h. The work is recorded for future credit.
+- **Handover:** there is never more than one open job per block, so an owner coming back takes over at the next job.
+
 ## Placement (DESIGN.md §4)
 
 The coordinator applies the production rules:
@@ -162,4 +185,4 @@ ALPN `sparepact/piece/0`, one bidirectional stream per request. STORE sends a he
 
 ## Not in v0 (planned)
 
-Peer repair (owner offline), storage-check penalties (strikes, stars), credit/stars/allowance enforcement, email verification, legal-order deletion tooling, and graceful device exit.
+Storage-check penalties (strikes, stars), credit/stars/allowance enforcement, email verification, legal-order deletion tooling, and graceful device exit.
