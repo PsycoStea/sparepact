@@ -1,6 +1,6 @@
 # Sparepact Coordinator Protocol (v0)
 
-> Status: **draft v0** (2026-10-04; reconcile and repair types added 2026-10-05, not yet served), alpha only. This is the published spec referred to in DESIGN.md §8: the coordinator's code is separate, but anything that speaks this protocol can talk to it. The machine-readable version is the [`sparepact-protocol`](../crates/sparepact-protocol) crate.
+> Status: **draft v0** (2026-10-04; reconcile and repair added 2026-10-05, served by the coordinator since then; agents don't use them yet), alpha only. This is the published spec referred to in DESIGN.md §8: the coordinator's code is separate, but anything that speaks this protocol can talk to it. The machine-readable version is the [`sparepact-protocol`](../crates/sparepact-protocol) crate.
 
 The coordinator only handles **metadata**: accounts, devices, where pieces are, and snapshot pointers. File data never passes through it. Pieces travel device-to-device over iroh.
 
@@ -68,14 +68,14 @@ sparepact-v0-receipt
 | `DELETE /v0/devices/{device_id}` | any account device | → 204 | Remove a device |
 | `POST /v0/checkin` | any device | `CheckinRequest` → `CheckinResponse` | Every few minutes: free space, how to dial it, and acknowledgement of deleted pieces |
 | `POST /v0/challenges/{id}` | the challenged device | `ChallengeAnswer` → `ChallengeResult` | Answer a storage check from `CheckinResponse.challenges` |
-| `POST /v0/reconcile` | donor device | `ReconcileRequest` → `ReconcileResponse` | **Repair (in progress):** what the donor actually holds, one page of block IDs at a time; the reply says what to delete |
+| `POST /v0/reconcile` | donor device | `ReconcileRequest` → `ReconcileResponse` | **Repair:** what the donor actually holds, one page of block IDs at a time; the reply says what to delete |
 | `POST /v0/placements` | owner device | `PlacementRequest` → `Placement` | Choose 16 target devices for a block |
 | `POST /v0/blocks/{block_id}` | owner device | `CommitBlockRequest` → 201 | Record where a block's pieces were stored (with receipts) |
 | `GET /v0/blocks` | owner device | → `BlockList` | The account's blocks: ID, kind, commit time (prune uses the time for its grace period) |
 | `GET /v0/blocks/{block_id}` | owner device | → `BlockLocation` | Where to fetch a block's pieces |
 | `DELETE /v0/blocks/{block_id}` | owner device | → 204 | Delete a block. Its donors are told at their next check-in |
-| `POST /v0/blocks/{block_id}/repair-placement` | owner device holding the repair job | `RepairPlacementRequest` → `Placement` | **Repair (in progress):** targets for the regenerated pieces only |
-| `POST /v0/blocks/{block_id}/repair` | owner device holding the repair job | `RepairCommitRequest` → 204 | **Repair (in progress):** record where the regenerated pieces went |
+| `POST /v0/blocks/{block_id}/repair-placement` | owner device holding the repair job | `RepairPlacementRequest` → `Placement` | **Repair:** targets for the regenerated pieces only |
+| `POST /v0/blocks/{block_id}/repair` | owner device holding the repair job | `RepairCommitRequest` → 204 | **Repair:** record where the regenerated pieces went |
 | `POST /v0/snapshots` | owner device | `SnapshotRecord` → 201 | Record a snapshot pointer |
 | `GET /v0/snapshots` | owner device | → `SnapshotList` | List the account's snapshots |
 | `DELETE /v0/snapshots/{id}` | owner device | → 204 | Remove a snapshot pointer |
@@ -113,7 +113,7 @@ At a check-in, the coordinator may include challenges. Each names a piece the de
 
 v0 records and displays results. Strikes and penalties come later.
 
-### Reconcile (repair, in progress)
+### Reconcile
 
 A donor tells the coordinator what it **actually** holds, so that lost pieces and leftover ones are found without waiting for a storage check to land on them. It does this at startup, when a storage location goes offline or comes back, and whenever a check-in response sets `reconcile`.
 
@@ -131,7 +131,7 @@ A donor tells the coordinator what it **actually** holds, so that lost pieces an
 
 The device deletes what's in `delete` and frees the space. Nothing is acknowledged: if a deletion fails, the next reconcile lists the piece again.
 
-### Repair (in progress)
+### Repair
 
 When a block's pieces that aren't lost drop to 12 of 16, the coordinator gives one of the owner's devices a `RepairJob` at check-in (`CheckinResponse.repairs`), leased for a time. The device:
 
