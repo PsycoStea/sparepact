@@ -242,6 +242,7 @@ async fn real_main() -> Result<()> {
                 &key,
                 master.as_ref(),
             )?;
+            sparepact_agent::pinned_coordinator_key(&state, &coord).await;
             println!("account {} created; this device is {}", &created.account_id[..8], &created.device_id[..8]);
             println!("state: {}", dir.display());
             if master.is_some() {
@@ -275,7 +276,13 @@ async fn real_main() -> Result<()> {
             let coord = Coordinator::new(&coordinator, DeviceKey::from_bytes(key.to_bytes()));
             let joined: AccountCreated =
                 coord.send("POST", "/v0/devices/link", Some(&LinkDeviceRequest { code, device: reg.clone() })).await?;
-            State::create(&dir, config(&coordinator, &joined, &reg, device.offered_bytes()), &key, master.as_ref())?;
+            let state = State::create(
+                &dir,
+                config(&coordinator, &joined, &reg, device.offered_bytes()),
+                &key,
+                master.as_ref(),
+            )?;
+            sparepact_agent::pinned_coordinator_key(&state, &coord).await;
             println!("joined account {}; this device is {}", &joined.account_id[..8], &joined.device_id[..8]);
         }
         Cmd::Status => {
@@ -456,6 +463,7 @@ fn config(coordinator: &str, c: &AccountCreated, reg: &DeviceRegistration, offer
         locations: Vec::new(),
         repair_duty: true,
         left_at: None,
+        coordinator_key: None,
     }
 }
 

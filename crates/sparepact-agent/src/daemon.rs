@@ -52,7 +52,16 @@ pub async fn run(state: &State, opts: RunOptions) -> Result<()> {
     let key = state.device_key()?;
     let alpns = if cfg.can_donate { vec![PIECE_ALPN.to_vec()] } else { vec![] };
     let ep = device_endpoint(&key, alpns).await?;
-    let store = Arc::new(PieceStore::open(state.donation_locations(), state.device_key()?)?);
+    let coord_key =
+        crate::pinned_coordinator_key(state, &crate::coord::Coordinator::new(&cfg.coordinator, state.device_key()?))
+            .await;
+    if coord_key.is_none() && cfg.can_donate {
+        warn!(
+            "the coordinator's key isn't known yet: pieces are accepted without tickets until it is (restart to retry)"
+        );
+    }
+    let store =
+        Arc::new(PieceStore::open(state.donation_locations(), state.device_key()?)?.with_coordinator_key(coord_key));
     let coord = Arc::new(Coordinator::new(&cfg.coordinator, key));
     // Backup devices repair their own blocks, donors on repair duty other
     // people's (no key is needed either way); the daemon's endpoint dials out.

@@ -109,6 +109,7 @@ async fn move_one(ep: &Endpoint, coord: &Coordinator, store: &PieceStore, job: &
         index: job.index,
         piece_hash: job.piece_hash.clone(),
         piece_len: job.piece_len,
+        ticket: job.target.ticket.clone(),
     };
     let receipt = match store_piece(&conn, &header, &path).await {
         Ok(r) => r,

@@ -9,12 +9,34 @@ use sparepact_agent::{
     pieces::{PIECE_ALPN, PieceStore, StoreHeader, fetch_piece, store_piece},
 };
 use sparepact_core::{EncodeOptions, MasterKey, encode_block, suite::TOTAL_SHARDS};
-use sparepact_protocol::auth::{DeviceKey, verify_receipt};
+use sparepact_protocol::{
+    Ticket,
+    auth::{DeviceKey, verify_receipt},
+};
 
 struct Donor {
     id: String,
     store: Arc<PieceStore>,
     ep: Endpoint,
+    /// Stands in for the coordinator, whose tickets this donor requires.
+    coord: DeviceKey,
+}
+
+impl Donor {
+    /// The header with the coordinator's store ticket for this donor.
+    fn ticketed(&self, h: &StoreHeader) -> StoreHeader {
+        let t = self.coord.sign_store_ticket(&h.block_id, h.index, &self.id, &h.piece_hash, h.piece_len, now() + 600);
+        StoreHeader { ticket: Some(t), ..h.clone() }
+    }
+
+    /// The coordinator's ticket for `fetcher` to fetch a piece from this donor.
+    fn fetch_ticket(&self, block: &str, index: u8, fetcher: &Endpoint) -> Ticket {
+        self.coord.sign_fetch_ticket(block, index, &self.id, &hex::encode(fetcher.id().as_bytes()), now() + 600)
+    }
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64
 }
 
 async fn donor(dir: &Path, quota: u64) -> Donor {
@@ -22,7 +44,8 @@ async fn donor(dir: &Path, quota: u64) -> Donor {
     let id = key.device_id();
     let ep = device_endpoint(&key, vec![PIECE_ALPN.to_vec()]).await.unwrap();
     let loc = LocationConfig { path: dir.join("pieces"), bytes: quota };
-    let store = Arc::new(PieceStore::open(vec![loc], key).unwrap());
+    let coord = DeviceKey::generate();
+    let store = Arc::new(PieceStore::open(vec![loc], key).unwrap().with_coordinator_key(Some(coord.device_id())));
     let (accept_ep, s) = (ep.clone(), store.clone());
     tokio::spawn(async move {
         while let Some(incoming) = accept_ep.accept().await {
@@ -34,7 +57,7 @@ async fn donor(dir: &Path, quota: u64) -> Donor {
             });
         }
     });
-    Donor { id, store, ep }
+    Donor { id, store, ep, coord }
 }
 
 async fn owner_conn(d: &Donor) -> (Endpoint, Connection) {
@@ -69,6 +92,7 @@ fn pieces(dir: &Path) -> (String, Vec<StoreHeader>) {
                 index: i as u8,
                 piece_hash: info.piece_hashes[i].to_hex().to_string(),
                 piece_len: info.piece_len,
+                ticket: None,
             }
         })
         .collect();
@@ -80,24 +104,30 @@ async fn store_receipt_fetch_and_delete() {
     let t = tempfile::tempdir().unwrap();
     let d = donor(t.path(), 10_000_000).await;
     let (block, hs) = pieces(t.path());
-    let (_ep, conn) = owner_conn(&d).await;
+    let (ep, conn) = owner_conn(&d).await;
 
-    let receipt = store_piece(&conn, &hs[3], &t.path().join("p03.piece")).await.unwrap();
+    let receipt = store_piece(&conn, &d.ticketed(&hs[3]), &t.path().join("p03.piece")).await.unwrap();
     verify_receipt(&d.id, &block, 3, &hs[3].piece_hash, hs[3].piece_len, &receipt).expect("receipt verifies");
     assert_eq!(d.store.used(), hs[3].piece_len);
 
     // Storing the same piece again is harmless and doesn't use more space.
-    store_piece(&conn, &hs[3], &t.path().join("p03.piece")).await.unwrap();
+    store_piece(&conn, &d.ticketed(&hs[3]), &t.path().join("p03.piece")).await.unwrap();
     assert_eq!(d.store.used(), hs[3].piece_len);
 
     let back = t.path().join("fetched");
-    let len = fetch_piece(&conn, &block, 3, &back).await.unwrap();
+    let len = fetch_piece(&conn, &block, 3, Some(&d.fetch_ticket(&block, 3, &ep)), &back).await.unwrap();
     assert_eq!(len, hs[3].piece_len);
     assert_eq!(std::fs::read(&back).unwrap(), std::fs::read(t.path().join("p03.piece")).unwrap());
 
     d.store.delete(&block, 3).unwrap();
     assert_eq!(d.store.used(), 0);
-    assert!(fetch_piece(&conn, &block, 3, &back).await.unwrap_err().to_string().contains("not held"));
+    assert!(
+        fetch_piece(&conn, &block, 3, Some(&d.fetch_ticket(&block, 3, &ep)), &back)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("not held")
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -111,19 +141,19 @@ async fn bad_pieces_are_refused() {
     let mut bytes = std::fs::read(t.path().join("p05.piece")).unwrap();
     bytes[100] ^= 1;
     std::fs::write(t.path().join("bad.piece"), &bytes).unwrap();
-    let err = store_piece(&conn, &hs[5], &t.path().join("bad.piece")).await.unwrap_err();
+    let err = store_piece(&conn, &d.ticketed(&hs[5]), &t.path().join("bad.piece")).await.unwrap_err();
     assert!(err.to_string().contains("rejected"), "{err}");
 
     // A genuine piece claimed to be a different index.
     let mut wrong = hs[6].clone();
     wrong.index = 7;
-    let err = store_piece(&conn, &wrong, &t.path().join("p06.piece")).await.unwrap_err();
+    let err = store_piece(&conn, &d.ticketed(&wrong), &t.path().join("p06.piece")).await.unwrap_err();
     assert!(err.to_string().contains("rejected"), "{err}");
 
     // Announced length doesn't match.
     let mut short = hs[2].clone();
     short.piece_len += 1;
-    assert!(store_piece(&conn, &short, &t.path().join("p02.piece")).await.is_err());
+    assert!(store_piece(&conn, &d.ticketed(&short), &t.path().join("p02.piece")).await.is_err());
 
     assert_eq!(d.store.used(), 0, "nothing refused may count against the quota");
 }
@@ -135,9 +165,9 @@ async fn quota_is_enforced() {
     let d = donor(t.path(), hs[0].piece_len * 2).await; // room for two pieces
     let (_ep, conn) = owner_conn(&d).await;
     for (i, h) in hs.iter().enumerate().take(2) {
-        store_piece(&conn, h, &t.path().join(format!("p{i:02}.piece"))).await.unwrap();
+        store_piece(&conn, &d.ticketed(h), &t.path().join(format!("p{i:02}.piece"))).await.unwrap();
     }
-    let err = store_piece(&conn, &hs[2], &t.path().join("p02.piece")).await.unwrap_err();
+    let err = store_piece(&conn, &d.ticketed(&hs[2]), &t.path().join("p02.piece")).await.unwrap_err();
     assert!(err.to_string().contains("no space"), "{err}");
     assert_eq!(d.store.free(), 0);
 }
@@ -149,7 +179,7 @@ async fn storage_check_proofs_verify_against_the_piece_hash() {
     let d = donor(t.path(), 10_000_000).await;
     let (block, hs) = pieces(t.path());
     let (_ep, conn) = owner_conn(&d).await;
-    store_piece(&conn, &hs[4], &t.path().join("p04.piece")).await.unwrap();
+    store_piece(&conn, &d.ticketed(&hs[4]), &t.path().join("p04.piece")).await.unwrap();
 
     let root = blake3::Hash::from_hex(&hs[4].piece_hash).unwrap();
     let payload_len = hs[4].piece_len - sparepact_core::piece::FOOTER_LEN as u64;
@@ -174,7 +204,7 @@ async fn reconcile_inventory_lists_held_pieces_and_forgets_deleted_ones() {
     let (block, hs) = pieces(t.path());
     let (_ep, conn) = owner_conn(&d).await;
     for i in [1usize, 4, 7] {
-        store_piece(&conn, &hs[i], &t.path().join(format!("p{i:02}.piece"))).await.unwrap();
+        store_piece(&conn, &d.ticketed(&hs[i]), &t.path().join(format!("p{i:02}.piece"))).await.unwrap();
     }
     let start = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
 
@@ -193,4 +223,65 @@ async fn reconcile_inventory_lists_held_pieces_and_forgets_deleted_ones() {
     assert_eq!(held.iter().map(|p| p.index).filter(|&i| i == 4).count(), 0);
     assert_eq!(d.store.used(), used_before - hs[4].piece_len, "its space goes back to the reservation");
     assert_eq!(d.store.reconcile_inventory().1, 0, "forgotten once");
+}
+
+/// Exposing the coordinator (exposing-the-coordinator.md C, D): a donor stores
+/// and serves only with the coordinator's tickets, for itself, for this piece,
+/// for the endpoint actually connected.
+#[tokio::test(flavor = "multi_thread")]
+async fn tickets_are_required_to_store_and_fetch() {
+    let t = tempfile::tempdir().unwrap();
+    let d = donor(t.path(), 10_000_000).await;
+    let (block, hs) = pieces(t.path());
+    let (ep, conn) = owner_conn(&d).await;
+    let file = t.path().join("p01.piece");
+
+    let err = store_piece(&conn, &hs[1], &file).await.unwrap_err();
+    assert!(err.to_string().contains("no store ticket"), "{err}");
+    // A ticket for another donor, or from a fake coordinator, or expired.
+    let other = StoreHeader {
+        ticket: Some(d.coord.sign_store_ticket(
+            &block,
+            1,
+            "someone-else",
+            &hs[1].piece_hash,
+            hs[1].piece_len,
+            now() + 600,
+        )),
+        ..hs[1].clone()
+    };
+    assert!(store_piece(&conn, &other, &file).await.unwrap_err().to_string().contains("ticket refused"));
+    let fake = StoreHeader {
+        ticket: Some(DeviceKey::generate().sign_store_ticket(
+            &block,
+            1,
+            &d.id,
+            &hs[1].piece_hash,
+            hs[1].piece_len,
+            now() + 600,
+        )),
+        ..hs[1].clone()
+    };
+    assert!(store_piece(&conn, &fake, &file).await.unwrap_err().to_string().contains("ticket refused"));
+    let expired = StoreHeader {
+        ticket: Some(d.coord.sign_store_ticket(&block, 1, &d.id, &hs[1].piece_hash, hs[1].piece_len, now() - 1)),
+        ..hs[1].clone()
+    };
+    assert!(store_piece(&conn, &expired, &file).await.unwrap_err().to_string().contains("expired"));
+    assert_eq!(d.store.used(), 0);
+
+    store_piece(&conn, &d.ticketed(&hs[1]), &file).await.unwrap();
+    let back = t.path().join("back");
+    let err = fetch_piece(&conn, &block, 1, None, &back).await.unwrap_err();
+    assert!(err.to_string().contains("no fetch ticket"), "{err}");
+    // A ticket issued to another endpoint doesn't work for this one.
+    let stranger = Endpoint::builder(iroh::endpoint::presets::N0).bind().await.unwrap();
+    let theirs = d.fetch_ticket(&block, 1, &stranger);
+    assert!(
+        fetch_piece(&conn, &block, 1, Some(&theirs), &back).await.unwrap_err().to_string().contains("ticket refused")
+    );
+    assert_eq!(
+        fetch_piece(&conn, &block, 1, Some(&d.fetch_ticket(&block, 1, &ep)), &back).await.unwrap(),
+        hs[1].piece_len
+    );
 }

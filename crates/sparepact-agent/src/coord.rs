@@ -70,6 +70,11 @@ impl Coordinator {
         self.checked(method, path, body).await.map(|_| ())
     }
 
+    /// `GET /v0/health`: liveness and the coordinator's public key.
+    pub async fn health(&self) -> Result<sparepact_protocol::Health> {
+        self.get("/v0/health").await
+    }
+
     pub async fn get<R: DeserializeOwned>(&self, path: &str) -> Result<R> {
         self.send::<(), R>("GET", path, None).await
     }

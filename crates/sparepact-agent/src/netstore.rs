@@ -151,7 +151,12 @@ impl NetworkStore {
             .send(
                 "POST",
                 "/v0/placements",
-                Some(&PlacementRequest { block_id: block_id.clone(), kind, piece_len: info.piece_len }),
+                Some(&PlacementRequest {
+                    block_id: block_id.clone(),
+                    kind,
+                    piece_len: info.piece_len,
+                    piece_hashes: info.piece_hashes.iter().map(|h| h.to_hex().to_string()).collect(),
+                }),
             )
             .await?;
         if placement.targets.len() != TOTAL_SHARDS {
@@ -195,6 +200,7 @@ impl NetworkStore {
                 index: t.index,
                 piece_hash: hashes.get(&t.index).cloned().unwrap_or_default(),
                 piece_len,
+                ticket: t.ticket.clone(),
             };
             let path = dir.join(format!("p{:02}.piece", t.index));
             async move {
@@ -282,7 +288,10 @@ impl NetworkStore {
 
     /// Fetches enough verified pieces of a block into `dir`.
     async fn download(&self, block_id: &str, dir: &Path) -> Result<(Vec<PathBuf>, WireKind)> {
-        let loc: BlockLocation = self.coord.get(&format!("/v0/blocks/{block_id}")).await?;
+        // Fetch tickets are issued for this endpoint's identity, which donors
+        // check against the connection (exposing-the-coordinator.md D).
+        let fetcher = hex::encode(self.endpoint.id().as_bytes());
+        let loc: BlockLocation = self.coord.get(&format!("/v0/blocks/{block_id}?fetcher={fetcher}")).await?;
         let (data, parity): (Vec<&PieceLocation>, Vec<&PieceLocation>) =
             loc.pieces.iter().partition(|p| (p.index as usize) < DATA_SHARDS);
         let mut ok = Vec::new();
@@ -311,7 +320,7 @@ impl NetworkStore {
                             Some(Err(e)) => bail!("piece {}: {e:#}", p.index),
                             None => bail!("piece {}: no connection", p.index),
                         };
-                        fetch_piece(conn, block_id, p.index, &dest).await?
+                        fetch_piece(conn, block_id, p.index, p.fetch_ticket.as_ref(), &dest).await?
                     };
                     let check = dest.clone();
                     let footer = tokio::task::spawn_blocking(move || verify_piece(&mut File::open(check)?))

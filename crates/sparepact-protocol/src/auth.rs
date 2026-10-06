@@ -33,6 +33,8 @@ pub enum AuthError {
     ClockSkew,
     #[error("signature does not verify")]
     BadSignature,
+    #[error("ticket has expired")]
+    Expired,
 }
 
 /// A device's identity key.
@@ -68,6 +70,35 @@ impl DeviceKey {
         ]
     }
 
+    /// The coordinator's ticket allowing `device_id` to store this piece
+    /// (docs/research/exposing-the-coordinator.md C).
+    pub fn sign_store_ticket(
+        &self,
+        block_id: &str,
+        index: u8,
+        device_id: &str,
+        piece_hash: &str,
+        piece_len: u64,
+        expires: i64,
+    ) -> crate::Ticket {
+        let msg = store_ticket_message(block_id, index, device_id, piece_hash, piece_len, expires);
+        crate::Ticket { expires, signature: hex::encode(self.0.sign(&msg).to_bytes()) }
+    }
+
+    /// The coordinator's ticket allowing the iroh endpoint `fetcher` to fetch
+    /// this piece from `holder` (exposing-the-coordinator.md D).
+    pub fn sign_fetch_ticket(
+        &self,
+        block_id: &str,
+        index: u8,
+        holder: &str,
+        fetcher: &str,
+        expires: i64,
+    ) -> crate::Ticket {
+        let msg = fetch_ticket_message(block_id, index, holder, fetcher, expires);
+        crate::Ticket { expires, signature: hex::encode(self.0.sign(&msg).to_bytes()) }
+    }
+
     /// A donor's receipt for a piece it now holds.
     pub fn sign_receipt(&self, block_id: &str, index: u8, piece_hash: &str, piece_len: u64) -> String {
         hex::encode(self.0.sign(&receipt_message(block_id, index, piece_hash, piece_len)).to_bytes())
@@ -91,6 +122,64 @@ pub fn request_message(method: &str, path: &str, timestamp: i64, nonce: &str, bo
 
 pub fn receipt_message(block_id: &str, index: u8, piece_hash: &str, piece_len: u64) -> Vec<u8> {
     format!("sparepact-v0-receipt\n{block_id}\n{index}\n{piece_hash}\n{piece_len}").into_bytes()
+}
+
+pub fn store_ticket_message(
+    block_id: &str,
+    index: u8,
+    device_id: &str,
+    piece_hash: &str,
+    piece_len: u64,
+    expires: i64,
+) -> Vec<u8> {
+    format!("sparepact-v0-store-ticket\n{block_id}\n{index}\n{device_id}\n{piece_hash}\n{piece_len}\n{expires}")
+        .into_bytes()
+}
+
+pub fn fetch_ticket_message(block_id: &str, index: u8, holder: &str, fetcher: &str, expires: i64) -> Vec<u8> {
+    format!("sparepact-v0-fetch-ticket\n{block_id}\n{index}\n{holder}\n{fetcher}\n{expires}").into_bytes()
+}
+
+/// Checks a store ticket against the coordinator's key and what is actually
+/// being stored: this piece, on this device, before it expires.
+#[allow(clippy::too_many_arguments)] // one per field the ticket covers
+pub fn verify_store_ticket(
+    coordinator_key: &str,
+    block_id: &str,
+    index: u8,
+    device_id: &str,
+    piece_hash: &str,
+    piece_len: u64,
+    ticket: &crate::Ticket,
+    now: i64,
+) -> Result<(), AuthError> {
+    if ticket.expires < now {
+        return Err(AuthError::Expired);
+    }
+    let key = parse_device_id(coordinator_key)?;
+    let sig = parse_signature(&ticket.signature).ok_or(AuthError::BadSignature)?;
+    let msg = store_ticket_message(block_id, index, device_id, piece_hash, piece_len, ticket.expires);
+    key.verify_strict(&msg, &sig).map_err(|_| AuthError::BadSignature)
+}
+
+/// Checks a fetch ticket: this piece, held here, for the endpoint that is
+/// actually connected (iroh authenticates it), before it expires.
+pub fn verify_fetch_ticket(
+    coordinator_key: &str,
+    block_id: &str,
+    index: u8,
+    holder: &str,
+    fetcher: &str,
+    ticket: &crate::Ticket,
+    now: i64,
+) -> Result<(), AuthError> {
+    if ticket.expires < now {
+        return Err(AuthError::Expired);
+    }
+    let key = parse_device_id(coordinator_key)?;
+    let sig = parse_signature(&ticket.signature).ok_or(AuthError::BadSignature)?;
+    key.verify_strict(&fetch_ticket_message(block_id, index, holder, fetcher, ticket.expires), &sig)
+        .map_err(|_| AuthError::BadSignature)
 }
 
 pub fn parse_device_id(device_id: &str) -> Result<VerifyingKey, AuthError> {
@@ -227,5 +316,35 @@ mod tests {
     fn key_roundtrips_through_bytes() {
         let k = DeviceKey::generate();
         assert_eq!(DeviceKey::from_bytes(k.to_bytes()).device_id(), k.device_id());
+    }
+
+    #[test]
+    fn tickets_bind_everything_they_cover() {
+        let coord = DeviceKey::generate();
+        let k = coord.device_id();
+        let (b, h) = ("ab".repeat(16), "cd".repeat(32));
+        let t = coord.sign_store_ticket(&b, 3, "donor", &h, 1000, 500);
+        assert_eq!(verify_store_ticket(&k, &b, 3, "donor", &h, 1000, &t, 400), Ok(()));
+        assert_eq!(verify_store_ticket(&k, &b, 3, "donor", &h, 1000, &t, 501), Err(AuthError::Expired));
+        for (idx, dev, hash, len) in [
+            (4, "donor", h.as_str(), 1000),
+            (3, "other", h.as_str(), 1000),
+            (3, "donor", "00", 1000),
+            (3, "donor", h.as_str(), 999),
+        ] {
+            assert_eq!(verify_store_ticket(&k, &b, idx, dev, hash, len, &t, 400), Err(AuthError::BadSignature));
+        }
+        // Signed by someone else (a fake coordinator).
+        let fake = DeviceKey::generate().sign_store_ticket(&b, 3, "donor", &h, 1000, 500);
+        assert_eq!(verify_store_ticket(&k, &b, 3, "donor", &h, 1000, &fake, 400), Err(AuthError::BadSignature));
+        // A longer expiry can't be written in.
+        let stretched = crate::Ticket { expires: 9999, ..t.clone() };
+        assert_eq!(verify_store_ticket(&k, &b, 3, "donor", &h, 1000, &stretched, 400), Err(AuthError::BadSignature));
+
+        let f = coord.sign_fetch_ticket(&b, 3, "donor", "fetcher", 500);
+        assert_eq!(verify_fetch_ticket(&k, &b, 3, "donor", "fetcher", &f, 400), Ok(()));
+        assert_eq!(verify_fetch_ticket(&k, &b, 3, "donor", "someone-else", &f, 400), Err(AuthError::BadSignature));
+        // A store ticket is not a fetch ticket.
+        assert_eq!(verify_fetch_ticket(&k, &b, 3, "donor", "fetcher", &t, 400), Err(AuthError::BadSignature));
     }
 }

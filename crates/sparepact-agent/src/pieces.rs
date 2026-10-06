@@ -27,7 +27,11 @@ use anyhow::{Context, Result, anyhow, bail};
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sparepact_core::{keys::random_bytes, piece::verify_piece, suite::TOTAL_SHARDS};
-use sparepact_protocol::{HeldPiece, auth::DeviceKey, is_hex_id};
+use sparepact_protocol::{
+    HeldPiece, Ticket,
+    auth::{DeviceKey, verify_fetch_ticket, verify_store_ticket},
+    is_hex_id,
+};
 
 use crate::locations::{Location, LocationConfig, Locations};
 use tokio::{
@@ -49,12 +53,18 @@ pub struct StoreHeader {
     pub piece_hash: String,
     /// Whole piece file: payload + footer.
     pub piece_len: u64,
+    /// The coordinator's permission for this donor to store this piece.
+    #[serde(default)]
+    pub ticket: Option<Ticket>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct FetchHeader {
     block_id: String,
     index: u8,
+    /// The coordinator's permission for the connected endpoint to fetch it.
+    #[serde(default)]
+    ticket: Option<Ticket>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -96,12 +106,21 @@ pub struct PieceStore {
     locs: Mutex<Locations>,
     cfgs: Vec<LocationConfig>,
     key: DeviceKey,
+    /// The coordinator's public key. When known, every STORE and FETCH needs
+    /// a ticket it signed (docs/research/exposing-the-coordinator.md C, D).
+    coordinator_key: Option<String>,
 }
 
 impl PieceStore {
     pub fn open(cfgs: Vec<LocationConfig>, key: DeviceKey) -> Result<Self> {
         let locs = Locations::open(&cfgs);
-        Ok(Self { locs: Mutex::new(locs), cfgs, key })
+        Ok(Self { locs: Mutex::new(locs), cfgs, key, coordinator_key: None })
+    }
+
+    /// Require the coordinator's tickets for every STORE and FETCH.
+    pub fn with_coordinator_key(mut self, key: Option<String>) -> Self {
+        self.coordinator_key = key;
+        self
     }
 
     pub fn used(&self) -> u64 {
@@ -211,8 +230,10 @@ impl PieceStore {
                 Err(_) => return, // peer closed
             };
             let store = self.clone();
+            // Authenticated by iroh's handshake: who is really on the other end.
+            let remote = hex::encode(conn.remote_id().as_bytes());
             tokio::spawn(async move {
-                let reply = match store.handle(&mut send, &mut recv).await {
+                let reply = match store.handle(&mut send, &mut recv, &remote).await {
                     Ok(None) => return,
                     Ok(Some(r)) => r,
                     Err(e) => Reply { error: Some(format!("{e:#}")), ..Default::default() },
@@ -225,7 +246,7 @@ impl PieceStore {
     }
 
     /// Returns a reply to send, or `None` if the handler already replied.
-    async fn handle(&self, send: &mut SendStream, recv: &mut RecvStream) -> Result<Option<Reply>> {
+    async fn handle(&self, send: &mut SendStream, recv: &mut RecvStream, remote: &str) -> Result<Option<Reply>> {
         let mut op = [0u8; 1];
         recv.read_exact(&mut op).await?;
         match op[0] {
@@ -236,7 +257,7 @@ impl PieceStore {
             }
             OP_FETCH => {
                 let h: FetchHeader = read_frame(recv).await?;
-                self.fetch(&h, send).await?;
+                self.fetch(&h, send, remote).await?;
                 Ok(None)
             }
             other => bail!("unknown op {other}"),
@@ -247,6 +268,20 @@ impl PieceStore {
         check_addr(&h.block_id, h.index)?;
         if !is_hex_id(&h.piece_hash, 32) || h.piece_len == 0 || h.piece_len > MAX_PIECE {
             bail!("invalid store request");
+        }
+        if let Some(coord) = &self.coordinator_key {
+            let ticket = h.ticket.as_ref().ok_or_else(|| anyhow!("no store ticket from the coordinator"))?;
+            verify_store_ticket(
+                coord,
+                &h.block_id,
+                h.index,
+                &self.key.device_id(),
+                &h.piece_hash,
+                h.piece_len,
+                ticket,
+                now(),
+            )
+            .map_err(|e| anyhow!("store ticket refused: {e}"))?;
         }
         let receipt = || self.key.sign_receipt(&h.block_id, h.index, &h.piece_hash, h.piece_len);
         if let Some((existing, len)) = self.locate(&h.block_id, h.index)?
@@ -313,8 +348,19 @@ impl PieceStore {
         Ok(())
     }
 
-    async fn fetch(&self, h: &FetchHeader, send: &mut SendStream) -> Result<()> {
+    async fn fetch(&self, h: &FetchHeader, send: &mut SendStream, remote: &str) -> Result<()> {
         check_addr(&h.block_id, h.index)?;
+        if let Some(coord) = &self.coordinator_key {
+            let allowed = h.ticket.as_ref().map_or(Err("no fetch ticket from the coordinator".to_string()), |t| {
+                verify_fetch_ticket(coord, &h.block_id, h.index, &self.key.device_id(), remote, t, now())
+                    .map_err(|e| format!("fetch ticket refused: {e}"))
+            });
+            if let Err(why) = allowed {
+                write_frame(send, &Reply { error: Some(why), ..Default::default() }).await?;
+                send.finish()?;
+                return Ok(());
+            }
+        }
         let opened = match self.locate(&h.block_id, h.index) {
             Ok(Some((path, _))) => fs::File::open(&path).await.ok(),
             _ => None,
@@ -381,11 +427,18 @@ pub async fn store_piece(conn: &Connection, h: &StoreHeader, file: &Path) -> Res
     }
 }
 
-/// Owner side: fetch a piece into `dest`. Returns its length.
-pub async fn fetch_piece(conn: &Connection, block_id: &str, index: u8, dest: &Path) -> Result<u64> {
+/// Owner side: fetch a piece into `dest`, with the coordinator's fetch
+/// ticket for this endpoint. Returns its length.
+pub async fn fetch_piece(
+    conn: &Connection,
+    block_id: &str,
+    index: u8,
+    ticket: Option<&Ticket>,
+    dest: &Path,
+) -> Result<u64> {
     let (mut send, mut recv) = conn.open_bi().await?;
     send.write_all(&[OP_FETCH]).await?;
-    write_frame(&mut send, &FetchHeader { block_id: block_id.to_string(), index }).await?;
+    write_frame(&mut send, &FetchHeader { block_id: block_id.to_string(), index, ticket: ticket.cloned() }).await?;
     send.finish()?;
     let reply: Reply = read_frame(&mut recv).await?;
     if let Some(e) = reply.error {
@@ -410,4 +463,8 @@ pub async fn fetch_piece(conn: &Connection, block_id: &str, index: u8, dest: &Pa
     }
     file.sync_all().await?;
     Ok(len)
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }

@@ -61,3 +61,38 @@ pub fn endpoint_addr(device_id: &str, dial: &DialInfo) -> Result<EndpointAddr> {
     }
     Ok(EndpointAddr::from_parts(id, addrs))
 }
+
+/// The coordinator's public key for checking tickets: the pinned one, or (the
+/// first time) the one it publishes, which is then pinned. A coordinator that
+/// later shows a different key is reported, and the pinned key stays.
+pub async fn pinned_coordinator_key(state: &state::State, coord: &coord::Coordinator) -> Option<String> {
+    let published = match coord.health().await {
+        Ok(h) => h.coordinator_key,
+        Err(e) => {
+            tracing::warn!("couldn't reach the coordinator for its key: {e:#}");
+            None
+        }
+    };
+    match (&state.config.coordinator_key, published) {
+        (Some(pinned), Some(p)) if *pinned != p => {
+            tracing::error!(
+                pinned = %pinned,
+                published = %p,
+                "the coordinator presents a different key than the one pinned: tickets it signs now will be refused"
+            );
+            Some(pinned.clone())
+        }
+        (Some(pinned), _) => Some(pinned.clone()),
+        (None, Some(p)) => match state.save_coordinator_key(&p) {
+            Ok(()) => {
+                tracing::info!(key = %p, "pinned the coordinator's key");
+                Some(p)
+            }
+            Err(e) => {
+                tracing::warn!("couldn't save the coordinator's key: {e:#}");
+                Some(p)
+            }
+        },
+        (None, None) => None,
+    }
+}

@@ -50,6 +50,10 @@ pub struct Config {
     /// does nothing, and never reserves donated space again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub left_at: Option<i64>,
+    /// The coordinator's public key (hex), pinned at setup or on first use:
+    /// only tickets it signed are accepted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordinator_key: Option<String>,
 }
 
 fn yes() -> bool {
@@ -130,6 +134,16 @@ impl State {
 
     pub fn tmp_dir(&self) -> PathBuf {
         self.dir.join("tmp")
+    }
+
+    /// Pins the coordinator's public key in the config.
+    pub fn save_coordinator_key(&self, key: &str) -> Result<()> {
+        let mut c = self.config.clone();
+        c.coordinator_key = Some(key.to_string());
+        let tmp = self.dir.join("config.json.tmp");
+        fs::write(&tmp, serde_json::to_vec_pretty(&c)?)?;
+        fs::rename(tmp, self.dir.join("config.json"))?;
+        Ok(())
     }
 
     /// Records that this device has left the network (or was removed), so
@@ -236,6 +250,7 @@ mod tests {
             locations: Vec::new(),
             repair_duty: true,
             left_at: None,
+            coordinator_key: None,
         }
     }
 

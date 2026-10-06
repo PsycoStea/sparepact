@@ -17,6 +17,26 @@ pub const API_PREFIX: &str = "/v0";
 /// Pieces per block (10 data + 6 parity).
 pub const PIECES_PER_BLOCK: usize = 16;
 
+/// `GET /v0/health`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Health {
+    pub status: String,
+    /// The coordinator's ed25519 public key (hex), which signs tickets.
+    /// Agents pin it when they're set up.
+    #[serde(default)]
+    pub coordinator_key: Option<String>,
+}
+
+/// The coordinator's permission for one piece operation
+/// (docs/research/exposing-the-coordinator.md C, D): a signature over what
+/// it covers, which the receiving side knows from context, plus an expiry.
+/// See [`auth::verify_store_ticket`] and [`auth::verify_fetch_ticket`].
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Ticket {
+    pub expires: i64,
+    pub signature: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DeviceRegistration {
     pub name: String,
@@ -194,6 +214,10 @@ pub struct PlacementRequest {
     pub kind: BlockKind,
     /// Size of each piece, including its footer.
     pub piece_len: u64,
+    /// Each piece's hash, index order: the coordinator signs them into the
+    /// store tickets, so donors only accept exactly these pieces.
+    #[serde(default)]
+    pub piece_hashes: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -207,6 +231,9 @@ pub struct PieceTarget {
     pub index: u8,
     pub device_id: String,
     pub dial: DialInfo,
+    /// Lets this device store this piece; the donor refuses without it.
+    #[serde(default)]
+    pub ticket: Option<Ticket>,
 }
 
 /// `POST /v0/blocks/{block_id}`: record where a block's pieces were stored.
@@ -245,6 +272,10 @@ pub struct PieceLocation {
     pub piece_hash: String,
     pub dial: DialInfo,
     pub last_seen: Option<i64>,
+    /// Lets the endpoint named in the request (`?fetcher=`) fetch this piece
+    /// from its holder; the holder refuses without it.
+    #[serde(default)]
+    pub fetch_ticket: Option<Ticket>,
 }
 
 /// `GET /v0/blocks`: the caller's account's blocks.
