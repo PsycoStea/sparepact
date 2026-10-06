@@ -70,6 +70,7 @@ pub async fn run(state: &State, opts: RunOptions) -> Result<()> {
     };
     let repairing: Arc<Mutex<HashSet<String>>> = Arc::default();
     let moving: Arc<Mutex<HashSet<String>>> = Arc::default();
+    let batch_done = Arc::new(tokio::sync::Notify::new());
     let mut rejected = 0u32;
     let mut reconcile_due = cfg.can_donate;
     info!(device = &cfg.device_id[..8], name = %cfg.name, offered = store.offered(), used = store.used(), "agent running");
@@ -157,7 +158,14 @@ pub async fn run(state: &State, opts: RunOptions) -> Result<()> {
                 }
                 if !r.moves.is_empty() {
                     info!(pieces = r.moves.len(), "leaving: moving pieces to their new holders");
-                    crate::moves::start(ep.clone(), coord.clone(), store.clone(), moving.clone(), r.moves);
+                    crate::moves::start(
+                        ep.clone(),
+                        coord.clone(),
+                        store.clone(),
+                        moving.clone(),
+                        r.moves,
+                        batch_done.clone(),
+                    );
                 }
                 // Asked for by the coordinator (its interval, or this device
                 // just came back), or still due after a failed attempt.
@@ -191,6 +199,8 @@ pub async fn run(state: &State, opts: RunOptions) -> Result<()> {
         };
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(wait)) => {}
+            // Leaving: a move batch finished, so check in for the next one now.
+            _ = batch_done.notified() => {}
             _ = tokio::signal::ctrl_c() => {
                 info!("shutting down");
                 break;

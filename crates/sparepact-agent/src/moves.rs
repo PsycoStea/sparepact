@@ -24,7 +24,10 @@ use crate::{
 /// Moves in flight at once.
 const PARALLEL: usize = 4;
 
-/// Starts the batch's jobs that aren't already running, in the background.
+/// Starts the batch's jobs that aren't already running, in the background,
+/// and wakes the daemon when the batch is done so it checks in for the next
+/// one straight away: batches then follow each other as fast as the link
+/// allows, instead of one per check-in interval (lab test 1, 2026-10-06).
 /// Logs each move and a batch summary (pieces, bytes, time) for tuning the
 /// batch size (decision 3).
 pub fn start(
@@ -33,6 +36,7 @@ pub fn start(
     store: Arc<PieceStore>,
     moving: Arc<Mutex<HashSet<String>>>,
     jobs: Vec<MoveJob>,
+    done: Arc<tokio::sync::Notify>,
 ) {
     let jobs: Vec<MoveJob> = {
         let mut m = moving.lock().unwrap();
@@ -79,6 +83,9 @@ pub fn start(
             mb_per_s = format!("{:.2}", bytes as f64 / 1e6 / secs.max(0.001)),
             "move batch done"
         );
+        if ok > 0 {
+            done.notify_one();
+        }
     });
 }
 
