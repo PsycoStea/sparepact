@@ -54,6 +54,9 @@ enum Cmd {
         coordinator: String,
         #[arg(long)]
         email: String,
+        /// Invite code (sign-up is invite-only).
+        #[arg(long)]
+        invite: Option<String>,
         #[command(flatten)]
         device: DeviceArgs,
     },
@@ -219,7 +222,7 @@ async fn real_main() -> Result<()> {
     let dir = cli.state.clone().unwrap_or_else(State::default_dir);
 
     match cli.cmd {
-        Cmd::Init { coordinator, email, device } => {
+        Cmd::Init { coordinator, email, invite, device } => {
             if dir.join("config.json").exists() {
                 bail!("{} already holds a device", dir.display());
             }
@@ -229,8 +232,9 @@ async fn real_main() -> Result<()> {
             }
             let key = DeviceKey::generate();
             let coord = Coordinator::new(&coordinator, DeviceKey::from_bytes(key.to_bytes()));
-            let created: AccountCreated =
-                coord.send("POST", "/v0/accounts", Some(&CreateAccountRequest { email, device: reg.clone() })).await?;
+            let created: AccountCreated = coord
+                .send("POST", "/v0/accounts", Some(&CreateAccountRequest { email, device: reg.clone(), invite }))
+                .await?;
             let master = reg.can_backup.then(MasterKey::generate);
             let state = State::create(
                 &dir,

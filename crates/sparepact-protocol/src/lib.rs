@@ -33,6 +33,10 @@ pub struct DeviceRegistration {
 pub struct CreateAccountRequest {
     pub email: String,
     pub device: DeviceRegistration,
+    /// Invite code from the coordinator's operator. Required while sign-up
+    /// is invite-only (docs/research/exposing-the-coordinator.md B).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invite: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
