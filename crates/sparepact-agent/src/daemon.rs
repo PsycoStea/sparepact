@@ -58,13 +58,10 @@ pub async fn run(state: &State, opts: RunOptions) -> Result<()> {
     // people's (no key is needed either way); the daemon's endpoint dials out.
     let duty = cfg.can_donate && cfg.repair_duty;
     let repairer = if cfg.can_backup || duty {
-        Some(Arc::new(NetworkStore::new(
-            Handle::current(),
-            coord.clone(),
-            ep.clone(),
-            state.tmp_dir().join("repair"),
-            None,
-        )?))
+        Some(Arc::new(
+            NetworkStore::new(Handle::current(), coord.clone(), ep.clone(), state.tmp_dir().join("repair"), None)?
+                .with_local(cfg.device_id.clone(), store.clone()),
+        ))
     } else {
         None
     };

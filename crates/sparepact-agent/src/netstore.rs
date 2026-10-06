@@ -50,7 +50,7 @@ use crate::{
     cache::BlockCache,
     coord::Coordinator,
     endpoint_addr,
-    pieces::{PIECE_ALPN, StoreHeader, fetch_piece, store_piece},
+    pieces::{PIECE_ALPN, PieceStore, StoreHeader, fetch_piece, store_piece},
 };
 
 #[derive(Clone, Debug, Default)]
@@ -72,6 +72,9 @@ pub struct NetworkStore {
     tmp: PathBuf,
     cache: Option<BlockCache>,
     stats: Mutex<NetStats>,
+    /// This device's ID and piece store, when it also donates: pieces of a
+    /// block it holds itself are read from disk (a device can't dial itself).
+    local: Option<(String, Arc<PieceStore>)>,
 }
 
 impl NetworkStore {
@@ -83,7 +86,22 @@ impl NetworkStore {
         cache: Option<BlockCache>,
     ) -> Result<Self> {
         fs::create_dir_all(&tmp)?;
-        Ok(Self { rt, coord, endpoint, tmp, cache, stats: Mutex::default() })
+        Ok(Self { rt, coord, endpoint, tmp, cache, stats: Mutex::default(), local: None })
+    }
+
+    /// Reads pieces this device holds from its own piece store instead of
+    /// the network (lab test 3, 2026-10-06: a repairer holding some of the
+    /// block's pieces tried to dial itself and couldn't fetch enough).
+    pub fn with_local(mut self, device_id: String, store: Arc<PieceStore>) -> Self {
+        self.local = Some((device_id, store));
+        self
+    }
+
+    /// Copies a held piece into `dest`; returns its length.
+    async fn copy_local(&self, block_id: &str, index: u8, dest: &Path) -> Result<u64> {
+        let (_, store) = self.local.as_ref().ok_or_else(|| anyhow!("no local pieces"))?;
+        let (path, _) = store.piece_file(block_id, index)?.ok_or_else(|| anyhow!("piece {index}: not held here"))?;
+        Ok(tokio::fs::copy(&path, dest).await?)
     }
 
     pub fn stats(&self) -> NetStats {
@@ -274,9 +292,10 @@ impl NetworkStore {
             if ok.len() >= DATA_SHARDS {
                 break;
             }
+            let me = self.local.as_ref().map(|(id, _)| id.as_str());
             let missing: Vec<_> = batch
                 .iter()
-                .filter(|p| !conns.contains_key(&p.device_id))
+                .filter(|p| !conns.contains_key(&p.device_id) && Some(p.device_id.as_str()) != me)
                 .map(|p| (p.device_id.as_str(), &p.dial))
                 .collect();
             conns.extend(self.connect_all(missing.into_iter()).await);
@@ -284,12 +303,16 @@ impl NetworkStore {
                 let conn = conns.get(&p.device_id);
                 let dest = dir.join(format!("p{:02}.piece", p.index));
                 async move {
-                    let conn = match conn {
-                        Some(Ok(c)) => c,
-                        Some(Err(e)) => bail!("piece {}: {e:#}", p.index),
-                        None => bail!("piece {}: no connection", p.index),
+                    let len = if Some(p.device_id.as_str()) == me {
+                        self.copy_local(block_id, p.index, &dest).await?
+                    } else {
+                        let conn = match conn {
+                            Some(Ok(c)) => c,
+                            Some(Err(e)) => bail!("piece {}: {e:#}", p.index),
+                            None => bail!("piece {}: no connection", p.index),
+                        };
+                        fetch_piece(conn, block_id, p.index, &dest).await?
                     };
-                    let len = fetch_piece(conn, block_id, p.index, &dest).await?;
                     let check = dest.clone();
                     let footer = tokio::task::spawn_blocking(move || verify_piece(&mut File::open(check)?))
                         .await?
