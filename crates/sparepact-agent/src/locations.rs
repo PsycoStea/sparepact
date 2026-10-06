@@ -156,6 +156,19 @@ impl Locations {
         self.locs.iter().filter(|l| !l.online).map(|l| l.offline_since.unwrap_or_else(unix_now)).min()
     }
 
+    /// Deletes every location's reservation file, giving the donated space
+    /// back (the device has left the network). Pieces are left alone.
+    pub fn release_reservations(&mut self) -> Vec<String> {
+        let mut done = Vec::new();
+        for l in &mut self.locs {
+            if fs::remove_file(l.dir.join(RESERVATION_FILE)).is_ok() {
+                done.push(l.dir.display().to_string());
+            }
+            l.reservation = Reservation::QuotaOnly("released".into());
+        }
+        done
+    }
+
     /// Held pieces on online locations, with where each should be on disk.
     pub fn inventory(&self) -> Vec<(String, u8, PathBuf)> {
         self.index
@@ -307,17 +320,19 @@ impl Locations {
                     }
                 }
             }
-            Reservation::QuotaOnly(why) if why != "drained" => match set_reservation(&self.locs[i].dir, target) {
-                Ok(n) => {
-                    self.locs[i].reservation = Reservation::Held(n);
-                    self.locs[i].problem = None;
-                    Some("space reserved again".into())
+            Reservation::QuotaOnly(why) if why != "drained" && why != "released" => {
+                match set_reservation(&self.locs[i].dir, target) {
+                    Ok(n) => {
+                        self.locs[i].reservation = Reservation::Held(n);
+                        self.locs[i].problem = None;
+                        Some("space reserved again".into())
+                    }
+                    Err(_) => {
+                        let _ = fs::remove_file(&path);
+                        None
+                    }
                 }
-                Err(_) => {
-                    let _ = fs::remove_file(&path);
-                    None
-                }
-            },
+            }
             Reservation::QuotaOnly(_) => None,
         }
     }

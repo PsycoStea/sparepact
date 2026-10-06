@@ -9,6 +9,7 @@ pub mod cache;
 pub mod coord;
 pub mod daemon;
 pub mod locations;
+pub mod moves;
 pub mod netstore;
 pub mod pieces;
 pub mod state;

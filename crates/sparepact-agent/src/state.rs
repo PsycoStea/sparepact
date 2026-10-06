@@ -41,6 +41,19 @@ pub struct Config {
     /// location: `<state>/pieces` with `offered_bytes`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub locations: Vec<LocationConfig>,
+    /// Repair duty: help rebuild other people's blocks when their owners are
+    /// away (docs/research/leave-and-peer-repair.md). On unless the user opts
+    /// out (`sparepact-agent repair-duty off`).
+    #[serde(default = "yes")]
+    pub repair_duty: bool,
+    /// When this device left the network (or was removed). The service then
+    /// does nothing, and never reserves donated space again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_at: Option<i64>,
+}
+
+fn yes() -> bool {
+    true
 }
 
 pub struct State {
@@ -117,6 +130,17 @@ impl State {
 
     pub fn tmp_dir(&self) -> PathBuf {
         self.dir.join("tmp")
+    }
+
+    /// Records that this device has left the network (or was removed), so
+    /// the service stays idle from now on, even after a restart.
+    pub fn mark_left(&self, at: i64) -> Result<()> {
+        let mut c = self.config.clone();
+        c.left_at = Some(at);
+        let tmp = self.dir.join("config.json.tmp");
+        fs::write(&tmp, serde_json::to_vec_pretty(&c)?)?;
+        fs::rename(tmp, self.dir.join("config.json"))?;
+        Ok(())
     }
 
     /// Exclusive lock for backup/prune on this device. An OS file lock, so
@@ -210,6 +234,8 @@ mod tests {
             can_donate: false,
             offered_bytes: 0,
             locations: Vec::new(),
+            repair_duty: true,
+            left_at: None,
         }
     }
 

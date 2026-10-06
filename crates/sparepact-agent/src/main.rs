@@ -31,7 +31,8 @@ use sparepact_agent::{
 use sparepact_backup::{BackupOptions, DEFAULT_RETENTION_SECS, Kind, Repo, TreeReader, backup, prune, restore, walk};
 use sparepact_core::MasterKey;
 use sparepact_protocol::{
-    AccountCreated, CreateAccountRequest, DeviceList, DeviceRegistration, LinkCode, LinkDeviceRequest, auth::DeviceKey,
+    AccountCreated, CreateAccountRequest, DeviceList, DeviceRegistration, LeaveStatus, LinkCode, LinkDeviceRequest,
+    auth::DeviceKey,
 };
 use tracing_subscriber::EnvFilter;
 
@@ -98,6 +99,27 @@ enum Cmd {
     Location {
         #[command(subcommand)]
         cmd: LocationCmd,
+    },
+    /// Leave the network properly: this device stops getting pieces and moves
+    /// the ones it holds to other donors first (the running service does the
+    /// moving), then it's removed. Shows progress until done.
+    Leave {
+        /// Only show how far a leave has got.
+        #[arg(long)]
+        status: bool,
+        /// Change your mind: stay on as a donor.
+        #[arg(long)]
+        cancel: bool,
+        /// Start the leave and return straight away.
+        #[arg(long)]
+        no_wait: bool,
+    },
+    /// Repair duty: help rebuild other people's backups when their owners
+    /// are away (uses some bandwidth; you never see their files). Shows the
+    /// setting, or turns it on/off. Restart the service to apply.
+    RepairDuty {
+        #[arg(value_parser = ["on", "off"])]
+        setting: Option<String>,
     },
     /// Drop expired snapshots and delete blocks nothing needs.
     Prune {
@@ -385,6 +407,20 @@ async fn real_main() -> Result<()> {
             }
         }
         Cmd::Location { cmd } => location(&dir, cmd)?,
+        Cmd::Leave { status, cancel, no_wait } => leave(&dir, status, cancel, no_wait).await?,
+        Cmd::RepairDuty { setting } => {
+            let mut state = State::load(&dir)?;
+            if !state.config.can_donate {
+                bail!("this device doesn't donate space, so it has no repair duty");
+            }
+            if let Some(s) = setting {
+                state.config.repair_duty = s == "on";
+                state.save_config()?;
+                println!("repair duty is now {s}; restart the Sparepact service to apply");
+            } else {
+                println!("repair duty is {}", if state.config.repair_duty { "on" } else { "off" });
+            }
+        }
         Cmd::Prune { keep_days } => {
             let state = State::load(&dir)?;
             let net = Net::open(&state).await?;
@@ -414,6 +450,8 @@ fn config(coordinator: &str, c: &AccountCreated, reg: &DeviceRegistration, offer
         can_donate: reg.can_donate,
         offered_bytes: if reg.can_donate { offered } else { 0 },
         locations: Vec::new(),
+        repair_duty: true,
+        left_at: None,
     }
 }
 
@@ -504,6 +542,43 @@ fn location(dir: &Path, cmd: LocationCmd) -> Result<()> {
     state.save_config()?;
     println!("Restart the agent (`run`, or the Sparepact donor task) to apply.");
     Ok(())
+}
+
+async fn leave(dir: &Path, status: bool, cancel: bool, no_wait: bool) -> Result<()> {
+    let state = State::load(dir)?;
+    let coord = coordinator(&state)?;
+    let path = format!("/v0/devices/{}/leave", state.config.device_id);
+    let show = |s: &LeaveStatus| {
+        println!(
+            "{}: {} pieces ({:.2} GB) still here",
+            if s.leaving_since.is_some() { "leaving" } else { "not leaving" },
+            s.pieces_left,
+            gb(s.bytes_left)
+        )
+    };
+    let first: LeaveStatus = if cancel {
+        coord.send::<(), _>("DELETE", &path, None).await?
+    } else if status {
+        coord.get(&path).await?
+    } else {
+        coord.send::<(), _>("POST", &path, None).await?
+    };
+    show(&first);
+    if cancel || status || no_wait {
+        return Ok(());
+    }
+    println!("the Sparepact service moves the pieces; keep it running (Ctrl-C here only stops watching)");
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        match coord.get::<LeaveStatus>(&path).await {
+            Ok(s) => show(&s),
+            Err(e) if format!("{e:#}").contains("unknown or removed device") => {
+                println!("done: this device has left the network");
+                return Ok(());
+            }
+            Err(e) => println!("couldn't check progress ({e:#}); retrying"),
+        }
+    }
 }
 
 fn coordinator(state: &State) -> Result<Coordinator> {

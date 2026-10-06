@@ -162,6 +162,16 @@ impl PieceStore {
         (held, gone.len(), offline_since)
     }
 
+    /// Where a held piece's file is, and its size (None if not held here).
+    pub fn piece_file(&self, block_id: &str, index: u8) -> Result<Option<(PathBuf, u64)>> {
+        self.locate(block_id, index)
+    }
+
+    /// Gives all donated space back: the device has left the network.
+    pub fn release_reservations(&self) -> Vec<String> {
+        self.locs.lock().unwrap().release_reservations()
+    }
+
     fn locate(&self, block_id: &str, index: u8) -> Result<Option<(PathBuf, u64)>> {
         self.locs.lock().unwrap().locate(block_id, index)
     }
@@ -340,19 +350,30 @@ async fn drain(recv: &mut RecvStream) {
 /// Owner side: send a piece file; returns the donor's signed receipt.
 pub async fn store_piece(conn: &Connection, h: &StoreHeader, file: &Path) -> Result<String> {
     let (mut send, mut recv) = conn.open_bi().await?;
-    send.write_all(&[OP_STORE]).await?;
-    write_frame(&mut send, h).await?;
-    let mut f = fs::File::open(file).await.with_context(|| format!("opening {}", file.display()))?;
-    let mut buf = vec![0u8; 64 * 1024];
-    loop {
-        let n = f.read(&mut buf).await?;
-        if n == 0 {
-            break;
+    let sent: Result<()> = async {
+        send.write_all(&[OP_STORE]).await?;
+        write_frame(&mut send, h).await?;
+        let mut f = fs::File::open(file).await.with_context(|| format!("opening {}", file.display()))?;
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = f.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            send.write_all(&buf[..n]).await?;
         }
-        send.write_all(&buf[..n]).await?;
+        send.finish()?;
+        Ok(())
     }
-    send.finish()?;
-    let reply: Reply = read_frame(&mut recv).await?;
+    .await;
+    // A donor that refuses (e.g. no space) replies and stops reading while we
+    // may still be sending: read its reason rather than report the stopped
+    // stream.
+    let reply: Reply = match (sent, read_frame(&mut recv).await) {
+        (_, Ok(r)) => r,
+        (Err(e), Err(_)) => return Err(e),
+        (Ok(()), Err(e)) => return Err(e),
+    };
     match (reply.error, reply.receipt) {
         (Some(e), _) => bail!("donor refused piece {}: {e}", h.index),
         (None, Some(r)) => Ok(r),

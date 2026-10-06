@@ -37,15 +37,27 @@ pub struct RunOptions {
     pub checkin_secs: Option<u64>,
 }
 
+/// Rejected check-ins in a row, as an unknown or removed device, before this
+/// device concludes it has left: a single glitch must not stop a donor.
+const REMOVED_AFTER: u32 = 3;
+
 pub async fn run(state: &State, opts: RunOptions) -> Result<()> {
     let cfg = &state.config;
+    if let Some(at) = cfg.left_at {
+        // Idle rather than exit, so a service manager doesn't restart it in a loop.
+        info!(left_at = at, "this device has left the network; nothing to do (the service can be disabled)");
+        let _ = tokio::signal::ctrl_c().await;
+        return Ok(());
+    }
     let key = state.device_key()?;
     let alpns = if cfg.can_donate { vec![PIECE_ALPN.to_vec()] } else { vec![] };
     let ep = device_endpoint(&key, alpns).await?;
     let store = Arc::new(PieceStore::open(state.donation_locations(), state.device_key()?)?);
     let coord = Arc::new(Coordinator::new(&cfg.coordinator, key));
-    // Backup devices repair their own blocks; the daemon's endpoint dials out.
-    let repairer = if cfg.can_backup {
+    // Backup devices repair their own blocks, donors on repair duty other
+    // people's (no key is needed either way); the daemon's endpoint dials out.
+    let duty = cfg.can_donate && cfg.repair_duty;
+    let repairer = if cfg.can_backup || duty {
         Some(Arc::new(NetworkStore::new(
             Handle::current(),
             coord.clone(),
@@ -57,6 +69,8 @@ pub async fn run(state: &State, opts: RunOptions) -> Result<()> {
         None
     };
     let repairing: Arc<Mutex<HashSet<String>>> = Arc::default();
+    let moving: Arc<Mutex<HashSet<String>>> = Arc::default();
+    let mut rejected = 0u32;
     let mut reconcile_due = cfg.can_donate;
     info!(device = &cfg.device_id[..8], name = %cfg.name, offered = store.offered(), used = store.used(), "agent running");
     for l in store.locations() {
@@ -102,11 +116,11 @@ pub async fn run(state: &State, opts: RunOptions) -> Result<()> {
             dial: dial_info(&ep),
             deleted: acks.clone(),
             client_version: env!("CARGO_PKG_VERSION").to_string(),
-            // Repair duty comes with the peer-repair worker (step 3).
-            peer_repair: false,
+            peer_repair: duty,
         };
         let wait = match coord.send::<_, CheckinResponse>("POST", "/v0/checkin", Some(&req)).await {
             Ok(r) => {
+                rejected = 0;
                 acks.clear();
                 for p in r.delete_pieces {
                     match store.delete(&p.block_id, p.index) {
@@ -141,6 +155,10 @@ pub async fn run(state: &State, opts: RunOptions) -> Result<()> {
                         start_repair(net.clone(), repairing.clone(), job);
                     }
                 }
+                if !r.moves.is_empty() {
+                    info!(pieces = r.moves.len(), "leaving: moving pieces to their new holders");
+                    crate::moves::start(ep.clone(), coord.clone(), store.clone(), moving.clone(), r.moves);
+                }
                 // Asked for by the coordinator (its interval, or this device
                 // just came back), or still due after a failed attempt.
                 if cfg.can_donate && (reconcile_due || r.reconcile) {
@@ -150,6 +168,21 @@ pub async fn run(state: &State, opts: RunOptions) -> Result<()> {
                     }
                 }
                 opts.checkin_secs.unwrap_or(u64::from(r.next_checkin_secs))
+            }
+            Err(e) if format!("{e:#}").contains("unknown or removed device") => {
+                rejected += 1;
+                warn!(rejected, "check-in refused: this device is unknown to the coordinator or was removed");
+                if rejected >= REMOVED_AFTER {
+                    let freed = store.release_reservations();
+                    state.mark_left(now_secs())?;
+                    info!(
+                        released = ?freed,
+                        "this device has left the network: donated space given back. Pieces it may still hold \
+                         (only after a removal, not a proper leave) are no longer needed and can be deleted"
+                    );
+                    break;
+                }
+                opts.checkin_secs.unwrap_or(60).min(60)
             }
             Err(e) => {
                 warn!("check-in failed: {e:#}");
@@ -222,4 +255,8 @@ fn start_repair(net: Arc<NetworkStore>, repairing: Arc<Mutex<HashSet<String>>>, 
         }
         repairing.lock().unwrap().remove(&job.id);
     });
+}
+
+fn now_secs() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
