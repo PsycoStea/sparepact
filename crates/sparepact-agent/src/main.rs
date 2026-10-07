@@ -348,7 +348,7 @@ async fn real_main() -> Result<()> {
                 c.offered_bytes as f64 / 1e9
             );
             let list: DeviceList = coordinator(&state)?.get("/v0/devices").await?;
-            for d in list.devices {
+            for d in &list.devices {
                 println!(
                     "  {} {:<20} {:<8} backup={} donate={} uptime={}% last_seen={}",
                     &d.device_id[..8],
@@ -363,7 +363,9 @@ async fn real_main() -> Result<()> {
             // Older coordinators have no /v0/account: say nothing then.
             if let Ok(acct) = coordinator(&state)?.get::<AccountStatus>("/v0/account").await {
                 if !acct.has_recovery_code {
-                    println!("! no recovery kit yet: run `sparepact-agent recovery-kit` on a backup device");
+                    let here = c.can_backup || !list.devices.iter().any(|d| d.can_backup);
+                    let where_ = if here { "here" } else { "on one of your backup devices" };
+                    println!("! no recovery kit yet: run `sparepact-agent recovery-kit` {where_}");
                 }
                 for p in &acct.pending {
                     println!("! pending: {}", describe(p, &c.device_id, now()));
@@ -489,8 +491,11 @@ async fn real_main() -> Result<()> {
         }
         Cmd::RecoveryKit => {
             let state = State::load(&dir)?;
-            let master = state.master_key().context("only a backup device can make a recovery kit")?;
-            let kit = Kit::new(Some(master));
+            // A donate-only account's kit holds just the code; the
+            // coordinator refuses a donate-only device when the account has
+            // backup devices (the kit must carry their master key).
+            let master = if state.config.can_backup { Some(state.master_key()?) } else { None };
+            let kit = Kit::new(master);
             let r: RecoveryCodeSet = coordinator(&state)?
                 .send("POST", "/v0/recovery-code", Some(&SetRecoveryCode { recovery_code: kit.code_hex() }))
                 .await?;
