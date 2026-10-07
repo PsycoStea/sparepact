@@ -112,15 +112,29 @@ A device can only see and change its own account's blocks, snapshots and devices
 
 At a check-in, the coordinator may include challenges. Each names a piece the device holds and a byte range of its **payload** (the piece file minus its 105-byte footer). The device returns those bytes with their BLAKE3 tree path (a `bao` slice), and the coordinator verifies them against the piece hash recorded at commit.
 
-| Result | When |
-|---|---|
-| **pass** | The proof verifies |
-| **fail: missing** | The device reports it doesn't hold the piece. This is the signal for pieces deleted by hand |
-| **fail: bad proof** | The proof doesn't verify |
-| **fail: no answer** | No answer before the deadline |
-| **void** | The owner deleted the block meanwhile; no penalty |
+Each result has a **class** (`ChallengeResult.class`), which is what counts (docs/research/stars-and-penalties.md):
 
-v0 records and displays results. Strikes and penalties come later.
+| Class | When | Effect |
+|---|---|---|
+| **pass** | The proof verifies | |
+| **availability** | No answer or late; or the answer has `unavailable: true` (the piece's storage location is offline, e.g. an unplugged drive) | Never a star. A late or missing answer gets the same piece re-checked at the next check-in. Many in a day pause new pieces for the device. An offline drive's piece is marked unavailable, and the device is asked to reconcile |
+| **durability** | The device says it doesn't hold the piece, or the proof doesn't verify; or a re-checked piece is late again | The piece is lost (repair starts) and a **burst** of extra checks follows (`CheckinResponse.challenges` may hold several) |
+| **void** | The block was deleted, or the piece already reported lost or unavailable | None |
+
+**A burst** is judged when its checks are done. If the device leaves or is removed first, every unchecked one counts as missing; so does an unanswered burst check.
+- **Minor** (few missing): no strike.
+- **Strike:** more than minor.
+- **Removal:** half or more missing, or a strike while one is active. The device loses its donor role: a donate-only device is removed; a device that also backs up keeps backing up but never donates again.
+
+**Standing** (`CheckinResponse.standing`, `GET /v0/account`):
+- **Stars:** earned from days donating and 30-day uptime, minus active strikes, minimum ★1.
+- **Strikes** wear off together after a clean period.
+- **Warnings:** a star doesn't drop for low uptime until a warning period has passed.
+- **Frozen:** a strike with no star left to take refuses new placements. Restores, repair and donating carry on.
+- **Paused devices** get no new pieces, either for missed checks (until they're answered again) or for self-reported losses (for a while).
+- **Unlocks:** the backup-device limit (enforced when linking) and the ratio (shown only, for now).
+
+All thresholds and timings are coordinator settings.
 
 ### Reconcile
 
@@ -209,4 +223,4 @@ ALPN `sparepact/piece/0`, one bidirectional stream per request. STORE sends a he
 
 ## Not in v0 (planned)
 
-Storage-check penalties (strikes, stars), credit/stars/allowance enforcement, email verification, and legal-order deletion tooling.
+Credit (the allowance and ratio enforcement), email verification, and legal-order deletion tooling.

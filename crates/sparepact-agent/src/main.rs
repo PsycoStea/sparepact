@@ -362,6 +362,11 @@ async fn real_main() -> Result<()> {
             }
             // Older coordinators have no /v0/account: say nothing then.
             if let Ok(acct) = coordinator(&state)?.get::<AccountStatus>("/v0/account").await {
+                if let Some(st) = &acct.standing {
+                    for line in sparepact_agent::standing::describe(st, &c.device_id, now()) {
+                        println!("{line}");
+                    }
+                }
                 if !acct.has_recovery_code {
                     let here = c.can_backup || !list.devices.iter().any(|d| d.can_backup);
                     let where_ = if here { "here" } else { "on one of your backup devices" };

@@ -187,13 +187,13 @@ impl Locations {
     }
 
     /// Where a held piece is. Errors if its location is offline.
+    /// Where a piece is, `None` if not held. A piece on an offline location
+    /// is an error of type [`LocationOffline`].
     pub fn locate(&self, block_id: &str, index: u8) -> Result<Option<(PathBuf, u64)>> {
         match self.index.get(&(block_id.to_string(), index)) {
             None => Ok(None),
             Some(&(i, len)) if self.locs[i].online => Ok(Some((self.piece_path(i, block_id, index), len))),
-            Some(&(i, _)) => {
-                bail!("the storage location holding this piece is offline ({})", self.locs[i].dir.display())
-            }
+            Some(&(i, _)) => Err(LocationOffline(self.locs[i].dir.clone()).into()),
         }
     }
 
@@ -572,7 +572,8 @@ mod tests {
             l.refresh(&cfgs);
             assert!(!l.locations()[1].online);
             assert_eq!(l.offered(), 5_000_000);
-            assert!(l.locate("dd", 0).is_err(), "pieces on an offline drive are unavailable");
+            let e = l.locate("dd", 0).unwrap_err();
+            assert!(e.downcast_ref::<LocationOffline>().is_some(), "pieces on an offline drive are unavailable: {e}");
             fs::rename(&parked, &held).unwrap(); // "plug back in"
             l.refresh(&cfgs);
             assert!(l.locations()[1].online);
@@ -659,3 +660,17 @@ mod tests {
         assert!(l.free() <= (disk + slack).saturating_sub(QUOTA_ONLY_MARGIN), "never promise more than the disk has");
     }
 }
+
+/// The storage location holding a piece is offline (e.g. an unplugged
+/// drive): the piece can't be read now, but isn't known to be gone. Storage
+/// checks report this as `unavailable` (availability, not lost data).
+#[derive(Debug)]
+pub struct LocationOffline(pub PathBuf);
+
+impl std::fmt::Display for LocationOffline {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the storage location holding this piece is offline ({})", self.0.display())
+    }
+}
+
+impl std::error::Error for LocationOffline {}

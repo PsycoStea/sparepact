@@ -146,6 +146,8 @@ pub struct AccountStatus {
     pub account_id: String,
     pub has_recovery_code: bool,
     pub pending: Vec<PendingChange>,
+    #[serde(default)]
+    pub standing: Option<Standing>,
 }
 
 /// `POST /v0/link-codes`, signed by an existing device: approves one new device.
@@ -245,6 +247,9 @@ pub struct CheckinResponse {
     /// change the user didn't make (a stolen device) can be cancelled.
     #[serde(default)]
     pub pending: Vec<PendingChange>,
+    /// The account's stars and anything holding it back.
+    #[serde(default)]
+    pub standing: Option<Standing>,
 }
 
 /// A storage check (DESIGN.md §5): prove this device still holds a piece by
@@ -269,6 +274,12 @@ pub struct ChallengeAnswer {
     pub proof: Option<String>,
     /// Why no proof could be produced, e.g. the piece isn't held here.
     pub error: Option<String>,
+    /// With `error`: the piece's storage location is offline (an unplugged
+    /// drive), so it can't be read now but isn't known to be gone. Counts as
+    /// availability, not lost data (docs/research/stars-and-penalties.md,
+    /// design check 1). Older agents never set it.
+    #[serde(default)]
+    pub unavailable: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -276,6 +287,73 @@ pub struct ChallengeResult {
     /// "pass", "fail" or "void" (the block was deleted meanwhile; no penalty).
     pub result: String,
     pub reason: Option<String>,
+    /// See [`check_class`]. Older coordinators don't send it.
+    #[serde(default)]
+    pub class: Option<String>,
+}
+
+/// Storage-check classes (stars-and-penalties.md §1).
+pub mod check_class {
+    pub const PASS: &str = "pass";
+    /// No answer, late, or the piece's drive offline: never costs a star;
+    /// many of them pause new pieces for the device.
+    pub const AVAILABILITY: &str = "availability";
+    /// Missing or a bad proof: starts a burst of extra checks, which may end
+    /// in a strike.
+    pub const DURABILITY: &str = "durability";
+    /// Doesn't count (the block was deleted, or the piece already reported).
+    pub const VOID: &str = "void";
+}
+
+/// An account's standing (DESIGN.md §6, stars-and-penalties.md): in every
+/// check-in response and `GET /v0/account`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Standing {
+    /// Shown stars: `earned` minus active strikes, at least 1.
+    pub stars: u8,
+    /// From account age and uptime alone.
+    pub earned: u8,
+    /// No donating device: ★1 "not donating".
+    pub donating: bool,
+    /// When the account's first donating device joined.
+    pub donating_since: Option<i64>,
+    /// 30-day uptime of the donating devices, weighted by space offered.
+    pub uptime_pct: u8,
+    pub strikes: Vec<Strike>,
+    /// When the active strikes wear off, if no new one comes first.
+    pub strikes_clear_at: Option<i64>,
+    /// Uptime has dipped below this level's bar: the star drops then.
+    pub warning: Option<StarWarning>,
+    /// A strike with no star left to take: new backups are refused until it
+    /// wears off (restores, repair and donating carry on).
+    pub frozen: bool,
+    /// Devices getting no new pieces for now.
+    pub paused: Vec<PausedDevice>,
+    /// What the stars give (shown now; credit comes later).
+    pub backup_device_limit: u8,
+    pub ratio: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Strike {
+    pub device_id: String,
+    pub at: i64,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StarWarning {
+    pub drops_to: u8,
+    pub at: i64,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PausedDevice {
+    pub device_id: String,
+    /// `None`: until its checks are clean again.
+    pub until: Option<i64>,
+    pub reason: String,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -644,7 +722,9 @@ mod tests {
         let old = r#"{"server_time":1,"observed_ip":"10.0.0.1","delete_pieces":[],"next_checkin_secs":300}"#;
         let r: CheckinResponse = serde_json::from_str(old).unwrap();
         assert!(r.challenges.is_empty() && r.repairs.is_empty() && !r.reconcile && r.moves.is_empty());
-        assert!(r.pending.is_empty());
+        assert!(r.pending.is_empty() && r.standing.is_none());
+        let a: ChallengeAnswer = serde_json::from_str(r#"{"proof":null,"error":"gone"}"#).unwrap();
+        assert!(!a.unavailable);
     }
 
     #[test]

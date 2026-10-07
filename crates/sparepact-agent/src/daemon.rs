@@ -78,6 +78,7 @@ pub async fn run(state: &State, opts: RunOptions) -> Result<()> {
     let moving: Arc<Mutex<HashSet<String>>> = Arc::default();
     let batch_done = Arc::new(tokio::sync::Notify::new());
     let mut rejected = 0u32;
+    let mut last_standing: Option<String> = None;
     let mut reconcile_due = cfg.can_donate;
     info!(device = &cfg.device_id[..8], name = %cfg.name, offered = store.offered(), used = store.used(), "agent running");
     for l in store.locations() {
@@ -136,6 +137,18 @@ pub async fn run(state: &State, opts: RunOptions) -> Result<()> {
                     }
                 }
                 info!(used = store.used(), free = store.free(), deleted = acks.len(), ip = %r.observed_ip, "checked in");
+                // Stars and penalties: logged when they change.
+                if let Some(st) = &r.standing {
+                    let lines = crate::standing::describe(st, &coord.device_id(), r.server_time);
+                    // Compare without the countdowns, which change every time.
+                    let key = format!("{}|{}|{}|{:?}|{}|{}", st.stars, st.earned, st.strikes.len(), st.warning.as_ref().map(|w| w.drops_to), st.frozen, st.paused.len());
+                    if last_standing.as_deref() != Some(key.as_str()) {
+                        for l in &lines {
+                            if l.starts_with('!') { warn!("standing: {l}") } else { info!("standing: {l}") }
+                        }
+                        last_standing = Some(key);
+                    }
+                }
                 // Every check-in, so a change this user didn't make (a stolen
                 // device) is hard to miss.
                 for p in &r.pending {
@@ -145,9 +158,13 @@ pub async fn run(state: &State, opts: RunOptions) -> Result<()> {
                     let s = store.clone();
                     let (b, i, o, l) = (c.block_id.clone(), c.index, c.offset, c.len);
                     let answer = match tokio::task::spawn_blocking(move || s.prove(&b, i, o, l)).await {
-                        Ok(Ok(proof)) => ChallengeAnswer { proof: Some(hex::encode(proof)), error: None },
-                        Ok(Err(e)) => ChallengeAnswer { proof: None, error: Some(format!("{e:#}")) },
-                        Err(e) => ChallengeAnswer { proof: None, error: Some(format!("{e}")) },
+                        Ok(Ok(proof)) => ChallengeAnswer { proof: Some(hex::encode(proof)), ..Default::default() },
+                        Ok(Err(e)) => ChallengeAnswer {
+                            proof: None,
+                            unavailable: e.downcast_ref::<crate::locations::LocationOffline>().is_some(),
+                            error: Some(format!("{e:#}")),
+                        },
+                        Err(e) => ChallengeAnswer { proof: None, error: Some(format!("{e}")), unavailable: false },
                     };
                     match coord
                         .send::<_, ChallengeResult>("POST", &format!("/v0/challenges/{}", c.id), Some(&answer))
