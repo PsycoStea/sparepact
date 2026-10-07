@@ -61,11 +61,16 @@ sparepact-v0-receipt
 | Method & path | Signed by | Body → response | Purpose |
 |---|---|---|---|
 | `GET /v0/health` | none | → `{"status":"ok"}` | Liveness |
-| `POST /v0/accounts` | the new account's first device | `CreateAccountRequest` → `AccountCreated` | New account. **Alpha:** the email is stored but not verified |
+| `POST /v0/accounts` | the new account's first device | `CreateAccountRequest` → `AccountCreated` | New account, with its recovery code. **Alpha:** the email is stored but not verified |
 | `POST /v0/link-codes` | an existing device | → `LinkCode` | Approve one new device: a 6-digit code, valid 10 minutes |
 | `POST /v0/devices/link` | the new device | `LinkDeviceRequest` → `AccountCreated` | Join the account using the code. After 10 failed codes from one address within 10 minutes, the response is **429** until the window passes |
 | `GET /v0/devices` | any account device | → `DeviceList` | List the account's devices |
-| `DELETE /v0/devices/{device_id}` | any account device | → 204 | Remove a device ("leave now": its pieces are lost and repaired) |
+| `DELETE /v0/devices/{device_id}` | any account device | → 204, or 202 `PendingChange` | Remove a device ("leave now": its pieces are lost and repaired). Removing **another backup device** waits 24 h (see "Account security") |
+| `GET /v0/account` | any account device | → `AccountStatus` | Whether a recovery code is set, and pending changes |
+| `POST /v0/recovery-code` | backup device | `SetRecoveryCode` → `RecoveryCodeSet` | Set the recovery code: the first at once, a replacement after 24 h |
+| `POST /v0/recover` | the new device | `RecoverRequest` → `Recovered` | Every device lost: join with the recovery code. Wrong codes count like wrong link codes |
+| `DELETE /v0/account` | backup device | → 202 `PendingChange` | Delete the account after 7 days |
+| `DELETE /v0/pending/{id}` | any account device except the one being removed | → 204 | Cancel a pending change |
 | `POST /v0/devices/{device_id}/leave` | any account device | → `LeaveStatus` | **Leave properly:** stop getting pieces and move the ones held to other donors first |
 | `GET /v0/devices/{device_id}/leave` | any account device | → `LeaveStatus` | How far a leave has got |
 | `DELETE /v0/devices/{device_id}/leave` | any account device | → `LeaveStatus` | Cancel a leave; the device carries on as a donor |
@@ -158,6 +163,25 @@ A donor that wants to stop donating moves its pieces to other donors first (docs
 
 If the device goes away partway (offline past the grace), its remaining pieces are lost and repaired as usual and the leave counts as `disappeared`. If it comes back still leaving, it carries on. `DELETE .../leave` cancels.
 
+### Account security
+
+(docs/research/account-features.md)
+
+- **Recovery code:** 16 random bytes, sent as hex. The coordinator stores only its BLAKE3 hash. Agents give it to the user inside a **recovery kit** (one line, `SPR1-…`), together with the master key, which never leaves the user's hands.
+- **Recovering:** `POST /v0/recover` with the code joins a new backup device, past the backup-device cap. Unless `keep_devices`, every other device is removed at once. The code is replaced by `new_recovery_code`, and changes requested by removed devices are cancelled.
+- **Pending changes:** removing another backup device (24 h), replacing the recovery code (24 h) and deleting the account (7 days) wait out a delay as a `PendingChange`.
+  - Every device of the account sees them in `CheckinResponse.pending` and `GET /v0/account`.
+  - Any of those devices except the one being removed can cancel: `DELETE /v0/pending/{id}`.
+  - A device that is removed, or leaves, takes its own requests with it.
+- **Deleting an account:**
+  - During the 7 days the account works normally, and its donating devices leave properly. A backup device stays even once empty. A cancel stops the leaves.
+  - Then its blocks are deleted (holders are told at check-in), along with its snapshots and recovery code. Its devices are removed, and other people's pieces still on them are repaired.
+  - Email, device names and addresses are cleared.
+
+### Rate limits
+
+Every call by a registered device draws from a per-device budget for its kind (check-ins, placements, commits, reconcile, deletes, snapshots, link codes, account changes, reads). Sign-up, linking and recovery draw from a per-address budget. Over budget, the answer is **429** with `Retry-After` (seconds); agents wait and retry. Budgets are coordinator settings and generous by design.
+
 ### Peer repair
 
 When a block is due for repair and **none of its owner's backup devices has been online for the offline grace**, the coordinator gives the job to an eligible donor of another account instead (`RepairJob.peer = true`). It's the same flow as owner repair: regeneration needs no key, and the commit requires each rebuilt piece to have the original hash. Only devices that send `peer_repair: true` in their check-ins get peer jobs.
@@ -185,4 +209,4 @@ ALPN `sparepact/piece/0`, one bidirectional stream per request. STORE sends a he
 
 ## Not in v0 (planned)
 
-Storage-check penalties (strikes, stars), credit/stars/allowance enforcement, email verification, legal-order deletion tooling, and graceful device exit.
+Storage-check penalties (strikes, stars), credit/stars/allowance enforcement, email verification, and legal-order deletion tooling.

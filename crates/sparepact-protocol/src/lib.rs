@@ -57,12 +57,95 @@ pub struct CreateAccountRequest {
     /// is invite-only (docs/research/exposing-the-coordinator.md B).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invite: Option<String>,
+    /// The account's recovery code (16 random bytes, hex), the half of the
+    /// recovery kit the coordinator checks (docs/research/account-features.md
+    /// 1). It stores only a hash. Older agents send none; they can add one
+    /// later with `POST /v0/recovery-code`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_code: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AccountCreated {
     pub account_id: String,
     pub device_id: String,
+}
+
+/// `POST /v0/recovery-code`, signed by a backup device: a new recovery code.
+/// It replaces the old one after [`RECOVERY_CODE_DELAY_SECS`] (cancellable,
+/// see [`PendingChange`]); an account's first code takes effect at once.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SetRecoveryCode {
+    pub recovery_code: String,
+}
+
+/// Response to `POST /v0/recovery-code`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RecoveryCodeSet {
+    /// `None`: in effect now. Otherwise the change that will put it in effect.
+    pub pending: Option<PendingChange>,
+}
+
+/// `POST /v0/recover`, signed by a new device, when every device of the
+/// account is lost: proves the account with its recovery code and joins as a
+/// backup device (past the backup-device cap). Unless `keep_devices`, every
+/// other device is removed at once. The code is replaced by
+/// `new_recovery_code` straight away, and pending changes made by removed
+/// devices are cancelled.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RecoverRequest {
+    pub recovery_code: String,
+    pub new_recovery_code: String,
+    pub device: DeviceRegistration,
+    #[serde(default)]
+    pub keep_devices: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Recovered {
+    pub account_id: String,
+    pub device_id: String,
+    /// Devices removed because of the recovery.
+    pub removed: Vec<String>,
+}
+
+/// How long removing another backup device waits (account-features.md 2).
+pub const REMOVE_DEVICE_DELAY_SECS: i64 = 86_400;
+/// How long a replacement recovery code waits (account-features.md 1).
+pub const RECOVERY_CODE_DELAY_SECS: i64 = 86_400;
+/// Account deletion's cooling-off (account-features.md 3).
+pub const DELETE_ACCOUNT_DELAY_SECS: i64 = 7 * 86_400;
+
+/// [`PendingChange::kind`] values. A string, not an enum, so agents shrug
+/// off kinds added later.
+pub mod change {
+    pub const REMOVE_DEVICE: &str = "remove_device";
+    pub const NEW_RECOVERY_CODE: &str = "new_recovery_code";
+    pub const DELETE_ACCOUNT: &str = "delete_account";
+}
+
+/// An account change waiting out its delay, shown to every device of the
+/// account at check-in and in `GET /v0/account`. Any device of the account
+/// except the one it removes can cancel it: `DELETE /v0/pending/{id}`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PendingChange {
+    pub id: String,
+    /// See [`change`].
+    pub kind: String,
+    /// The device being removed ([`change::REMOVE_DEVICE`]).
+    #[serde(default)]
+    pub device_id: Option<String>,
+    pub requested_by: String,
+    pub requested_at: i64,
+    pub effective_at: i64,
+}
+
+/// `GET /v0/account`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AccountStatus {
+    pub account_id: String,
+    pub has_recovery_code: bool,
+    pub pending: Vec<PendingChange>,
 }
 
 /// `POST /v0/link-codes`, signed by an existing device: approves one new device.
@@ -158,6 +241,10 @@ pub struct CheckinResponse {
     /// A device that is leaving properly: pieces to copy to new holders.
     #[serde(default)]
     pub moves: Vec<MoveJob>,
+    /// Account changes waiting out their delay. Agents warn about them, so a
+    /// change the user didn't make (a stolen device) can be cancelled.
+    #[serde(default)]
+    pub pending: Vec<PendingChange>,
 }
 
 /// A storage check (DESIGN.md §5): prove this device still holds a piece by
@@ -557,5 +644,15 @@ mod tests {
         let old = r#"{"server_time":1,"observed_ip":"10.0.0.1","delete_pieces":[],"next_checkin_secs":300}"#;
         let r: CheckinResponse = serde_json::from_str(old).unwrap();
         assert!(r.challenges.is_empty() && r.repairs.is_empty() && !r.reconcile && r.moves.is_empty());
+        assert!(r.pending.is_empty());
+    }
+
+    #[test]
+    fn requests_from_older_agents_still_parse() {
+        let old = r#"{"email":"a@b.c","device":{"name":"n","platform":"linux","can_backup":true,"can_donate":false}}"#;
+        let r: CreateAccountRequest = serde_json::from_str(old).unwrap();
+        assert!(r.invite.is_none() && r.recovery_code.is_none());
+        let r = r#"{"recovery_code":"a","new_recovery_code":"b","device":{"name":"n","platform":"linux","can_backup":true,"can_donate":false}}"#;
+        assert!(!serde_json::from_str::<RecoverRequest>(r).unwrap().keep_devices);
     }
 }

@@ -12,6 +12,7 @@ pub mod locations;
 pub mod moves;
 pub mod netstore;
 pub mod pieces;
+pub mod recovery;
 pub mod state;
 
 use anyhow::{Result, anyhow, bail};

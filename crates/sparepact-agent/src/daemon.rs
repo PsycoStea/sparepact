@@ -136,6 +136,11 @@ pub async fn run(state: &State, opts: RunOptions) -> Result<()> {
                     }
                 }
                 info!(used = store.used(), free = store.free(), deleted = acks.len(), ip = %r.observed_ip, "checked in");
+                // Every check-in, so a change this user didn't make (a stolen
+                // device) is hard to miss.
+                for p in &r.pending {
+                    warn!("pending account change: {}", crate::recovery::describe(p, &coord.device_id(), r.server_time));
+                }
                 for c in r.challenges {
                     let s = store.clone();
                     let (b, i, o, l) = (c.block_id.clone(), c.index, c.offset, c.len);

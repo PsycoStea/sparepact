@@ -8,6 +8,9 @@
 //!   sparepact-agent backup <folder>
 //!   sparepact-agent snapshots | ls <snapshot> | restore <snapshot> --to <dir> [--path p] | prune
 //!   sparepact-agent status
+//!   sparepact-agent recovery-kit                      (new kit; replaces the old one after 24 h)
+//!   sparepact-agent recover --coordinator URL --kit SPR1-... [--keep-devices] (every device lost)
+//!   sparepact-agent remove-device <id> | cancel <change-id> | delete-account [--yes|--cancel]
 //!
 //! `--state <dir>` picks the state folder (default: platform data dir + "sparepact").
 
@@ -26,13 +29,15 @@ use sparepact_agent::{
     ephemeral_endpoint,
     locations::{LocationConfig, Locations, Reservation},
     netstore::{CoordIndex, NetworkStore},
+    recovery::{Kit, describe},
     state::{Config, State},
 };
 use sparepact_backup::{BackupOptions, DEFAULT_RETENTION_SECS, Kind, Repo, TreeReader, backup, prune, restore, walk};
 use sparepact_core::MasterKey;
 use sparepact_protocol::{
-    AccountCreated, CreateAccountRequest, DeviceList, DeviceRegistration, LeaveStatus, LinkCode, LinkDeviceRequest,
-    auth::DeviceKey,
+    AccountCreated, AccountStatus, CreateAccountRequest, DeviceList, DeviceRegistration, LeaveStatus, LinkCode,
+    LinkDeviceRequest, PendingChange, RecoverRequest, Recovered, RecoveryCodeSet, SetRecoveryCode, auth::DeviceKey,
+    change,
 };
 use tracing_subscriber::EnvFilter;
 
@@ -123,6 +128,39 @@ enum Cmd {
     RepairDuty {
         #[arg(value_parser = ["on", "off"])]
         setting: Option<String>,
+    },
+    /// Make a new recovery kit for this account (a backup device only). The
+    /// first one takes effect at once; a replacement after 24 h, so a stolen
+    /// device can't quietly swap it (your other devices can cancel it).
+    RecoveryKit,
+    /// Every device lost: get back into the account on this new device with
+    /// the recovery kit. Your other devices are removed (they're lost or
+    /// stolen) unless --keep-devices, and you get a new kit.
+    Recover {
+        #[arg(long)]
+        coordinator: String,
+        /// The kit, SPR1-... (case and dashes don't matter).
+        #[arg(long)]
+        kit: String,
+        #[arg(long)]
+        keep_devices: bool,
+        #[command(flatten)]
+        device: DeviceArgs,
+    },
+    /// Remove a device from this account (ID or its first characters, see
+    /// `status`). Removing another backup device takes effect after 24 h.
+    RemoveDevice { device: String },
+    /// Cancel a pending account change (its ID is shown by `status`).
+    Cancel { id: String },
+    /// Delete this account and everything it has backed up, after 7 days
+    /// (cancellable from any device until then).
+    DeleteAccount {
+        /// Confirm.
+        #[arg(long)]
+        yes: bool,
+        /// Cancel a pending deletion instead.
+        #[arg(long, conflicts_with = "yes")]
+        cancel: bool,
     },
     /// Drop expired snapshots and delete blocks nothing needs.
     Prune {
@@ -232,10 +270,20 @@ async fn real_main() -> Result<()> {
             }
             let key = DeviceKey::generate();
             let coord = Coordinator::new(&coordinator, DeviceKey::from_bytes(key.to_bytes()));
-            let created: AccountCreated = coord
-                .send("POST", "/v0/accounts", Some(&CreateAccountRequest { email, device: reg.clone(), invite }))
-                .await?;
             let master = reg.can_backup.then(MasterKey::generate);
+            let kit = Kit::new(master.clone());
+            let created: AccountCreated = coord
+                .send(
+                    "POST",
+                    "/v0/accounts",
+                    Some(&CreateAccountRequest {
+                        email,
+                        device: reg.clone(),
+                        invite,
+                        recovery_code: Some(kit.code_hex()),
+                    }),
+                )
+                .await?;
             let state = State::create(
                 &dir,
                 config(&coordinator, &created, &reg, device.offered_bytes()),
@@ -245,11 +293,9 @@ async fn real_main() -> Result<()> {
             sparepact_agent::pinned_coordinator_key(&state, &coord).await;
             println!("account {} created; this device is {}", &created.account_id[..8], &created.device_id[..8]);
             println!("state: {}", dir.display());
+            print_kit(&kit);
             if master.is_some() {
-                println!();
-                println!("IMPORTANT: your master key is in {}", state.master_key_path().display());
-                println!("Copy it somewhere safe (another disk, a password manager). Without it your backups");
-                println!("can never be decrypted: not by you, not by anyone.");
+                println!("(The master key alone is also in {}.)", state.master_key_path().display());
             }
         }
         Cmd::LinkCode => {
@@ -313,6 +359,15 @@ async fn real_main() -> Result<()> {
                     d.uptime_pct,
                     d.last_seen.map_or("never".into(), |t| format!("{}s ago", now() - t))
                 );
+            }
+            // Older coordinators have no /v0/account: say nothing then.
+            if let Ok(acct) = coordinator(&state)?.get::<AccountStatus>("/v0/account").await {
+                if !acct.has_recovery_code {
+                    println!("! no recovery kit yet: run `sparepact-agent recovery-kit` on a backup device");
+                }
+                for p in &acct.pending {
+                    println!("! pending: {}", describe(p, &c.device_id, now()));
+                }
             }
         }
         Cmd::Run { checkin_secs } => {
@@ -431,6 +486,106 @@ async fn real_main() -> Result<()> {
             } else {
                 println!("repair duty is {}", if state.config.repair_duty { "on" } else { "off" });
             }
+        }
+        Cmd::RecoveryKit => {
+            let state = State::load(&dir)?;
+            let master = state.master_key().context("only a backup device can make a recovery kit")?;
+            let kit = Kit::new(Some(master));
+            let r: RecoveryCodeSet = coordinator(&state)?
+                .send("POST", "/v0/recovery-code", Some(&SetRecoveryCode { recovery_code: kit.code_hex() }))
+                .await?;
+            print_kit(&kit);
+            match r.pending {
+                None => println!("This kit is in effect now."),
+                Some(p) => {
+                    println!("This kit replaces your old one in 24 h; until then the old one still works, so keep both.");
+                    println!("Didn't mean to? sparepact-agent cancel {}", p.id);
+                }
+            }
+        }
+        Cmd::Recover { coordinator, kit, keep_devices, device } => {
+            if dir.join("config.json").exists() {
+                bail!("{} already holds a device", dir.display());
+            }
+            let old = Kit::decode(&kit)?;
+            let reg = device.registration();
+            if reg.can_backup && old.master.is_none() {
+                bail!("this kit has no master key (a donate-only account): add --no-backup");
+            }
+            let new = Kit::new(old.master.clone());
+            let key = DeviceKey::generate();
+            let coord = Coordinator::new(&coordinator, DeviceKey::from_bytes(key.to_bytes()));
+            let r: Recovered = coord
+                .send(
+                    "POST",
+                    "/v0/recover",
+                    Some(&RecoverRequest {
+                        recovery_code: old.code_hex(),
+                        new_recovery_code: new.code_hex(),
+                        device: reg.clone(),
+                        keep_devices,
+                    }),
+                )
+                .await?;
+            let created = AccountCreated { account_id: r.account_id, device_id: r.device_id };
+            let master = if reg.can_backup { old.master.clone() } else { None };
+            let state =
+                State::create(&dir, config(&coordinator, &created, &reg, device.offered_bytes()), &key, master.as_ref())?;
+            sparepact_agent::pinned_coordinator_key(&state, &coord).await;
+            println!("recovered account {}; this device is {}", &created.account_id[..8], &created.device_id[..8]);
+            if !r.removed.is_empty() {
+                println!("removed {} other device(s); their pieces will be rebuilt elsewhere", r.removed.len());
+            }
+            println!("Your old recovery kit no longer works.");
+            print_kit(&new);
+        }
+        Cmd::RemoveDevice { device } => {
+            let state = State::load(&dir)?;
+            let coord = coordinator(&state)?;
+            let list: DeviceList = coord.get("/v0/devices").await?;
+            let wanted = device.to_ascii_lowercase();
+            let matches: Vec<_> = list.devices.iter().filter(|d| d.device_id.starts_with(&wanted)).collect();
+            let d = match matches.as_slice() {
+                [d] => d,
+                [] => bail!("no device {device} on this account (see `sparepact-agent status`)"),
+                _ => bail!("{device} matches several devices; give more of its ID"),
+            };
+            let path = format!("/v0/devices/{}", d.device_id);
+            match coord.send_maybe::<(), PendingChange>("DELETE", &path, None).await? {
+                None => println!("removed {} \"{}\"", &d.device_id[..8], d.name),
+                Some(p) => {
+                    println!("{} \"{}\" is a backup device: it will be removed in 24 h.", &d.device_id[..8], d.name);
+                    println!("Your other devices see this and can cancel it: sparepact-agent cancel {}", p.id);
+                }
+            }
+        }
+        Cmd::Cancel { id } => {
+            let state = State::load(&dir)?;
+            coordinator(&state)?.send_empty::<()>("DELETE", &format!("/v0/pending/{id}"), None).await?;
+            println!("cancelled");
+        }
+        Cmd::DeleteAccount { yes, cancel } => {
+            let state = State::load(&dir)?;
+            let coord = coordinator(&state)?;
+            if cancel {
+                let acct: AccountStatus = coord.get("/v0/account").await?;
+                let Some(p) = acct.pending.iter().find(|p| p.kind == change::DELETE_ACCOUNT) else {
+                    bail!("no account deletion is pending");
+                };
+                coord.send_empty::<()>("DELETE", &format!("/v0/pending/{}", p.id), None).await?;
+                println!("account deletion cancelled");
+                return Ok(());
+            }
+            if !yes {
+                println!("This deletes your account and everything it has backed up, for good, after 7 days.");
+                println!("During those days everything keeps working, and any of your devices can cancel.");
+                println!("To go ahead: sparepact-agent delete-account --yes");
+                return Ok(());
+            }
+            let p: PendingChange = coord.send::<(), _>("DELETE", "/v0/account", None).await?;
+            println!("Your account will be deleted in 7 days. Your donating devices start moving");
+            println!("other people's pieces away now. Changed your mind? sparepact-agent delete-account --cancel");
+            println!("(change {})", p.id);
         }
         Cmd::Prune { keep_days } => {
             let state = State::load(&dir)?;
@@ -591,6 +746,24 @@ async fn leave(dir: &Path, status: bool, cancel: bool, no_wait: bool) -> Result<
             Err(e) => println!("couldn't check progress ({e:#}); retrying"),
         }
     }
+}
+
+/// The recovery kit, shown once: the user's only way back in if every
+/// device is lost.
+fn print_kit(kit: &Kit) {
+    println!();
+    println!("IMPORTANT: your recovery kit (shown only now):");
+    println!();
+    println!("    {}", kit.encode());
+    println!();
+    if kit.master.is_some() {
+        println!("Keep it somewhere safe: a password manager, or on paper. If every device is lost,");
+        println!("it gets you back into your account and decrypts your backups. Without it nobody can,");
+        println!("not you and not us. Anyone who has it can do the same, so keep it private.");
+    } else {
+        println!("Keep it somewhere safe: if every device is lost, it gets you back into your account.");
+    }
+    println!();
 }
 
 fn coordinator(state: &State) -> Result<Coordinator> {
