@@ -5,7 +5,8 @@
 //!   sparepact-agent link-code                         (on an existing device)
 //!   sparepact-agent join --coordinator URL --code 123456 [--master-key FILE] [--donate-gb 50] [--no-backup]
 //!   sparepact-agent run                               (always-on: donate + check in)
-//!   sparepact-agent backup <folder>
+//!   sparepact-agent folder add <folder> [--skip PATTERN] | remove | list | skip | every <minutes>
+//!   sparepact-agent backup [folder]                   (now; the service also runs them on schedule)
 //!   sparepact-agent snapshots | ls <snapshot> | restore <snapshot> --to <dir> [--path p] | prune
 //!   sparepact-agent status
 //!   sparepact-agent recovery-kit                      (new kit; replaces the old one after 24 h)
@@ -16,23 +17,21 @@
 
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use sparepact_agent::{
-    cache::BlockCache,
+    autobackup::{self, FolderConfig},
     coord::Coordinator,
     daemon::{RunOptions, run},
-    ephemeral_endpoint,
     locations::{LocationConfig, Locations, Reservation},
     netstore::{CoordIndex, NetworkStore},
     recovery::{Kit, describe},
     state::{Config, State},
 };
-use sparepact_backup::{BackupOptions, DEFAULT_RETENTION_SECS, Kind, Repo, TreeReader, backup, prune, restore, walk};
+use sparepact_backup::{DEFAULT_RETENTION_SECS, Kind, Repo, TreeReader, prune, restore, walk};
 use sparepact_core::MasterKey;
 use sparepact_protocol::{
     AccountCreated, AccountStatus, CreateAccountRequest, DeviceList, DeviceRegistration, LeaveStatus, LinkCode,
@@ -82,14 +81,23 @@ enum Cmd {
     },
     /// This device and its account's devices.
     Status,
-    /// Run the background service: hold pieces for others and check in.
+    /// Run the background service: hold pieces for others, check in, and
+    /// back up this device's folders on schedule.
     Run {
         /// Check in this often (seconds) instead of the coordinator's interval.
         #[arg(long)]
         checkin_secs: Option<u64>,
+        /// Don't run automatic backups (e.g. a test donor).
+        #[arg(long)]
+        no_backups: bool,
     },
-    /// Back up a folder to the network.
-    Backup { folder: PathBuf },
+    /// Back up now: every folder added with `folder add`, or just `folder`.
+    Backup { folder: Option<PathBuf> },
+    /// The folders this device backs up automatically, and how often.
+    Folder {
+        #[command(subcommand)]
+        cmd: FolderCmd,
+    },
     /// List this account's snapshots.
     Snapshots,
     /// List the files in a snapshot.
@@ -170,6 +178,34 @@ enum Cmd {
 }
 
 #[derive(Subcommand)]
+enum FolderCmd {
+    /// Back this folder up automatically. Junk (OS files, caches, temp
+    /// files, build output) is left out unless --no-builtin-skips.
+    Add {
+        path: PathBuf,
+        /// Also leave out entries matching this pattern (repeatable), e.g.
+        /// '*.iso' or 'Videos/Raw'.
+        #[arg(long)]
+        skip: Vec<String>,
+        #[arg(long)]
+        no_builtin_skips: bool,
+    },
+    /// Stop backing this folder up (its existing backups stay until they expire).
+    Remove { path: PathBuf },
+    /// The folders, their skip lists and backup status.
+    List,
+    /// Add a skip pattern to a folder (or remove one with --remove).
+    Skip {
+        path: PathBuf,
+        pattern: String,
+        #[arg(long)]
+        remove: bool,
+    },
+    /// How often the service checks the folders, in minutes (15-1440).
+    Every { minutes: u64 },
+}
+
+#[derive(Subcommand)]
 enum LocationCmd {
     /// Show each location: size, used, reservation, status.
     List,
@@ -234,8 +270,6 @@ fn mb(b: u64) -> f64 {
     b as f64 / 1e6
 }
 
-/// Local cache of this account's tree blocks (folder lists).
-const TREE_CACHE_BYTES: u64 = 512 * 1024 * 1024;
 
 /// The one-off commands' endpoint, closed gracefully however `main` ends.
 static NET_ENDPOINT: std::sync::OnceLock<iroh::Endpoint> = std::sync::OnceLock::new();
@@ -360,6 +394,9 @@ async fn real_main() -> Result<()> {
                     d.last_seen.map_or("never".into(), |t| format!("{}s ago", now() - t))
                 );
             }
+            for line in autobackup::describe(&state, now()) {
+                println!("{line}");
+            }
             // Older coordinators have no /v0/account: say nothing then.
             if let Ok(acct) = coordinator(&state)?.get::<AccountStatus>("/v0/account").await {
                 if let Some(st) = &acct.standing {
@@ -377,51 +414,169 @@ async fn real_main() -> Result<()> {
                 }
             }
         }
-        Cmd::Run { checkin_secs } => {
+        Cmd::Run { checkin_secs, no_backups } => {
             let state = State::load(&dir)?;
-            run(&state, RunOptions { checkin_secs }).await?;
+            run(&state, RunOptions { checkin_secs, backups: !no_backups }).await?;
         }
         Cmd::Backup { folder } => {
             let state = State::load(&dir)?;
-            let net = Net::open(&state).await?;
-            let lock = state.lock("backup")?;
-            let key = state.master_key()?;
-            let t = Instant::now();
-            let (repo, result) = tokio::task::spawn_blocking(move || {
-                let _lock = lock;
-                let r = backup(&net.repo, &key, &folder, &BackupOptions::default(), now());
-                (net.repo, r)
-            })
-            .await?;
-            let (r, h, s) = result?;
-            for w in &s.warnings {
-                println!("warning: {w}");
+            let folders: Vec<FolderConfig> = match folder {
+                Some(p) => {
+                    let p = p.canonicalize().with_context(|| format!("opening {}", p.display()))?;
+                    vec![state.config.folders.iter().find(|f| f.path == p).cloned().unwrap_or(FolderConfig {
+                        path: p,
+                        skip: Vec::new(),
+                        builtin_skips: true,
+                    })]
+                }
+                None if state.config.folders.is_empty() => bail!("no folders yet: sparepact-agent folder add <folder>"),
+                None => state.config.folders.clone(),
+            };
+            let interval = state.config.backup_interval_secs.unwrap_or(autobackup::DEFAULT_INTERVAL_SECS);
+            let mut failed = 0;
+            for f in &folders {
+                let t = Instant::now();
+                let outcome = autobackup::run_folder(&state, f).await;
+                if state.config.folders.iter().any(|c| c.path == f.path) {
+                    let mut statuses = autobackup::Statuses::load(&state);
+                    autobackup::record(
+                        statuses.folders.entry(autobackup::folder_key(&f.path)).or_default(),
+                        &outcome,
+                        now(),
+                        interval,
+                    );
+                    statuses.save(&state)?;
+                }
+                let r = match outcome {
+                    Ok(r) => r,
+                    Err(e) => {
+                        println!("{}: FAILED: {}", f.path.display(), autobackup::plain(&e));
+                        failed += 1;
+                        continue;
+                    }
+                };
+                let s = &r.stats;
+                for w in &s.warnings {
+                    println!("warning: {w}");
+                }
+                let secs = t.elapsed().as_secs_f64();
+                if s.new_snapshot {
+                    println!("snapshot {} of {} in {secs:.1}s", r.snapshot.id, r.header.source);
+                } else {
+                    println!("{}: no changes since snapshot {} (checked in {secs:.1}s)", f.path.display(), r.snapshot.id);
+                }
+                println!(
+                    "  {} files ({:.1} MB), {} folders, {} skipped, {} left out by skip patterns | {} unchanged, {} deduplicated, {} packed ({:.1} MB){}",
+                    s.files,
+                    mb(s.bytes),
+                    s.dirs,
+                    s.skipped,
+                    s.excluded,
+                    s.unchanged,
+                    s.deduplicated,
+                    s.packed_files,
+                    mb(s.packed_bytes),
+                    if s.checkpoints > 0 { format!(", {} checkpoint(s)", s.checkpoints) } else { String::new() }
+                );
+                print_net(&r.net);
             }
-            let secs = t.elapsed().as_secs_f64();
-            if s.new_snapshot {
-                println!("snapshot {} of {} in {secs:.1}s", r.id, h.source);
-            } else {
-                println!("no changes since snapshot {} (checked in {secs:.1}s)", r.id);
+            if failed > 0 {
+                bail!("{failed} folder(s) failed");
             }
-            println!(
-                "  {} files ({:.1} MB), {} folders, {} skipped | {} unchanged, {} deduplicated, {} packed ({:.1} MB)",
-                s.files,
-                mb(s.bytes),
-                s.dirs,
-                s.skipped,
-                s.unchanged,
-                s.deduplicated,
-                s.packed_files,
-                mb(s.packed_bytes)
-            );
-            print_net(&repo.store().stats());
+        }
+        Cmd::Folder { cmd } => {
+            let mut state = State::load(&dir)?;
+            if !state.config.can_backup {
+                bail!("this device is donate-only: it doesn't back up folders");
+            }
+            match cmd {
+                FolderCmd::Add { path, skip, no_builtin_skips } => {
+                    let path = path.canonicalize().with_context(|| format!("opening {}", path.display()))?;
+                    if !path.is_dir() {
+                        bail!("{} is not a folder", path.display());
+                    }
+                    if state.config.folders.iter().any(|f| f.path == path) {
+                        bail!("{} is already backed up", path.display());
+                    }
+                    if let Some(f) = state.config.folders.iter().find(|f| path.starts_with(&f.path) || f.path.starts_with(&path)) {
+                        bail!("{} overlaps {} (already backed up); back up one or the other", path.display(), f.path.display());
+                    }
+                    state.config.folders.push(FolderConfig { path: path.clone(), skip, builtin_skips: !no_builtin_skips });
+                    state.save_config()?;
+                    println!("added {}: the service backs it up within a minute, then every {} min", path.display(),
+                        state.config.backup_interval_secs.unwrap_or(autobackup::DEFAULT_INTERVAL_SECS) / 60);
+                    println!("(back it up right now: sparepact-agent backup)");
+                }
+                FolderCmd::Remove { path } => {
+                    let path = path.canonicalize().unwrap_or(path);
+                    let before = state.config.folders.len();
+                    state.config.folders.retain(|f| f.path != path);
+                    if state.config.folders.len() == before {
+                        bail!("{} isn't backed up", path.display());
+                    }
+                    state.save_config()?;
+                    println!("removed {}; its backups stay restorable until they expire", path.display());
+                }
+                FolderCmd::List => {
+                    let every = state.config.backup_interval_secs.unwrap_or(autobackup::DEFAULT_INTERVAL_SECS) / 60;
+                    println!("checked every {every} min; uploads only when something changed");
+                    for f in &state.config.folders {
+                        println!("{}", f.path.display());
+                        let mut skips = f.skip.clone();
+                        if f.builtin_skips {
+                            skips.push(format!("(built-in: {})", sparepact_backup::backup::BUILTIN_SKIPS.join(" ")));
+                        }
+                        println!("  skips: {}", if skips.is_empty() { "nothing".to_string() } else { skips.join(", ") });
+                    }
+                    for line in autobackup::describe(&state, now()) {
+                        println!("{line}");
+                    }
+                }
+                FolderCmd::Skip { path, pattern, remove } => {
+                    let path = path.canonicalize().unwrap_or(path);
+                    let Some(f) = state.config.folders.iter_mut().find(|f| f.path == path) else {
+                        bail!("{} isn't backed up (sparepact-agent folder add)", path.display());
+                    };
+                    if remove {
+                        f.skip.retain(|p| p != &pattern);
+                    } else if !f.skip.contains(&pattern) {
+                        f.skip.push(pattern.clone());
+                    }
+                    let now_skips = f.skip.join(", ");
+                    state.save_config()?;
+                    println!("{} skips: {}", path.display(), if now_skips.is_empty() { "built-in list only".to_string() } else { now_skips });
+                }
+                FolderCmd::Every { minutes } => {
+                    if !(15..=1440).contains(&minutes) {
+                        bail!("choose 15 to 1440 minutes");
+                    }
+                    state.config.backup_interval_secs = Some(minutes * 60);
+                    state.save_config()?;
+                    println!("folders are checked every {minutes} min (applies from the next run)");
+                }
+            }
         }
         Cmd::Snapshots => {
             let state = State::load(&dir)?;
             let net = Net::open(&state).await?;
-            let snaps = tokio::task::spawn_blocking(move || net.repo.snapshots()).await??;
-            for s in snaps {
-                println!("{}  {}  folder {}", s.id, s.created, &s.source_tag[..8]);
+            let key = state.master_key()?;
+            let lines = tokio::task::spawn_blocking(move || -> Result<Vec<String>> {
+                let mut out = Vec::new();
+                for s in net.repo.snapshots()? {
+                    let h = net.repo.load_header(&key, &s).ok();
+                    out.push(format!(
+                        "{}  {}  {}{}",
+                        s.id,
+                        s.created,
+                        h.as_ref().map_or(format!("folder {}", &s.source_tag[..8]), |h| h.source.clone()),
+                        if h.as_ref().is_some_and(|h| h.partial) { "  (partial: an unfinished backup)" } else { "" }
+                    ));
+                }
+                Ok(out)
+            })
+            .await??;
+            for l in lines {
+                println!("{l}");
             }
         }
         Cmd::Ls { snapshot } => {
@@ -629,6 +784,8 @@ fn config(coordinator: &str, c: &AccountCreated, reg: &DeviceRegistration, offer
         repair_duty: true,
         left_at: None,
         coordinator_key: None,
+        folders: Vec::new(),
+        backup_interval_secs: None,
     }
 }
 
@@ -794,16 +951,9 @@ struct Net {
 
 impl Net {
     async fn open(state: &State) -> Result<Self> {
-        if !state.config.can_backup {
-            bail!("this device is donate-only");
-        }
-        let coord = Arc::new(coordinator(state)?);
-        let rt = tokio::runtime::Handle::current();
-        let ep = ephemeral_endpoint().await?;
-        let _ = NET_ENDPOINT.set(ep.clone());
-        let cache = BlockCache::open(state.dir.join("cache"), TREE_CACHE_BYTES)?;
-        let store = NetworkStore::new(rt.clone(), coord.clone(), ep, state.tmp_dir(), Some(cache))?;
-        Ok(Self { repo: Repo::new(store, CoordIndex::new(rt, coord)) })
+        let (repo, ep) = autobackup::open_repo(state).await?;
+        let _ = NET_ENDPOINT.set(ep);
+        Ok(Self { repo })
     }
 }
 

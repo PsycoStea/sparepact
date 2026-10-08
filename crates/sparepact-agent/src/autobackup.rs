@@ -1,0 +1,385 @@
+//! Automatic backups (docs/research/automatic-backups.md): the folders this
+//! device backs up, the schedule run by the background service, checkpoints
+//! during long runs, the daily prune, and per-folder status.
+//!
+//! The service checks every folder every `backup_interval_secs` (1 h by
+//! default) and uploads only if something changed (an unchanged folder writes
+//! nothing). A failed run is retried after 5 min, 15 min, then hourly. Prune
+//! runs at most once a day, keeping replaced versions for 14 days, 30 at ★3+.
+
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use sparepact_backup::{BackupOptions, BackupStats, Repo, SnapshotHeader, SnapshotRef, backup, prune};
+use tracing::{info, warn};
+
+use crate::{
+    cache::BlockCache,
+    coord::Coordinator,
+    ephemeral_endpoint,
+    netstore::{CoordIndex, NetStats, NetworkStore},
+    state::State,
+};
+
+/// Local cache of this account's tree blocks (folder lists).
+const TREE_CACHE_BYTES: u64 = 512 * 1024 * 1024;
+pub const DEFAULT_INTERVAL_SECS: u64 = 3600;
+/// Checkpoints during a long run (§3).
+const CHECKPOINT_BYTES: u64 = 2_000_000_000;
+const CHECKPOINT_SECS: u64 = 900;
+/// Retries after a failed run, then hourly.
+const RETRY_SECS: [i64; 2] = [300, 900];
+const PRUNE_EVERY_SECS: i64 = 86_400;
+/// No good backup for this long: warn.
+const STALE_SECS: i64 = 86_400;
+
+/// A folder this device backs up (in `config.json`).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FolderConfig {
+    pub path: PathBuf,
+    /// Glob patterns left out, besides the built-in list.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skip: Vec<String>,
+    /// Leave out the built-in junk list (OS files, caches, temp, build output).
+    #[serde(default = "yes")]
+    pub builtin_skips: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+pub fn options(f: &FolderConfig) -> BackupOptions {
+    BackupOptions {
+        skip: f.skip.clone(),
+        builtin_skips: f.builtin_skips,
+        checkpoint_bytes: CHECKPOINT_BYTES,
+        checkpoint_secs: CHECKPOINT_SECS,
+        ..Default::default()
+    }
+}
+
+/// What happened to a folder's backups (in `backups.json`, by path).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct FolderStatus {
+    pub last_ok: Option<i64>,
+    pub last_try: Option<i64>,
+    pub last_error: Option<String>,
+    /// Failed runs in a row.
+    pub failures: u32,
+    pub next_run: Option<i64>,
+    pub last_snapshot: Option<String>,
+    pub files: u64,
+    pub bytes: u64,
+    pub skipped: usize,
+    pub excluded: u64,
+    /// Last time a stale or failing warning was logged.
+    #[serde(default)]
+    pub warned_at: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Statuses {
+    pub folders: BTreeMap<String, FolderStatus>,
+    pub last_prune: Option<i64>,
+}
+
+impl Statuses {
+    fn path(state: &State) -> PathBuf {
+        state.dir.join("backups.json")
+    }
+
+    pub fn load(state: &State) -> Self {
+        fs::read(Self::path(state)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+
+    pub fn save(&self, state: &State) -> Result<()> {
+        let tmp = state.dir.join("backups.json.tmp");
+        fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
+        fs::rename(tmp, Self::path(state))?;
+        Ok(())
+    }
+}
+
+pub fn now() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+}
+
+/// The key a folder's status is stored under.
+pub fn folder_key(p: &Path) -> String {
+    p.to_string_lossy().into_owned()
+}
+
+/// The account's repository on the network, with its own endpoint (close it
+/// when done).
+pub async fn open_repo(state: &State) -> Result<(Repo<NetworkStore, CoordIndex>, iroh::Endpoint)> {
+    if !state.config.can_backup {
+        bail!("this device is donate-only");
+    }
+    let coord = Arc::new(Coordinator::new(&state.config.coordinator, state.device_key()?));
+    let rt = tokio::runtime::Handle::current();
+    let ep = ephemeral_endpoint().await?;
+    let cache = BlockCache::open(state.dir.join("cache"), TREE_CACHE_BYTES)?;
+    let store = NetworkStore::new(rt.clone(), coord.clone(), ep.clone(), state.tmp_dir(), Some(cache))?;
+    Ok((Repo::new(store, CoordIndex::new(rt, coord)), ep))
+}
+
+pub struct RunResult {
+    pub snapshot: SnapshotRef,
+    pub header: SnapshotHeader,
+    pub stats: BackupStats,
+    pub net: NetStats,
+}
+
+/// Backs up one folder now (holding the device's backup lock).
+pub async fn run_folder(state: &State, f: &FolderConfig) -> Result<RunResult> {
+    if !f.path.is_dir() {
+        // An unplugged drive or a removed folder is reported, never backed
+        // up as empty.
+        bail!("folder not found: {} (missing or on a drive that isn't connected)", f.path.display());
+    }
+    let (repo, ep) = open_repo(state).await?;
+    let lock = state.lock("backup")?;
+    let key = state.master_key()?;
+    let (folder, opts) = (f.path.clone(), options(f));
+    let (repo, result) = tokio::task::spawn_blocking(move || {
+        let _lock = lock;
+        let r = backup(&repo, &key, &folder, &opts, now());
+        (repo, r)
+    })
+    .await?;
+    let net = repo.store().stats();
+    ep.close().await;
+    let (snapshot, header, stats) = result?;
+    Ok(RunResult { snapshot, header, stats, net })
+}
+
+/// Prune now, keeping replaced versions for `keep_days`.
+pub async fn prune_now(state: &State, keep_days: i64) -> Result<sparepact_backup::PruneStats> {
+    let (repo, ep) = open_repo(state).await?;
+    let lock = state.lock("prune")?;
+    let key = state.master_key()?;
+    let p = tokio::task::spawn_blocking(move || {
+        let _lock = lock;
+        prune(&repo, &key, keep_days * 86_400, now())
+    })
+    .await?;
+    ep.close().await;
+    p
+}
+
+/// Days of replaced versions kept: 14, or 30 at ★3+ (DESIGN.md §6).
+pub fn keep_days(stars: u8) -> i64 {
+    if stars >= 3 { 30 } else { 14 }
+}
+
+/// Records a run's outcome and when the next one is due.
+pub fn record(st: &mut FolderStatus, outcome: &Result<RunResult>, t: i64, interval: u64) {
+    st.last_try = Some(t);
+    match outcome {
+        Ok(r) => {
+            st.last_ok = Some(t);
+            st.last_error = None;
+            st.failures = 0;
+            st.next_run = Some(t + interval as i64);
+            st.last_snapshot = Some(r.snapshot.id.clone());
+            st.files = r.stats.files;
+            st.bytes = r.stats.bytes;
+            st.skipped = r.stats.skipped;
+            st.excluded = r.stats.excluded;
+        }
+        Err(e) => {
+            st.last_error = Some(plain(e));
+            st.failures += 1;
+            let wait = RETRY_SECS.get(st.failures as usize - 1).copied().unwrap_or(3600);
+            st.next_run = Some(t + wait);
+        }
+    }
+}
+
+/// Common failures in plain words.
+pub fn plain(e: &anyhow::Error) -> String {
+    let s = format!("{e:#}");
+    if s.contains("new backups are paused") {
+        "new backups are paused: this account has a strike for lost data (see `sparepact-agent status`)".into()
+    } else if s.contains("placed") && s.contains("of") || s.contains("503") {
+        format!("not enough donors online to store the backup right now ({s})")
+    } else if s.contains("another backup or prune is running") {
+        "another backup or cleanup was running; will try again".into()
+    } else {
+        s
+    }
+}
+
+/// The background service's backup loop (backup devices only).
+pub async fn scheduler(dir: PathBuf, stars: Arc<AtomicU8>) {
+    // Let the service settle (first check-in, reconcile) before the first run.
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    loop {
+        if let Err(e) = tick(&dir, &stars).await {
+            warn!("automatic backup: {e:#}");
+        }
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    }
+}
+
+async fn tick(dir: &Path, stars: &AtomicU8) -> Result<()> {
+    // Re-read each time: `folder add` may have changed the list.
+    let state = State::load(dir).context("reading this device's state")?;
+    let interval = state.config.backup_interval_secs.unwrap_or(DEFAULT_INTERVAL_SECS);
+    let mut statuses = Statuses::load(&state);
+    statuses.folders.retain(|k, _| state.config.folders.iter().any(|f| folder_key(&f.path) == *k));
+    let mut ran = false;
+    for f in &state.config.folders {
+        let key = folder_key(&f.path);
+        let t = now();
+        let due = statuses.folders.get(&key).and_then(|s| s.next_run).is_none_or(|n| n <= t);
+        if due {
+            info!(folder = %f.path.display(), "automatic backup starting");
+            let outcome = run_folder(&state, f).await;
+            let busy = outcome.as_ref().err().is_some_and(|e| format!("{e:#}").contains("another backup or prune is running"));
+            let st = statuses.folders.entry(key.clone()).or_default();
+            if busy {
+                // A manual run holds the lock: try again shortly, not a failure.
+                st.next_run = Some(now() + 120);
+            } else {
+                record(st, &outcome, now(), interval);
+                ran |= outcome.is_ok();
+            }
+            match &outcome {
+                Ok(r) if r.stats.new_snapshot => info!(
+                    folder = %f.path.display(), snapshot = %r.snapshot.id, files = r.stats.files,
+                    packed_bytes = r.stats.packed_bytes, excluded = r.stats.excluded, checkpoints = r.stats.checkpoints,
+                    "automatic backup done"
+                ),
+                Ok(_) => info!(folder = %f.path.display(), "automatic backup: no changes"),
+                Err(_) if busy => {}
+                Err(e) => warn!(folder = %f.path.display(), "automatic backup failed: {}", plain(e)),
+            }
+            statuses.save(&state)?;
+        }
+        // Warnings: stale, or failing three times in a row; at most hourly.
+        let t = now();
+        let st = statuses.folders.entry(key).or_default();
+        let stale = st.last_ok.is_none_or(|ok| t - ok > STALE_SECS) && st.last_try.is_some();
+        if (stale || st.failures >= 3) && st.warned_at.is_none_or(|w| t - w >= 3600) {
+            warn!(
+                folder = %f.path.display(),
+                last_ok = st.last_ok.map_or("never".into(), |ok| format!("{} h ago", (t - ok) / 3600)),
+                failures = st.failures,
+                "this folder hasn't been backed up recently: {}",
+                st.last_error.as_deref().unwrap_or("see earlier errors")
+            );
+            st.warned_at = Some(t);
+            statuses.save(&state)?;
+        }
+    }
+    // Daily prune, after a successful run.
+    if ran && statuses.last_prune.is_none_or(|p| now() - p >= PRUNE_EVERY_SECS) {
+        let days = keep_days(stars.load(Ordering::Relaxed));
+        match prune_now(&state, days).await {
+            Ok(p) => {
+                info!(keep_days = days, snapshots_removed = p.snapshots_removed, blocks_removed = p.blocks_removed, "cleanup done");
+                statuses.last_prune = Some(now());
+                statuses.save(&state)?;
+            }
+            Err(e) => warn!("cleanup failed: {e:#}"),
+        }
+    }
+    Ok(())
+}
+
+/// Status lines for `sparepact-agent status`.
+pub fn describe(state: &State, t: i64) -> Vec<String> {
+    let statuses = Statuses::load(state);
+    let ago = |s: i64| {
+        let d = t - s;
+        if d < 3600 { format!("{} min ago", d / 60) } else if d < 172_800 { format!("{} h ago", d / 3600) } else { format!("{} days ago", d / 86_400) }
+    };
+    let mut out = Vec::new();
+    if state.config.folders.is_empty() {
+        if state.config.can_backup {
+            out.push("no folders to back up yet: sparepact-agent folder add <folder>".into());
+        }
+        return out;
+    }
+    for f in &state.config.folders {
+        let st = statuses.folders.get(&folder_key(&f.path)).cloned().unwrap_or_default();
+        let mut line = format!(
+            "  {}  last good backup {}",
+            f.path.display(),
+            st.last_ok.map_or("never".to_string(), ago)
+        );
+        if st.last_ok.is_some() {
+            line.push_str(&format!(", {} files ({:.1} GB)", st.files, st.bytes as f64 / 1e9));
+            if st.skipped > 0 {
+                line.push_str(&format!(", {} could not be read", st.skipped));
+            }
+        }
+        if let Some(n) = st.next_run {
+            line.push_str(&format!(", next {}", if n <= t { "now".to_string() } else { format!("in {} min", (n - t + 59) / 60) }));
+        }
+        out.push(line);
+        if let Some(e) = &st.last_error {
+            out.push(format!("! {}: {e}", f.path.display()));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failures_back_off_then_retry_hourly_and_success_resets() {
+        let mut st = FolderStatus::default();
+        let err: Result<RunResult> = Err(anyhow::anyhow!("boom"));
+        let waits: Vec<i64> = (0..4)
+            .map(|_| {
+                record(&mut st, &err, 1000, 3600);
+                st.next_run.unwrap() - 1000
+            })
+            .collect();
+        assert_eq!(waits, [300, 900, 3600, 3600]);
+        assert_eq!(st.failures, 4);
+        assert!(st.last_ok.is_none() && st.last_error.as_deref() == Some("boom"));
+    }
+
+    #[test]
+    fn retention_follows_stars() {
+        assert_eq!((keep_days(1), keep_days(2), keep_days(3), keep_days(5)), (14, 14, 30, 30));
+    }
+
+    #[test]
+    fn folder_config_defaults_to_the_builtin_skip_list() {
+        let f: FolderConfig = serde_json::from_str(r#"{"path":"/home/me/Documents"}"#).unwrap();
+        assert!(f.builtin_skips && f.skip.is_empty());
+        let o = options(&f);
+        assert!(o.builtin_skips && o.checkpoint_bytes > 0 && o.checkpoint_secs > 0);
+        // An older config without folders still loads.
+        let c: crate::state::Config = serde_json::from_str(
+            r#"{"coordinator":"c","account_id":"a","device_id":"d","name":"n","can_backup":true,"can_donate":false,"offered_bytes":0}"#,
+        )
+        .unwrap();
+        assert!(c.folders.is_empty() && c.backup_interval_secs.is_none());
+    }
+
+    #[test]
+    fn common_errors_in_plain_words() {
+        let e = anyhow::anyhow!("coordinator: POST /v0/placements -> 403: new backups are paused: this account has a strike");
+        assert!(plain(&e).starts_with("new backups are paused"));
+        let e = anyhow::anyhow!("another backup or prune is running (123 backup)");
+        assert!(plain(&e).contains("will try again"));
+    }
+}

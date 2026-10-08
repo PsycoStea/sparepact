@@ -6,8 +6,8 @@ use std::{
 };
 
 use sparepact_backup::{
-    BackupOptions, BlockStore, DEFAULT_RETENTION_SECS, Entry, Repo, SnapshotHeader, TreeReader, backup, prune, restore,
-    store::parse_block_id, walk,
+    BackupOptions, BlockStore, DEFAULT_RETENTION_SECS, Entry, Repo, SnapshotHeader, TreeReader, backup,
+    backup::skip_matches, prune, restore, store::parse_block_id, walk,
 };
 use sparepact_core::{EncodeOptions, MasterKey, suite::PARITY_SHARDS};
 
@@ -25,6 +25,7 @@ fn opts() -> BackupOptions {
         tree_block_len: 8 * 1024,
         dedup_min_size: 0,
         encode: EncodeOptions { stripe_len: 1024, ..Default::default() },
+        ..Default::default()
     }
 }
 
@@ -427,4 +428,104 @@ fn many_files_restore_in_batches() {
     assert!(rs.failed.is_empty());
     assert_eq!(rs.verified, 5_106);
     assert_eq!(tree(&e.src), tree(&e.out));
+}
+
+// ---- Automatic backups: skip list and checkpoints (docs/research/automatic-backups.md) ----
+
+#[test]
+fn skip_patterns_match_names_and_paths() {
+    assert!(skip_matches(".DS_Store", "photos/.DS_Store"));
+    assert!(skip_matches("*.tmp", "a/b/c.tmp") && !skip_matches("*.tmp", "a/b/c.tmp.keep"));
+    assert!(skip_matches("node_modules", "web/node_modules"));
+    assert!(skip_matches("~$*", "docs/~$report.docx"));
+    assert!(skip_matches("build/*.o", "build/x.o") && !skip_matches("build/*.o", "src/build/x.o"));
+    assert!(skip_matches("**/cache", "a/b/cache") && skip_matches("logs/**", "logs/2026/x.log"));
+    assert!(skip_matches("*", "anything") && !skip_matches("", "x"), "an empty pattern skips nothing");
+    assert!(!skip_matches("target", "targets") && !skip_matches("tar?et", "tar/et"));
+}
+
+#[test]
+fn skipped_by_pattern_is_left_out_and_counted() {
+    let e = env();
+    write(&e.src, "keep/a.txt", b"keep me");
+    write(&e.src, "keep/.DS_Store", b"junk");
+    write(&e.src, "web/node_modules/lib.js", b"junk");
+    write(&e.src, "notes.tmp", b"junk");
+    write(&e.src, "secret/key.pem", b"mine");
+    let o = BackupOptions { builtin_skips: true, skip: vec!["secret".into()], ..opts() };
+    let (_, h, s) = backup(&e.repo, &e.key, &e.src, &o, t0()).unwrap();
+    assert_eq!(s.excluded, 4, "{s:?}");
+    assert_eq!(s.skipped, 0);
+    let names: Vec<String> = listing(&e, &h).keys().cloned().collect();
+    assert!(names.iter().any(|n| n.ends_with("a.txt")));
+    assert!(!names.iter().any(|n| n.contains("node_modules") || n.contains("DS_Store") || n.contains("secret") || n.ends_with(".tmp")), "{names:?}");
+}
+
+/// Fails every block after the first `limit`: an interrupted backup.
+struct Flaky<'a> {
+    inner: &'a dyn BlockStore,
+    limit: usize,
+    used: std::cell::Cell<usize>,
+}
+
+impl BlockStore for Flaky<'_> {
+    fn begin_block(
+        &self,
+        key: &MasterKey,
+        opts: &EncodeOptions,
+        kind: sparepact_backup::BlockKind,
+    ) -> anyhow::Result<Box<dyn sparepact_backup::BlockSink + '_>> {
+        self.used.set(self.used.get() + 1);
+        if self.used.get() > self.limit {
+            anyhow::bail!("network gone");
+        }
+        self.inner.begin_block(key, opts, kind)
+    }
+    fn get_block(&self, key: &MasterKey, id: &sparepact_backup::store::BlockId, out: &mut dyn std::io::Write) -> anyhow::Result<sparepact_core::DecodeReport> {
+        self.inner.get_block(key, id, out)
+    }
+    fn delete_block(&self, id: &sparepact_backup::store::BlockId) -> anyhow::Result<()> {
+        self.inner.delete_block(id)
+    }
+    fn list_blocks(&self) -> anyhow::Result<Vec<sparepact_backup::BlockListing>> {
+        self.inner.list_blocks()
+    }
+}
+
+#[test]
+fn an_interrupted_backup_resumes_from_its_checkpoint() {
+    let e = env();
+    fs::remove_dir_all(&e.src).unwrap();
+    for i in 0..40 {
+        write(&e.src, &format!("d{}/f{i:02}.bin", i % 4), &random(30_000, i + 10));
+    }
+    let o = BackupOptions { checkpoint_bytes: 100_000, ..opts() };
+    // First run dies part-way, after a few checkpoints.
+    let index = sparepact_backup::LocalIndex::open(e._tmp.path().join("repo").join("snapshots")).unwrap();
+    let flaky_repo = Repo::new(Flaky { inner: e.repo.store(), limit: 12, used: Default::default() }, index);
+    let err = backup(&flaky_repo, &e.key, &e.src, &o, t0()).unwrap_err();
+    assert!(format!("{err:#}").contains("network gone"));
+    let snaps = e.repo.snapshots().unwrap();
+    assert!(!snaps.is_empty(), "checkpoints were saved");
+    let last = e.repo.load_header(&e.key, snaps.last().unwrap()).unwrap();
+    assert!(last.partial && last.files > 0 && last.files < 40, "{} files", last.files);
+
+    // The next run finishes, uploading only what wasn't done.
+    let (_, h, s) = backup(&e.repo, &e.key, &e.src, &o, t0()).unwrap();
+    assert!(!h.partial && h.files == 40);
+    assert!(s.unchanged >= last.files, "finished files reused: {} of {}", s.unchanged, last.files);
+    assert_eq!(s.packed_files + s.unchanged + s.deduplicated, 40);
+    let snaps = e.repo.snapshots().unwrap();
+    assert!(snaps.windows(2).all(|w| w[0].created < w[1].created), "strictly ordered");
+    restore_latest(&e, &e.out);
+    assert_eq!(tree(&e.src), tree(&e.out));
+
+    // A run with nothing changed writes nothing.
+    let (_, _, s) = backup(&e.repo, &e.key, &e.src, &o, t0()).unwrap();
+    assert!(!s.new_snapshot);
+
+    // Prune always keeps the last complete snapshot.
+    prune(&e.repo, &e.key, 0, t0() + 10 * DAY).unwrap();
+    let left = e.repo.snapshots().unwrap();
+    assert!(left.iter().any(|r| !e.repo.load_header(&e.key, r).unwrap().partial));
 }

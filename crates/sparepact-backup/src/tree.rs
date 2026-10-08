@@ -97,6 +97,10 @@ pub struct SnapshotHeader {
     pub bytes: u64,
     /// Entries not backed up, with the reason.
     pub skipped: Vec<String>,
+    /// A checkpoint of a backup still in progress (or interrupted): only
+    /// part of the folder is in it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub partial: bool,
 }
 
 /// Appends nodes to tree blocks of roughly `cap` bytes.

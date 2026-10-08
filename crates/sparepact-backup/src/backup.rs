@@ -5,12 +5,20 @@
 //! to the previous snapshot's, the old pointer is reused and nothing is
 //! written. Memory is bounded by the current path and the largest single
 //! folder, not by the number of files in the tree.
+//!
+//! **Skip patterns** leave junk out (docs/research/automatic-backups.md §1).
+//! **Checkpoints** (§3): during a long run, the folders still open on the
+//! walk's path are written out with what they hold so far, as a snapshot
+//! marked `partial`. A run that follows an interrupted one walks against both
+//! the partial snapshot and the last complete one, so nothing finished is
+//! uploaded again.
 
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File},
     io::{self, Read},
     path::Path,
+    time::Instant,
 };
 
 use anyhow::{Context, Result, bail};
@@ -34,6 +42,14 @@ pub struct BackupOptions {
     /// small duplicate twice costs less than remembering every small file.
     pub dedup_min_size: u64,
     pub encode: EncodeOptions,
+    /// Glob patterns left out of the backup (see [`skip_matches`]).
+    pub skip: Vec<String>,
+    /// Also leave out [`BUILTIN_SKIPS`].
+    pub builtin_skips: bool,
+    /// Save a partial snapshot after this many new bytes (0: never)...
+    pub checkpoint_bytes: u64,
+    /// ...or after this many seconds with new bytes (0: never).
+    pub checkpoint_secs: u64,
 }
 
 impl Default for BackupOptions {
@@ -43,7 +59,68 @@ impl Default for BackupOptions {
             tree_block_len: 4 * 1024 * 1024,
             dedup_min_size: 16 * 1024,
             encode: EncodeOptions::default(),
+            skip: Vec::new(),
+            builtin_skips: false,
+            checkpoint_bytes: 0,
+            checkpoint_secs: 0,
         }
+    }
+}
+
+/// Junk left out when [`BackupOptions::builtin_skips`] is on: OS files,
+/// caches and temp files, build output.
+pub const BUILTIN_SKIPS: &[&str] = &[
+    ".DS_Store",
+    "Thumbs.db",
+    "desktop.ini",
+    "$RECYCLE.BIN",
+    ".Trash*",
+    "System Volume Information",
+    "*.tmp",
+    "~$*",
+    ".cache",
+    "__pycache__",
+    "node_modules",
+    "target",
+    ".venv",
+];
+
+/// Whether a glob `pattern` matches an entry at `rel` (its path inside the
+/// backed-up folder, `/`-separated). A pattern without `/` matches the
+/// entry's name at any depth; one with `/` matches the whole path. `*` and
+/// `?` stay within one name; `**` matches across folders.
+pub fn skip_matches(pattern: &str, rel: &str) -> bool {
+    let p = pattern.trim().trim_start_matches('/').trim_end_matches('/');
+    if p.is_empty() {
+        return false;
+    }
+    if p.contains('/') {
+        glob(p.as_bytes(), rel.as_bytes())
+    } else {
+        glob(p.as_bytes(), rel.rsplit('/').next().unwrap_or(rel).as_bytes())
+    }
+}
+
+fn glob(p: &[u8], t: &[u8]) -> bool {
+    match p {
+        [] => t.is_empty(),
+        [b'*', b'*', rest @ ..] => {
+            let rest = rest.strip_prefix(b"/").unwrap_or(rest);
+            (0..=t.len()).any(|i| glob(rest, &t[i..]))
+        }
+        [b'*', rest @ ..] => {
+            for i in 0..=t.len() {
+                if glob(rest, &t[i..]) {
+                    return true;
+                }
+                if i < t.len() && t[i] == b'/' {
+                    break;
+                }
+            }
+            false
+        }
+        [b'?', rest @ ..] => !t.is_empty() && t[0] != b'/' && glob(rest, &t[1..]),
+        [c, rest @ ..] => !t.is_empty() && t[0] == *c && glob(rest, &t[1..]),
     }
 }
 
@@ -71,6 +148,10 @@ pub struct BackupStats {
     pub new_snapshot: bool,
     /// Problems that didn't stop the backup (e.g. an unreadable parent snapshot).
     pub warnings: Vec<String>,
+    /// Entries left out by skip patterns (not counted as skipped).
+    pub excluded: u64,
+    /// Partial snapshots saved during this run.
+    pub checkpoints: usize,
 }
 
 /// Backs up `source` into `repo` as a new snapshot. `now` is Unix seconds.
@@ -91,26 +172,42 @@ pub fn backup<S: BlockStore, I: SnapshotIndex>(
     let mut stats = BackupStats::default();
 
     // An unreadable parent (e.g. its tree block's pieces were lost) must never
-    // block backups: fall back to a full backup without it.
+    // block backups: fall back to a full backup without it. The newest
+    // snapshot comes first; if it's partial (an interrupted run), the last
+    // complete one is walked against too.
     let mut reader = TreeReader::new(store, key);
-    let mut parent = None;
-    if let Some(r) = repo.snapshots()?.into_iter().rfind(|r| r.source_tag == tag) {
-        match repo.load_header(key, &r) {
-            Ok(h) => parent = Some((r, h)),
+    let mut parents: Vec<(SnapshotRef, SnapshotHeader)> = Vec::new();
+    let mine: Vec<SnapshotRef> = repo.snapshots()?.into_iter().filter(|r| r.source_tag == tag).collect();
+    for r in mine.iter().rev().take(50) {
+        match repo.load_header(key, r) {
+            Ok(h) => {
+                let partial = h.partial;
+                if parents.is_empty() || !partial {
+                    parents.push((r.clone(), h));
+                }
+                if !partial {
+                    break;
+                }
+            }
             Err(e) => {
                 stats.warnings.push(format!("previous snapshot {} unreadable ({e:#}); doing a full backup", r.id))
             }
         }
     }
     let mut index = DedupIndex::default();
-    if let Some((_, h)) = &parent
-        && let Err(e) = index.load_parent(&mut reader, &h.root, opts.dedup_min_size)
-    {
-        stats.warnings.push(format!("previous snapshot's file list unreadable ({e:#}); doing a full backup"));
-        index = DedupIndex::default();
-        parent = None;
-    }
+    parents.retain(|(_, h)| match index.load_parent(&mut reader, &h.root, opts.dedup_min_size) {
+        Ok(()) => true,
+        Err(e) => {
+            stats.warnings.push(format!("previous snapshot's file list unreadable ({e:#}); not using it"));
+            false
+        }
+    });
+    let created = std::cell::Cell::new(parents.first().map_or(now, |(r, _)| now.max(r.created + 1)));
 
+    let mut skips: Vec<String> = opts.skip.clone();
+    if opts.builtin_skips {
+        skips.extend(BUILTIN_SKIPS.iter().map(|s| s.to_string()));
+    }
     let mut w = Walker {
         opts,
         reader,
@@ -119,17 +216,31 @@ pub fn backup<S: BlockStore, I: SnapshotIndex>(
         data: DataPacker::new(store, key, opts.encode.clone(), opts.block_len),
         stats,
         skipped: Vec::new(),
+        skips,
+        frames: Vec::new(),
+        ckpt: Checkpointing {
+            since_bytes: 0,
+            since: Instant::now(),
+            source: source_str.clone(),
+            tag: tag.clone(),
+            parent: parents.first().map(|(r, _)| r.id.clone()),
+            created: &created,
+            save: &|r: &SnapshotRef| repo.save_ref(r),
+        },
     };
-    let parent_root = parent.as_ref().map(|(_, h)| h.root.clone());
-    let root = w.walk_dir(&source, "", parent_root.as_ref())?;
+    let parent_roots: Vec<NodeRef> = parents.iter().map(|(_, h)| h.root.clone()).collect();
+    let root = w.walk_dir(&source, "", &parent_roots, None)?;
     w.data.finish_block()?;
 
     let Walker { mut tree, data, mut stats, skipped, .. } = w;
+    let created = created.get();
     stats.new_data_blocks = data.blocks_written;
     stats.skipped = skipped.len();
+    let parent = parents.into_iter().next();
 
     // Nothing changed: write nothing at all.
     if let Some((pr, ph)) = &parent
+        && !ph.partial
         && ph.root == root
         && ph.skipped == skipped
     {
@@ -142,7 +253,7 @@ pub fn backup<S: BlockStore, I: SnapshotIndex>(
     let header = SnapshotHeader {
         format: TREE_FORMAT,
         id: hex::encode(random_bytes::<8>()),
-        created: now,
+        created,
         source: source_str,
         parent: parent.map(|(r, _)| r.id),
         root,
@@ -150,13 +261,14 @@ pub fn backup<S: BlockStore, I: SnapshotIndex>(
         dirs: stats.dirs,
         bytes: stats.bytes,
         skipped,
+        partial: false,
     };
     let header_ref = tree.write(&header)?;
     tree.flush()?;
     stats.tree_bytes_written = tree.bytes_written;
     stats.new_tree_blocks = tree.blocks_written;
 
-    let r = SnapshotRef { id: header.id.clone(), created: now, source_tag: tag, header: header_ref };
+    let r = SnapshotRef { id: header.id.clone(), created, source_tag: tag, header: header_ref };
     repo.save_ref(&r)?;
     stats.new_snapshot = true;
     Ok((r, header, stats))
@@ -170,24 +282,55 @@ struct Walker<'s> {
     data: DataPacker<'s>,
     stats: BackupStats,
     skipped: Vec<String>,
+    skips: Vec<String>,
+    /// Folders open on the walk's path, outermost first, with the entries
+    /// finished so far: what a checkpoint writes out.
+    frames: Vec<Frame>,
+    ckpt: Checkpointing<'s>,
+}
+
+struct Frame {
+    /// The folder's own entry in its parent (`None` for the root).
+    meta: Option<Entry>,
+    entries: Vec<Entry>,
+}
+
+struct Checkpointing<'s> {
+    since_bytes: u64,
+    since: Instant,
+    source: String,
+    tag: String,
+    parent: Option<String>,
+    /// Creation time of the next snapshot: each checkpoint takes one and
+    /// moves it on, so snapshots of a run are strictly ordered.
+    created: &'s std::cell::Cell<i64>,
+    save: &'s dyn Fn(&SnapshotRef) -> Result<()>,
 }
 
 impl Walker<'_> {
     /// Backs up one folder (and, recursively, everything under it) and
     /// returns the pointer to its node.
-    fn walk_dir(&mut self, abs: &Path, rel: &str, parent: Option<&NodeRef>) -> Result<NodeRef> {
-        let parent_node: Option<Node> = match parent {
-            Some(r) => match self.reader.read(r) {
-                Ok(n) => Some(n),
-                Err(e) => {
-                    self.stats.warnings.push(format!("{}: previous version unreadable ({e:#})", display(rel)));
-                    None
+    /// `parents`: this folder in earlier snapshots, the most recent first.
+    fn walk_dir(&mut self, abs: &Path, rel: &str, parents: &[NodeRef], meta: Option<Entry>) -> Result<NodeRef> {
+        let mut parent_nodes: Vec<Node> = Vec::new();
+        for r in parents {
+            match self.reader.read(r) {
+                Ok(n) => parent_nodes.push(n),
+                Err(e) => self.stats.warnings.push(format!("{}: previous version unreadable ({e:#})", display(rel))),
+            }
+        }
+        let mut previous: HashMap<&str, &Entry> = HashMap::new();
+        let mut previous_dirs: HashMap<&str, Vec<NodeRef>> = HashMap::new();
+        for n in &parent_nodes {
+            for e in &n.entries {
+                previous.entry(e.name.as_str()).or_insert(e);
+                if e.kind == Kind::Dir
+                    && let Some(sub) = &e.subtree
+                {
+                    previous_dirs.entry(e.name.as_str()).or_default().push(sub.clone());
                 }
-            },
-            None => None,
-        };
-        let previous: HashMap<&str, &Entry> =
-            parent_node.iter().flat_map(|n| &n.entries).map(|e| (e.name.as_str(), e)).collect();
+            }
+        }
 
         let mut children = match fs::read_dir(abs) {
             Ok(rd) => rd.filter_map(Result::ok).collect::<Vec<_>>(),
@@ -198,7 +341,7 @@ impl Walker<'_> {
         };
         children.sort_by_key(|c| c.file_name());
 
-        let mut entries = Vec::with_capacity(children.len());
+        self.frames.push(Frame { meta, entries: Vec::with_capacity(children.len()) });
         for child in children {
             let os_name = child.file_name();
             let Some(name) = os_name.to_str() else {
@@ -206,6 +349,10 @@ impl Walker<'_> {
                 continue;
             };
             let child_rel = if rel.is_empty() { name.to_string() } else { format!("{rel}/{name}") };
+            if self.skips.iter().any(|p| skip_matches(p, &child_rel)) {
+                self.stats.excluded += 1;
+                continue;
+            }
             let path = child.path();
             let meta = match path.symlink_metadata() {
                 Ok(m) => m,
@@ -230,10 +377,11 @@ impl Walker<'_> {
             let ft = meta.file_type();
 
             if ft.is_dir() {
-                let prev_sub = prev.filter(|p| p.kind == Kind::Dir).and_then(|p| p.subtree.as_ref());
-                let sub = self.walk_dir(&path, &child_rel, prev_sub)?;
+                let prev_subs = previous_dirs.get(name).cloned().unwrap_or_default();
+                let dir_meta = Entry { kind: Kind::Dir, ..base.clone() };
+                let sub = self.walk_dir(&path, &child_rel, &prev_subs, Some(dir_meta))?;
                 self.stats.dirs += 1;
-                entries.push(Entry { kind: Kind::Dir, subtree: Some(sub), ..base });
+                self.push(Entry { kind: Kind::Dir, subtree: Some(sub), ..base });
             } else if ft.is_file() {
                 if let Some(p) = prev
                     && p.kind == Kind::File
@@ -242,13 +390,14 @@ impl Walker<'_> {
                 {
                     self.stats.unchanged += 1;
                     self.count_file(p.size);
-                    entries.push(Entry { hash: p.hash.clone(), size: p.size, extents: p.extents.clone(), ..base });
+                    self.push(Entry { hash: p.hash.clone(), size: p.size, extents: p.extents.clone(), ..base });
                     continue;
                 }
                 match self.store_file(&path, meta.len()) {
                     Ok((hash, size, extents)) => {
                         self.count_file(size);
-                        entries.push(Entry { hash, size, extents, ..base });
+                        self.push(Entry { hash, size, extents, ..base });
+                        self.maybe_checkpoint()?;
                     }
                     Err(e) => self.skipped.push(format!("{child_rel}: {e:#}")),
                 }
@@ -259,15 +408,70 @@ impl Walker<'_> {
             }
         }
 
+        let entries = self.frames.pop().map(|f| f.entries).unwrap_or_default();
         let bytes = serde_json::to_vec(&Node { entries })?;
         let hash = blake3::hash(&bytes).to_hex().to_string();
-        if let Some(p) = parent
-            && p.hash == hash
-        {
+        if let Some(p) = parents.iter().find(|p| p.hash == hash) {
             self.stats.dirs_reused += 1;
             return Ok(p.clone());
         }
         self.tree.write_bytes(&bytes, hash)
+    }
+
+    fn push(&mut self, e: Entry) {
+        if let Some(f) = self.frames.last_mut() {
+            f.entries.push(e);
+        }
+    }
+
+    fn maybe_checkpoint(&mut self) -> Result<()> {
+        let (by_bytes, by_secs) = (self.opts.checkpoint_bytes, self.opts.checkpoint_secs);
+        let due = (by_bytes > 0 && self.ckpt.since_bytes >= by_bytes)
+            || (by_secs > 0 && self.ckpt.since_bytes > 0 && self.ckpt.since.elapsed().as_secs() >= by_secs);
+        if due { self.checkpoint() } else { Ok(()) }
+    }
+
+    /// Saves what's done so far as a partial snapshot: the data block in
+    /// progress is closed, then the open folders are written innermost first,
+    /// each holding the folders finished inside it.
+    fn checkpoint(&mut self) -> Result<()> {
+        self.data.finish_block()?;
+        let mut child: Option<Entry> = None;
+        let mut root = None;
+        for i in (0..self.frames.len()).rev() {
+            let mut entries = self.frames[i].entries.clone();
+            entries.extend(child.take());
+            let bytes = serde_json::to_vec(&Node { entries })?;
+            let hash = blake3::hash(&bytes).to_hex().to_string();
+            let r = self.tree.write_bytes(&bytes, hash)?;
+            match &self.frames[i].meta {
+                Some(m) => child = Some(Entry { subtree: Some(r), ..m.clone() }),
+                None => root = Some(r),
+            }
+        }
+        let Some(root) = root else { return Ok(()) };
+        let created = self.ckpt.created.get();
+        let header = SnapshotHeader {
+            format: TREE_FORMAT,
+            id: hex::encode(random_bytes::<8>()),
+            created,
+            source: self.ckpt.source.clone(),
+            parent: self.ckpt.parent.clone(),
+            root,
+            files: self.stats.files,
+            dirs: self.stats.dirs,
+            bytes: self.stats.bytes,
+            skipped: self.skipped.clone(),
+            partial: true,
+        };
+        let header_ref = self.tree.write(&header)?;
+        self.tree.flush()?;
+        (self.ckpt.save)(&SnapshotRef { id: header.id, created, source_tag: self.ckpt.tag.clone(), header: header_ref })?;
+        self.ckpt.created.set(created + 1);
+        self.stats.checkpoints += 1;
+        self.ckpt.since_bytes = 0;
+        self.ckpt.since = Instant::now();
+        Ok(())
     }
 
     fn count_file(&mut self, size: u64) {
@@ -292,6 +496,7 @@ impl Walker<'_> {
         let (hash, read, extents) = self.data.pack_file(path)?;
         self.stats.packed_files += 1;
         self.stats.packed_bytes += read;
+        self.ckpt.since_bytes += read;
         if read >= min && read > 0 {
             self.index.add_run(hash, read, extents.clone());
         }

@@ -30,7 +30,9 @@ pub struct PruneStats {
 /// Retention runs from when a snapshot was **replaced**, not when it was
 /// made: anything deleted or changed in the folder disappeared from view when
 /// the next snapshot was taken, so the old snapshot is kept until `keep_secs`
-/// after that. The latest snapshot of each folder is always kept. (Measuring
+/// after that. The latest snapshot of each folder is always kept, and so is
+/// its latest complete one (newer ones may be checkpoints of a backup that
+/// was interrupted). (Measuring
 /// from creation would expire a deleted file immediately whenever backups
 /// were more than `keep_secs` apart, e.g. after a machine was off for weeks.)
 ///
@@ -52,9 +54,12 @@ pub fn prune<S: BlockStore, I: SnapshotIndex>(
     }
     let (mut keep, mut remove) = (Vec::new(), Vec::new());
     for list in by_folder.values() {
+        // The last complete snapshot is kept too: newer ones may be only
+        // checkpoints of a backup that never finished.
+        let last_complete = list.iter().rposition(|s| repo.load_header(key, s).is_ok_and(|h| !h.partial));
         for (i, s) in list.iter().enumerate() {
             match list.get(i + 1) {
-                Some(next) if next.created < now - keep_secs => remove.push(*s),
+                Some(next) if next.created < now - keep_secs && Some(i) != last_complete => remove.push(*s),
                 _ => keep.push(*s),
             }
         }

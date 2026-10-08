@@ -54,6 +54,13 @@ pub struct Config {
     /// only tickets it signed are accepted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coordinator_key: Option<String>,
+    /// Folders backed up automatically by the service
+    /// (docs/research/automatic-backups.md).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folders: Vec<crate::autobackup::FolderConfig>,
+    /// How often the service checks the folders (default 1 h).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_interval_secs: Option<u64>,
 }
 
 fn yes() -> bool {
@@ -251,6 +258,8 @@ mod tests {
             repair_duty: true,
             left_at: None,
             coordinator_key: None,
+            folders: Vec::new(),
+            backup_interval_secs: None,
         }
     }
 

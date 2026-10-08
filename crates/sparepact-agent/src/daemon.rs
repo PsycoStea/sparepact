@@ -35,6 +35,8 @@ const RECONCILE_PAGE: usize = 5000;
 pub struct RunOptions {
     /// Check in this often instead of what the coordinator asks (testing).
     pub checkin_secs: Option<u64>,
+    /// Run the configured folders' automatic backups (backup devices).
+    pub backups: bool,
 }
 
 /// Rejected check-ins in a row, as an unknown or removed device, before this
@@ -79,6 +81,13 @@ pub async fn run(state: &State, opts: RunOptions) -> Result<()> {
     let batch_done = Arc::new(tokio::sync::Notify::new());
     let mut rejected = 0u32;
     let mut last_standing: Option<String> = None;
+    // Automatic backups (backup devices): stars set how long old versions
+    // are kept, so the check-in loop shares them.
+    let stars = Arc::new(std::sync::atomic::AtomicU8::new(1));
+    if cfg.can_backup && opts.backups {
+        tokio::spawn(crate::autobackup::scheduler(state.dir.clone(), stars.clone()));
+        info!(folders = cfg.folders.len(), "automatic backups on");
+    }
     let mut reconcile_due = cfg.can_donate;
     info!(device = &cfg.device_id[..8], name = %cfg.name, offered = store.offered(), used = store.used(), "agent running");
     for l in store.locations() {
@@ -139,6 +148,7 @@ pub async fn run(state: &State, opts: RunOptions) -> Result<()> {
                 info!(used = store.used(), free = store.free(), deleted = acks.len(), ip = %r.observed_ip, "checked in");
                 // Stars and penalties: logged when they change.
                 if let Some(st) = &r.standing {
+                    stars.store(st.stars, std::sync::atomic::Ordering::Relaxed);
                     let lines = crate::standing::describe(st, &coord.device_id(), r.server_time);
                     // Compare without the countdowns, which change every time.
                     let key = format!("{}|{}|{}|{:?}|{}|{}", st.stars, st.earned, st.strikes.len(), st.warning.as_ref().map(|w| w.drops_to), st.frozen, st.paused.len());
