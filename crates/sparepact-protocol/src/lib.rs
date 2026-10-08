@@ -329,9 +329,29 @@ pub struct Standing {
     pub frozen: bool,
     /// Devices getting no new pieces for now.
     pub paused: Vec<PausedDevice>,
-    /// What the stars give (shown now; credit comes later).
+    /// What the stars give.
     pub backup_device_limit: u8,
     pub ratio: String,
+    /// Credit (docs/research/credit.md): bytes of backups stored (their
+    /// download size), and how much the account may store:
+    /// donated space x uptime / ratio, plus any bonus.
+    #[serde(default)]
+    pub used_bytes: u64,
+    #[serde(default)]
+    pub allowance_bytes: u64,
+    /// Granted by an admin (alpha testers; later the paid tier).
+    #[serde(default)]
+    pub bonus_bytes: u64,
+    /// Donated space that earns credit (after the uptime floor and the
+    /// new-device ramp), and its weighted uptime.
+    #[serde(default)]
+    pub credited_bytes: u64,
+    /// Over the allowance since then: new backups are refused, and after
+    /// `grace_ends` old versions and deleted files are trimmed.
+    #[serde(default)]
+    pub over_since: Option<i64>,
+    #[serde(default)]
+    pub grace_ends: Option<i64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

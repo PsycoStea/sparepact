@@ -23,6 +23,29 @@ pub fn describe(st: &Standing, this_device: &str, now: i64) -> Vec<String> {
     } else {
         format!("{stars} (not donating: donate space to earn stars)")
     }];
+    if st.used_bytes > 0 || st.allowance_bytes > 0 {
+        let gb = |b: u64| b as f64 / 1e9;
+        let mut line = format!("Backups: {:.2} GB of {:.2} GB", gb(st.used_bytes), gb(st.allowance_bytes));
+        if st.credited_bytes > 0 {
+            line.push_str(&format!(" (donated space earning credit {:.2} GB, ratio {})", gb(st.credited_bytes), st.ratio));
+        }
+        if st.bonus_bytes > 0 {
+            line.push_str(&format!(", incl. a {:.2} GB bonus", gb(st.bonus_bytes)));
+        }
+        out.push(line);
+    } else if !st.donating {
+        out.push("Backups: no allowance yet: donate space (or ask the admin) to back up".into());
+    }
+    if let Some(g) = st.grace_ends {
+        out.push(if g > now {
+            format!(
+                "! over the allowance: new backups are paused; old versions and deleted files are trimmed in {} unless you donate more or free some up",
+                days(g - now)
+            )
+        } else {
+            "! over the allowance for the whole grace period: old versions and deleted files are being trimmed (latest backups are kept)".into()
+        });
+    }
     if !st.strikes.is_empty() {
         let clear = st.strikes_clear_at.map_or(String::new(), |c| format!(", wearing off in {} if no new one", days(c - now)));
         out.push(format!("! {} strike(s) for lost data{clear}", st.strikes.len()));
@@ -71,5 +94,28 @@ mod tests {
         assert!(lines.iter().any(|l| l.contains("device aaaaaaaa")));
         assert!(lines.iter().any(|l| l.contains("new backups are paused")));
         assert!(lines.iter().any(|l| l.starts_with("! this device gets no new pieces until")));
+    }
+
+    #[test]
+    fn credit_in_plain_words() {
+        let mut st = Standing {
+            stars: 1,
+            earned: 1,
+            donating: true,
+            ratio: "2:1".into(),
+            used_bytes: 3_200_000_000,
+            allowance_bytes: 5_000_000_000,
+            credited_bytes: 10_000_000_000,
+            ..Default::default()
+        };
+        let lines = describe(&st, "me", 0);
+        assert!(lines.iter().any(|l| l == "Backups: 3.20 GB of 5.00 GB (donated space earning credit 10.00 GB, ratio 2:1)"), "{lines:?}");
+        st.used_bytes = 6_000_000_000;
+        st.over_since = Some(0);
+        st.grace_ends = Some(30 * 86_400);
+        let lines = describe(&st, "me", 0);
+        assert!(lines.iter().any(|l| l.starts_with("! over the allowance: new backups are paused") && l.contains("30 days")));
+        let lines = describe(&Standing { donating: false, ..Default::default() }, "me", 0);
+        assert!(lines.iter().any(|l| l.contains("no allowance yet")));
     }
 }

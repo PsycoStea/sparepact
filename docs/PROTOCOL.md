@@ -132,7 +132,14 @@ Each result has a **class** (`ChallengeResult.class`), which is what counts (doc
 - **Warnings:** a star doesn't drop for low uptime until a warning period has passed.
 - **Frozen:** a strike with no star left to take refuses new placements. Restores, repair and donating carry on.
 - **Paused devices** get no new pieces, either for missed checks (until they're answered again) or for self-reported losses (for a while).
-- **Unlocks:** the backup-device limit (enforced when linking) and the ratio (shown only, for now).
+- **Unlocks:** the backup-device limit (enforced when linking) and the ratio.
+- **Credit** (docs/research/credit.md):
+  - `used_bytes` is the download size of the account's backups;
+  - `allowance_bytes` = credited donated space ÷ the ratio + any admin bonus (`bonus_bytes`);
+  - `credited_bytes` is each donating device's claimed space, capped at held + free, × its uptime (nothing below the floor), × its 14-day ramp.
+- **Placement over the allowance:** `POST /v0/placements` for a new block that doesn't fit is refused (403, "over your allowance…"). Repairs, moves, restores and deletions never are.
+- **Over the allowance:** `over_since` and `grace_ends` are set; after the grace the agent prunes old versions and deleted files (never a folder's latest backup).
+- **Placement skips donors below the uptime floor.**
 
 All thresholds and timings are coordinator settings.
 

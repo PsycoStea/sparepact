@@ -83,9 +83,9 @@ pub async fn run(state: &State, opts: RunOptions) -> Result<()> {
     let mut last_standing: Option<String> = None;
     // Automatic backups (backup devices): stars set how long old versions
     // are kept, so the check-in loop shares them.
-    let stars = Arc::new(std::sync::atomic::AtomicU8::new(1));
+    let shared_standing: crate::autobackup::SharedStanding = Arc::default();
     if cfg.can_backup && opts.backups {
-        tokio::spawn(crate::autobackup::scheduler(state.dir.clone(), stars.clone()));
+        tokio::spawn(crate::autobackup::scheduler(state.dir.clone(), shared_standing.clone()));
         info!(folders = cfg.folders.len(), "automatic backups on");
     }
     let mut reconcile_due = cfg.can_donate;
@@ -148,7 +148,7 @@ pub async fn run(state: &State, opts: RunOptions) -> Result<()> {
                 info!(used = store.used(), free = store.free(), deleted = acks.len(), ip = %r.observed_ip, "checked in");
                 // Stars and penalties: logged when they change.
                 if let Some(st) = &r.standing {
-                    stars.store(st.stars, std::sync::atomic::Ordering::Relaxed);
+                    *shared_standing.lock().unwrap() = Some(st.clone());
                     let lines = crate::standing::describe(st, &coord.device_id(), r.server_time);
                     // Compare without the countdowns, which change every time.
                     let key = format!("{}|{}|{}|{:?}|{}|{}", st.stars, st.earned, st.strikes.len(), st.warning.as_ref().map(|w| w.drops_to), st.frozen, st.paused.len());

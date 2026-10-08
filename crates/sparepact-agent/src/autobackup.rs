@@ -11,10 +11,7 @@ use std::{
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicU8, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -210,7 +207,10 @@ pub fn record(st: &mut FolderStatus, outcome: &Result<RunResult>, t: i64, interv
 /// Common failures in plain words.
 pub fn plain(e: &anyhow::Error) -> String {
     let s = format!("{e:#}");
-    if s.contains("new backups are paused") {
+    if s.contains("over your allowance") {
+        let detail = s.split("over your allowance: ").nth(1).unwrap_or("").split(';').next().unwrap_or("");
+        format!("over your allowance ({detail}): donate more space or free some up to back up more")
+    } else if s.contains("new backups are paused") {
         "new backups are paused: this account has a strike for lost data (see `sparepact-agent status`)".into()
     } else if s.contains("placed") && s.contains("of") || s.contains("503") {
         format!("not enough donors online to store the backup right now ({s})")
@@ -221,19 +221,23 @@ pub fn plain(e: &anyhow::Error) -> String {
     }
 }
 
+/// The account's standing as last seen at check-in (stars set retention;
+/// credit can mean trimming).
+pub type SharedStanding = Arc<Mutex<Option<sparepact_protocol::Standing>>>;
+
 /// The background service's backup loop (backup devices only).
-pub async fn scheduler(dir: PathBuf, stars: Arc<AtomicU8>) {
+pub async fn scheduler(dir: PathBuf, standing: SharedStanding) {
     // Let the service settle (first check-in, reconcile) before the first run.
     tokio::time::sleep(Duration::from_secs(30)).await;
     loop {
-        if let Err(e) = tick(&dir, &stars).await {
+        if let Err(e) = tick(&dir, &standing).await {
             warn!("automatic backup: {e:#}");
         }
         tokio::time::sleep(Duration::from_secs(60)).await;
     }
 }
 
-async fn tick(dir: &Path, stars: &AtomicU8) -> Result<()> {
+async fn tick(dir: &Path, standing: &SharedStanding) -> Result<()> {
     // Re-read each time: `folder add` may have changed the list.
     let state = State::load(dir).context("reading this device's state")?;
     let interval = state.config.backup_interval_secs.unwrap_or(DEFAULT_INTERVAL_SECS);
@@ -284,9 +288,16 @@ async fn tick(dir: &Path, stars: &AtomicU8) -> Result<()> {
             statuses.save(&state)?;
         }
     }
-    // Daily prune, after a successful run.
-    if ran && statuses.last_prune.is_none_or(|p| now() - p >= PRUNE_EVERY_SECS) {
-        let days = keep_days(stars.load(Ordering::Relaxed));
+    // Daily prune, after a successful run. Over the allowance past the grace
+    // period (credit.md decision 4): keep no old versions or deleted files,
+    // only every folder's latest backup.
+    let st = standing.lock().unwrap().clone();
+    let trimming = st.as_ref().is_some_and(|s| s.grace_ends.is_some_and(|g| g <= now()) && s.used_bytes > s.allowance_bytes);
+    if (ran || trimming) && statuses.last_prune.is_none_or(|p| now() - p >= PRUNE_EVERY_SECS) {
+        let days = if trimming { 0 } else { keep_days(st.as_ref().map_or(1, |s| s.stars)) };
+        if trimming {
+            warn!("over the allowance past the grace period: trimming old versions and deleted files (latest backups are kept)");
+        }
         match prune_now(&state, days).await {
             Ok(p) => {
                 info!(keep_days = days, snapshots_removed = p.snapshots_removed, blocks_removed = p.blocks_removed, "cleanup done");
@@ -373,6 +384,12 @@ mod tests {
         )
         .unwrap();
         assert!(c.folders.is_empty() && c.backup_interval_secs.is_none());
+    }
+
+    #[test]
+    fn over_the_allowance_in_plain_words() {
+        let e = anyhow::anyhow!("coordinator: POST /v0/placements -> 403: over your allowance: backups use 4.80 GB of 5.00 GB; donate more space");
+        assert_eq!(plain(&e), "over your allowance (backups use 4.80 GB of 5.00 GB): donate more space or free some up to back up more");
     }
 
     #[test]
