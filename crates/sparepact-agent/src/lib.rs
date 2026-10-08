@@ -5,15 +5,19 @@
 //! - As a **backup** device, it turns folders into snapshots stored across
 //!   donors ([`netstore`]), and restores them.
 
+pub mod app;
 pub mod autobackup;
 pub mod cache;
 pub mod coord;
 pub mod daemon;
+pub mod donate;
 pub mod locations;
 pub mod moves;
 pub mod netstore;
 pub mod pieces;
 pub mod recovery;
+pub mod service;
+pub mod setup;
 pub mod standing;
 pub mod state;
 

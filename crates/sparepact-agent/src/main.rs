@@ -8,6 +8,7 @@
 //!   sparepact-agent folder add <folder> [--skip PATTERN] | remove | list | skip | every <minutes>
 //!   sparepact-agent backup [folder]                   (now; the service also runs them on schedule)
 //!   sparepact-agent snapshots | ls <snapshot> | restore <snapshot> --to <dir> [--path p] | prune
+//!   sparepact-agent app                               (open the Sparepact page in the browser)
 //!   sparepact-agent status
 //!   sparepact-agent recovery-kit                      (new kit; replaces the old one after 24 h)
 //!   sparepact-agent recover --coordinator URL --kit SPR1-... [--keep-devices] (every device lost)
@@ -24,18 +25,19 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use sparepact_agent::{
     autobackup::{self, FolderConfig},
+    donate::{self, LocationChange},
+    setup,
     coord::Coordinator,
-    daemon::{RunOptions, run},
-    locations::{LocationConfig, Locations, Reservation},
+    locations::{Locations, Reservation},
     netstore::{CoordIndex, NetworkStore},
     recovery::{Kit, describe},
-    state::{Config, State},
+    state::State,
 };
 use sparepact_backup::{DEFAULT_RETENTION_SECS, Kind, Repo, TreeReader, prune, restore, walk};
 use sparepact_core::MasterKey;
 use sparepact_protocol::{
-    AccountCreated, AccountStatus, CreateAccountRequest, DeviceList, DeviceRegistration, LeaveStatus, LinkCode,
-    LinkDeviceRequest, PendingChange, RecoverRequest, Recovered, RecoveryCodeSet, SetRecoveryCode, auth::DeviceKey,
+    AccountStatus, DeviceList, DeviceRegistration, LeaveStatus, LinkCode, PendingChange, RecoveryCodeSet,
+    SetRecoveryCode,
     change,
 };
 use tracing_subscriber::EnvFilter;
@@ -73,9 +75,12 @@ enum Cmd {
         #[arg(long)]
         code: String,
         /// The account's master.key (copied from a backup device). Required
-        /// to back up; donate-only devices don't need it.
-        #[arg(long)]
+        /// to back up (or --kit); donate-only devices don't need it.
+        #[arg(long, conflicts_with = "kit")]
         master_key: Option<PathBuf>,
+        /// The account's recovery kit (SPR1-...), which holds the master key.
+        #[arg(long)]
+        kit: Option<String>,
         #[command(flatten)]
         device: DeviceArgs,
     },
@@ -90,6 +95,15 @@ enum Cmd {
         /// Don't run automatic backups (e.g. a test donor).
         #[arg(long)]
         no_backups: bool,
+        /// Don't serve the app's page (a headless box).
+        #[arg(long)]
+        no_app: bool,
+    },
+    /// Open the app (the Sparepact page) in the browser.
+    App {
+        /// Only print the address.
+        #[arg(long)]
+        print: bool,
     },
     /// Back up now: every folder added with `folder add`, or just `folder`.
     Backup { folder: Option<PathBuf> },
@@ -239,9 +253,14 @@ struct DeviceArgs {
 }
 
 impl DeviceArgs {
+    fn new_device(&self) -> setup::NewDevice {
+        let reg = self.registration();
+        setup::NewDevice { name: reg.name, can_backup: reg.can_backup, donate_bytes: self.offered_bytes() }
+    }
+
     fn registration(&self) -> DeviceRegistration {
         DeviceRegistration {
-            name: self.name.clone().unwrap_or_else(default_name),
+            name: self.name.clone().unwrap_or_else(setup::default_name),
             platform: std::env::consts::OS.to_string(),
             can_backup: !self.no_backup,
             can_donate: self.donate_gb > 0.0,
@@ -251,15 +270,6 @@ impl DeviceArgs {
     fn offered_bytes(&self) -> u64 {
         (self.donate_gb.max(0.0) * 1e9) as u64
     }
-}
-
-fn default_name() -> String {
-    std::env::var("HOSTNAME")
-        .ok()
-        .or_else(|| std::fs::read_to_string("/etc/hostname").ok().map(|s| s.trim().to_string()))
-        .or_else(|| std::env::var("COMPUTERNAME").ok())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "device".into())
 }
 
 fn now() -> i64 {
@@ -295,41 +305,14 @@ async fn real_main() -> Result<()> {
 
     match cli.cmd {
         Cmd::Init { coordinator, email, invite, device } => {
-            if dir.join("config.json").exists() {
-                bail!("{} already holds a device", dir.display());
-            }
-            let reg = device.registration();
-            if !reg.can_backup && !reg.can_donate {
-                bail!("a device must back up, donate (--donate-gb), or both");
-            }
-            let key = DeviceKey::generate();
-            let coord = Coordinator::new(&coordinator, DeviceKey::from_bytes(key.to_bytes()));
-            let master = reg.can_backup.then(MasterKey::generate);
-            let kit = Kit::new(master.clone());
-            let created: AccountCreated = coord
-                .send(
-                    "POST",
-                    "/v0/accounts",
-                    Some(&CreateAccountRequest {
-                        email,
-                        device: reg.clone(),
-                        invite,
-                        recovery_code: Some(kit.code_hex()),
-                    }),
-                )
-                .await?;
-            let state = State::create(
-                &dir,
-                config(&coordinator, &created, &reg, device.offered_bytes()),
-                &key,
-                master.as_ref(),
-            )?;
-            sparepact_agent::pinned_coordinator_key(&state, &coord).await;
-            println!("account {} created; this device is {}", &created.account_id[..8], &created.device_id[..8]);
+            let r = setup::create(&dir, &coordinator, &email, invite, &device.new_device()).await?;
+            println!("account {} created; this device is {}", &r.account_id[..8], &r.device_id[..8]);
             println!("state: {}", dir.display());
-            print_kit(&kit);
-            if master.is_some() {
-                println!("(The master key alone is also in {}.)", state.master_key_path().display());
+            if let Some(kit) = &r.kit {
+                print_kit(kit);
+            }
+            if device.new_device().can_backup {
+                println!("(The master key alone is also in {}.)", dir.join("master.key").display());
             }
         }
         Cmd::LinkCode => {
@@ -340,30 +323,14 @@ async fn real_main() -> Result<()> {
                 println!("A new backup device also needs a copy of {}", state.master_key_path().display());
             }
         }
-        Cmd::Join { coordinator, code, master_key, device } => {
-            if dir.join("config.json").exists() {
-                bail!("{} already holds a device", dir.display());
-            }
-            let reg = device.registration();
-            let master = match (&master_key, reg.can_backup) {
+        Cmd::Join { coordinator, code, master_key, kit, device } => {
+            let master = match (&master_key, &kit) {
                 (Some(p), _) => Some(read_master(p)?),
-                (None, true) => {
-                    bail!("a backup device needs the account's master key: --master-key <file> (or --no-backup)")
-                }
-                (None, false) => None,
+                (None, Some(k)) => Kit::decode(k)?.master,
+                (None, None) => None,
             };
-            let key = DeviceKey::generate();
-            let coord = Coordinator::new(&coordinator, DeviceKey::from_bytes(key.to_bytes()));
-            let joined: AccountCreated =
-                coord.send("POST", "/v0/devices/link", Some(&LinkDeviceRequest { code, device: reg.clone() })).await?;
-            let state = State::create(
-                &dir,
-                config(&coordinator, &joined, &reg, device.offered_bytes()),
-                &key,
-                master.as_ref(),
-            )?;
-            sparepact_agent::pinned_coordinator_key(&state, &coord).await;
-            println!("joined account {}; this device is {}", &joined.account_id[..8], &joined.device_id[..8]);
+            let r = setup::join(&dir, &coordinator, &code, master, &device.new_device()).await?;
+            println!("joined account {}; this device is {}", &r.account_id[..8], &r.device_id[..8]);
         }
         Cmd::Status => {
             let state = State::load(&dir)?;
@@ -414,9 +381,19 @@ async fn real_main() -> Result<()> {
                 }
             }
         }
-        Cmd::Run { checkin_secs, no_backups } => {
-            let state = State::load(&dir)?;
-            run(&state, RunOptions { checkin_secs, backups: !no_backups }).await?;
+        Cmd::Run { checkin_secs, no_backups, no_app } => {
+            sparepact_agent::service::run(
+                dir.clone(),
+                sparepact_agent::service::ServiceOptions { checkin_secs, backups: !no_backups, app: !no_app },
+            )
+            .await?;
+        }
+        Cmd::App { print } => {
+            let url = sparepact_agent::app::url(&dir)?;
+            if print || !open_browser(&url) {
+                println!("open this address in your browser (it's only for you; don't share it):");
+                println!("{url}");
+            }
         }
         Cmd::Backup { folder } => {
             let state = State::load(&dir)?;
@@ -432,25 +409,13 @@ async fn real_main() -> Result<()> {
                 None if state.config.folders.is_empty() => bail!("no folders yet: sparepact-agent folder add <folder>"),
                 None => state.config.folders.clone(),
             };
-            let interval = state.config.backup_interval_secs.unwrap_or(autobackup::DEFAULT_INTERVAL_SECS);
             let mut failed = 0;
-            for f in &folders {
+            for (path, outcome) in autobackup::run_now(&state, &folders).await {
                 let t = Instant::now();
-                let outcome = autobackup::run_folder(&state, f).await;
-                if state.config.folders.iter().any(|c| c.path == f.path) {
-                    let mut statuses = autobackup::Statuses::load(&state);
-                    autobackup::record(
-                        statuses.folders.entry(autobackup::folder_key(&f.path)).or_default(),
-                        &outcome,
-                        now(),
-                        interval,
-                    );
-                    statuses.save(&state)?;
-                }
                 let r = match outcome {
                     Ok(r) => r,
                     Err(e) => {
-                        println!("{}: FAILED: {}", f.path.display(), autobackup::plain(&e));
+                        println!("{}: FAILED: {}", path.display(), autobackup::plain(&e));
                         failed += 1;
                         continue;
                     }
@@ -463,7 +428,7 @@ async fn real_main() -> Result<()> {
                 if s.new_snapshot {
                     println!("snapshot {} of {} in {secs:.1}s", r.snapshot.id, r.header.source);
                 } else {
-                    println!("{}: no changes since snapshot {} (checked in {secs:.1}s)", f.path.display(), r.snapshot.id);
+                    println!("{}: no changes since snapshot {} (checked in {secs:.1}s)", path.display(), r.snapshot.id);
                 }
                 println!(
                     "  {} files ({:.1} MB), {} folders, {} skipped, {} left out by skip patterns | {} unchanged, {} deduplicated, {} packed ({:.1} MB){}",
@@ -491,30 +456,13 @@ async fn real_main() -> Result<()> {
             }
             match cmd {
                 FolderCmd::Add { path, skip, no_builtin_skips } => {
-                    let path = path.canonicalize().with_context(|| format!("opening {}", path.display()))?;
-                    if !path.is_dir() {
-                        bail!("{} is not a folder", path.display());
-                    }
-                    if state.config.folders.iter().any(|f| f.path == path) {
-                        bail!("{} is already backed up", path.display());
-                    }
-                    if let Some(f) = state.config.folders.iter().find(|f| path.starts_with(&f.path) || f.path.starts_with(&path)) {
-                        bail!("{} overlaps {} (already backed up); back up one or the other", path.display(), f.path.display());
-                    }
-                    state.config.folders.push(FolderConfig { path: path.clone(), skip, builtin_skips: !no_builtin_skips });
-                    state.save_config()?;
+                    let path = autobackup::add_folder(&mut state, &path, skip, !no_builtin_skips)?;
                     println!("added {}: the service backs it up within a minute, then every {} min", path.display(),
                         state.config.backup_interval_secs.unwrap_or(autobackup::DEFAULT_INTERVAL_SECS) / 60);
                     println!("(back it up right now: sparepact-agent backup)");
                 }
                 FolderCmd::Remove { path } => {
-                    let path = path.canonicalize().unwrap_or(path);
-                    let before = state.config.folders.len();
-                    state.config.folders.retain(|f| f.path != path);
-                    if state.config.folders.len() == before {
-                        bail!("{} isn't backed up", path.display());
-                    }
-                    state.save_config()?;
+                    autobackup::remove_folder(&mut state, &path)?;
                     println!("removed {}; its backups stay restorable until they expire", path.display());
                 }
                 FolderCmd::List => {
@@ -533,25 +481,11 @@ async fn real_main() -> Result<()> {
                     }
                 }
                 FolderCmd::Skip { path, pattern, remove } => {
-                    let path = path.canonicalize().unwrap_or(path);
-                    let Some(f) = state.config.folders.iter_mut().find(|f| f.path == path) else {
-                        bail!("{} isn't backed up (sparepact-agent folder add)", path.display());
-                    };
-                    if remove {
-                        f.skip.retain(|p| p != &pattern);
-                    } else if !f.skip.contains(&pattern) {
-                        f.skip.push(pattern.clone());
-                    }
-                    let now_skips = f.skip.join(", ");
-                    state.save_config()?;
-                    println!("{} skips: {}", path.display(), if now_skips.is_empty() { "built-in list only".to_string() } else { now_skips });
+                    let skips = autobackup::set_skip(&mut state, &path, Some(&pattern), remove, None)?;
+                    println!("{} skips: {}", path.display(), if skips.is_empty() { "built-in list only".to_string() } else { skips.join(", ") });
                 }
                 FolderCmd::Every { minutes } => {
-                    if !(15..=1440).contains(&minutes) {
-                        bail!("choose 15 to 1440 minutes");
-                    }
-                    state.config.backup_interval_secs = Some(minutes * 60);
-                    state.save_config()?;
+                    autobackup::set_interval(&mut state, minutes)?;
                     println!("folders are checked every {minutes} min (applies from the next run)");
                 }
             }
@@ -669,40 +603,15 @@ async fn real_main() -> Result<()> {
             }
         }
         Cmd::Recover { coordinator, kit, keep_devices, device } => {
-            if dir.join("config.json").exists() {
-                bail!("{} already holds a device", dir.display());
-            }
-            let old = Kit::decode(&kit)?;
-            let reg = device.registration();
-            if reg.can_backup && old.master.is_none() {
-                bail!("this kit has no master key (a donate-only account): add --no-backup");
-            }
-            let new = Kit::new(old.master.clone());
-            let key = DeviceKey::generate();
-            let coord = Coordinator::new(&coordinator, DeviceKey::from_bytes(key.to_bytes()));
-            let r: Recovered = coord
-                .send(
-                    "POST",
-                    "/v0/recover",
-                    Some(&RecoverRequest {
-                        recovery_code: old.code_hex(),
-                        new_recovery_code: new.code_hex(),
-                        device: reg.clone(),
-                        keep_devices,
-                    }),
-                )
-                .await?;
-            let created = AccountCreated { account_id: r.account_id, device_id: r.device_id };
-            let master = if reg.can_backup { old.master.clone() } else { None };
-            let state =
-                State::create(&dir, config(&coordinator, &created, &reg, device.offered_bytes()), &key, master.as_ref())?;
-            sparepact_agent::pinned_coordinator_key(&state, &coord).await;
-            println!("recovered account {}; this device is {}", &created.account_id[..8], &created.device_id[..8]);
-            if !r.removed.is_empty() {
-                println!("removed {} other device(s); their pieces will be rebuilt elsewhere", r.removed.len());
+            let r = setup::recover(&dir, &coordinator, &kit, keep_devices, &device.new_device()).await?;
+            println!("recovered account {}; this device is {}", &r.account_id[..8], &r.device_id[..8]);
+            if r.removed > 0 {
+                println!("removed {} other device(s); their pieces will be rebuilt elsewhere", r.removed);
             }
             println!("Your old recovery kit no longer works.");
-            print_kit(&new);
+            if let Some(kit) = &r.kit {
+                print_kit(kit);
+            }
         }
         Cmd::RemoveDevice { device } => {
             let state = State::load(&dir)?;
@@ -771,34 +680,11 @@ async fn real_main() -> Result<()> {
     Ok(())
 }
 
-fn config(coordinator: &str, c: &AccountCreated, reg: &DeviceRegistration, offered: u64) -> Config {
-    Config {
-        coordinator: coordinator.trim_end_matches('/').to_string(),
-        account_id: c.account_id.clone(),
-        device_id: c.device_id.clone(),
-        name: reg.name.clone(),
-        can_backup: reg.can_backup,
-        can_donate: reg.can_donate,
-        offered_bytes: if reg.can_donate { offered } else { 0 },
-        locations: Vec::new(),
-        repair_duty: true,
-        left_at: None,
-        coordinator_key: None,
-        folders: Vec::new(),
-        backup_interval_secs: None,
-    }
-}
 
 fn gb(bytes: u64) -> f64 {
     bytes as f64 / 1e9
 }
 
-fn same_path(a: &Path, b: &Path) -> bool {
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => a == b,
-    }
-}
 
 fn location(dir: &Path, cmd: LocationCmd) -> Result<()> {
     let mut state = State::load(dir)?;
@@ -810,7 +696,6 @@ fn location(dir: &Path, cmd: LocationCmd) -> Result<()> {
         state.config.locations = state.donation_locations();
     }
     let cfgs = state.config.locations.clone();
-    let find = |p: &Path| cfgs.iter().position(|c| same_path(&c.path, p));
     match cmd {
         LocationCmd::List => {
             let locs = Locations::open(&cfgs);
@@ -837,43 +722,10 @@ fn location(dir: &Path, cmd: LocationCmd) -> Result<()> {
             );
             return Ok(());
         }
-        LocationCmd::Add { path, gb: size } => {
-            if find(&path).is_some() {
-                bail!("{} is already a location", path.display());
-            }
-            let cfg = LocationConfig { path: path.clone(), bytes: (size.max(0.0) * 1e9) as u64 };
-            let probe = Locations::open(std::slice::from_ref(&cfg));
-            let l = &probe.locations()[0];
-            if !l.online {
-                bail!("can't use {}: {}", path.display(), l.problem.as_deref().unwrap_or("unavailable"));
-            }
-            println!("added {} ({:.2} GB, {:?})", path.display(), size, l.reservation);
-            state.config.locations.push(cfg);
-        }
-        LocationCmd::Set { path, gb: size } => {
-            let i = find(&path).with_context(|| format!("{} is not a location", path.display()))?;
-            let bytes = (size.max(0.0) * 1e9) as u64;
-            let used = Locations::open(&cfgs[i..=i]).used();
-            if bytes < used {
-                bail!("{} holds {:.2} GB of pieces; can't donate less than that", path.display(), gb(used));
-            }
-            state.config.locations[i].bytes = bytes;
-            let l = Locations::open(&state.config.locations[i..=i]);
-            println!("{} now donates {:.2} GB ({:?})", path.display(), size, l.locations()[0].reservation);
-        }
-        LocationCmd::Remove { path } => {
-            let i = find(&path).with_context(|| format!("{} is not a location", path.display()))?;
-            if cfgs.len() == 1 {
-                bail!("that's the only location; add another first (or stop donating)");
-            }
-            let mut locs = Locations::open(&cfgs);
-            let (moved, bytes) = locs.drain(i)?;
-            state.config.locations.remove(i);
-            println!("moved {moved} pieces ({:.2} GB) off {}; it's no longer used", gb(bytes), path.display());
-        }
+        LocationCmd::Add { path, gb } => println!("{}", donate::change(&mut state, LocationChange::Add { path, gb })?),
+        LocationCmd::Set { path, gb } => println!("{}", donate::change(&mut state, LocationChange::Set { path, gb })?),
+        LocationCmd::Remove { path } => println!("{}", donate::change(&mut state, LocationChange::Remove { path })?),
     }
-    state.config.offered_bytes = state.config.locations.iter().map(|l| l.bytes).sum();
-    state.save_config()?;
     println!("Restart the agent (`run`, or the Sparepact donor task) to apply.");
     Ok(())
 }
@@ -931,6 +783,18 @@ fn print_kit(kit: &Kit) {
         println!("Keep it somewhere safe: if every device is lost, it gets you back into your account.");
     }
     println!();
+}
+
+/// Opens `url` in the default browser.
+fn open_browser(url: &str) -> bool {
+    let r = if cfg!(target_os = "macos") {
+        std::process::Command::new("open").arg(url).status()
+    } else if cfg!(windows) {
+        std::process::Command::new("cmd").args(["/C", "start", "", url]).status()
+    } else {
+        std::process::Command::new("xdg-open").arg(url).status()
+    };
+    r.is_ok_and(|s| s.success())
 }
 
 fn coordinator(state: &State) -> Result<Coordinator> {

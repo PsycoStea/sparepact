@@ -1,0 +1,205 @@
+//! The app's page (docs/research/app.md): access control and the screens
+//! that don't need a coordinator. The ones that do are checked end to end
+//! against a test coordinator.
+
+use std::path::Path;
+
+use axum::{
+    Router,
+    body::Body,
+    http::{Request, StatusCode},
+};
+use http_body_util::BodyExt;
+use sparepact_agent::{
+    service::{Request as SvcRequest, ServiceCtl},
+    setup,
+    state::State,
+};
+use sparepact_core::MasterKey;
+use sparepact_protocol::{AccountCreated, auth::DeviceKey};
+use tower::ServiceExt;
+
+const PORT: u16 = 7999;
+const HOST: &str = "127.0.0.1:7999";
+
+struct Resp {
+    status: StatusCode,
+    location: Option<String>,
+    cookie: Option<String>,
+    body: String,
+}
+
+async fn req(app: &Router, method: &str, path: &str, host: &str, cookie: Option<&str>, form: &[(&str, &str)]) -> Resp {
+    let body = form.iter().map(|(k, v)| format!("{k}={}", urlencode(v))).collect::<Vec<_>>().join("&");
+    let mut r = Request::builder().method(method).uri(path).header("host", host).header("content-type", "application/x-www-form-urlencoded");
+    if let Some(c) = cookie {
+        r = r.header("cookie", c);
+    }
+    let resp = app.clone().oneshot(r.body(Body::from(body)).unwrap()).await.unwrap();
+    let h = |n: &str| resp.headers().get(n).and_then(|v| v.to_str().ok()).map(str::to_string);
+    let (status, location, cookie) = (resp.status(), h("location"), h("set-cookie"));
+    let body = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    Resp { status, location, cookie, body }
+}
+
+fn urlencode(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+fn csrf_of(body: &str) -> String {
+    let i = body.find(r#"name="csrf" value=""#).expect("a form") + r#"name="csrf" value=""#.len();
+    body[i..i + 32].to_string()
+}
+
+/// The app on `dir`; returns it, its secret and the service's receiving end.
+fn app(dir: &Path) -> (Router, String, tokio::sync::mpsc::Receiver<SvcRequest>) {
+    let (ctl, rx) = ServiceCtl::channel();
+    let (router, secret) = sparepact_agent::app::test_router(dir.to_path_buf(), ctl, PORT).unwrap();
+    (router, secret, rx)
+}
+
+async fn login(app: &Router, secret: &str) -> String {
+    let r = req(app, "GET", &format!("/login?t={secret}"), HOST, None, &[]).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+    r.cookie.unwrap().split(';').next().unwrap().to_string()
+}
+
+/// A set-up device whose coordinator can't be reached.
+fn set_up(dir: &Path, can_donate: bool) {
+    let created = AccountCreated { account_id: "a".repeat(32), device_id: "d".repeat(64) };
+    let dev = setup::NewDevice { name: "test-pc".into(), can_backup: true, donate_bytes: if can_donate { 1_000_000 } else { 0 } };
+    let mut cfg = setup::config("http://127.0.0.1:9", &created, &dev.registration(), dev.donate_bytes);
+    cfg.locations = Vec::new();
+    State::create(dir, cfg, &DeviceKey::generate(), Some(&MasterKey::generate())).unwrap();
+}
+
+#[tokio::test]
+async fn only_this_users_browser_gets_in() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("state");
+    let (app, secret, _rx) = app(&dir);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(dir.join("app.secret")).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    // A wrong secret, a wrong host, no session: refused.
+    assert_eq!(req(&app, "GET", "/login?t=nope", HOST, None, &[]).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(req(&app, "GET", &format!("/login?t={secret}"), "evil.example:7999", None, &[]).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(req(&app, "GET", "/", HOST, None, &[]).await.status, StatusCode::UNAUTHORIZED);
+    let cookie = login(&app, &secret).await;
+    assert!(cookie.starts_with("sp_app_7999="));
+    // DNS rebinding: the cookie doesn't help from another host name.
+    assert_eq!(req(&app, "GET", "/", "attacker.example:7999", Some(&cookie), &[]).await.status, StatusCode::FORBIDDEN);
+    // `localhost` is fine too.
+    assert_ne!(req(&app, "GET", "/", "localhost:7999", Some(&cookie), &[]).await.status, StatusCode::FORBIDDEN);
+
+    // Not set up yet: everything leads to setup.
+    let r = req(&app, "GET", "/", HOST, Some(&cookie), &[]).await;
+    assert_eq!(r.location.as_deref(), Some("/setup"));
+    let r = req(&app, "GET", "/setup", HOST, Some(&cookie), &[]).await;
+    assert!(r.body.contains("Create account") && r.body.contains("Join") && r.body.contains("Recover"));
+    // A form without the right token is refused.
+    let r = req(&app, "POST", "/setup/create", HOST, Some(&cookie), &[("csrf", "x"), ("coordinator", "http://127.0.0.1:9"), ("name", "n"), ("email", "e@x.y")]).await;
+    assert!(r.body.contains("out of date"));
+    // A failed setup says why, and stays in setup.
+    let csrf = csrf_of(&r_body(&app, &cookie, "/setup").await);
+    let r = req(&app, "POST", "/setup/create", HOST, Some(&cookie), &[("csrf", &csrf), ("coordinator", "http://127.0.0.1:9"), ("name", "n"), ("email", "e@x.y"), ("backup", "1")]).await;
+    assert_eq!(r.location.as_deref(), Some("/setup"));
+    assert!(r_body(&app, &cookie, "/setup").await.contains("Not set up"));
+    assert!(!setup::is_set_up(&dir));
+}
+
+async fn r_body(app: &Router, cookie: &str, path: &str) -> String {
+    let r = req(app, "GET", path, HOST, Some(cookie), &[]).await;
+    assert_eq!(r.status, StatusCode::OK, "{path}: {}", r.body);
+    r.body
+}
+
+#[tokio::test]
+async fn folders_can_be_added_tuned_and_removed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("state");
+    set_up(&dir, false);
+    let docs = tmp.path().join("Documents");
+    std::fs::create_dir_all(docs.join("Sub")).unwrap();
+    let (app, secret, _rx) = app(&dir);
+    let cookie = login(&app, &secret).await;
+    let page = r_body(&app, &cookie, "/folders").await;
+    let csrf = csrf_of(&page);
+    let d = docs.display().to_string();
+
+    let r = req(&app, "POST", "/folders/add", HOST, Some(&cookie), &[("csrf", &csrf), ("path", &d), ("skip", "*.iso, Raw"), ("builtin", "1")]).await;
+    assert_eq!(r.location.as_deref(), Some("/folders"));
+    let page = r_body(&app, &cookie, "/folders").await;
+    assert!(page.contains("Added") && page.contains("<code>*.iso</code>") && page.contains("<code>Raw</code>"));
+    let st = State::load(&dir).unwrap();
+    assert_eq!(st.config.folders.len(), 1);
+    assert!(st.config.folders[0].builtin_skips);
+    // Twice: refused with the reason.
+    req(&app, "POST", "/folders/add", HOST, Some(&cookie), &[("csrf", &csrf), ("path", &d)]).await;
+    assert!(r_body(&app, &cookie, "/folders").await.contains("already backed up"));
+    // Skip patterns and the built-in list.
+    req(&app, "POST", "/folders/skip", HOST, Some(&cookie), &[("csrf", &csrf), ("path", &d), ("pattern", "Raw"), ("op", "remove")]).await;
+    req(&app, "POST", "/folders/skip", HOST, Some(&cookie), &[("csrf", &csrf), ("path", &d), ("pattern", ""), ("op", "builtin-off")]).await;
+    let st = State::load(&dir).unwrap();
+    assert_eq!(st.config.folders[0].skip, ["*.iso"]);
+    assert!(!st.config.folders[0].builtin_skips);
+    // Interval: checked.
+    req(&app, "POST", "/folders/every", HOST, Some(&cookie), &[("csrf", &csrf), ("minutes", "5")]).await;
+    assert!(r_body(&app, &cookie, "/folders").await.contains("15 to 1440"));
+    req(&app, "POST", "/folders/every", HOST, Some(&cookie), &[("csrf", &csrf), ("minutes", "30")]).await;
+    assert_eq!(State::load(&dir).unwrap().config.backup_interval_secs, Some(1800));
+    // The folder browser lists subfolders and only returns to our own pages.
+    let b = r_body(&app, &cookie, &format!("/browse?path={}&then=/folders", urlencode(&d))).await;
+    assert!(b.contains(">Sub<") && b.contains(r#"href="/folders?pick="#));
+    let b = r_body(&app, &cookie, &format!("/browse?path={}&then=//evil.example", urlencode(&d))).await;
+    assert!(!b.contains("evil.example"));
+    // Home works without the coordinator, and shows the folder.
+    let home = r_body(&app, &cookie, "/").await;
+    assert!(home.contains("Can't reach the coordinator") && home.contains("Documents") && home.contains("Back up now"));
+    // Remove.
+    req(&app, "POST", "/folders/remove", HOST, Some(&cookie), &[("csrf", &csrf), ("path", &d)]).await;
+    assert!(State::load(&dir).unwrap().config.folders.is_empty());
+}
+
+#[tokio::test]
+async fn donated_space_changes_go_through_the_service() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("state");
+    set_up(&dir, true);
+    let (app, secret, mut rx) = app(&dir);
+    // Stand in for the service loop: apply changes to the saved state.
+    let d2 = dir.clone();
+    let svc = tokio::spawn(async move {
+        let mut applied = 0;
+        while let Some(r) = rx.recv().await {
+            if let SvcRequest::Apply(f, reply) = r {
+                let mut st = State::load(&d2).unwrap();
+                let _ = reply.send(f(&mut st));
+                applied += 1;
+            }
+        }
+        applied
+    });
+    let cookie = login(&app, &secret).await;
+    let page = r_body(&app, &cookie, "/donating").await;
+    assert!(page.contains("Donating") && page.contains("Repair duty"));
+    let csrf = csrf_of(&page);
+    // Repair duty off, then a second place to donate.
+    req(&app, "POST", "/donating/repair-duty", HOST, Some(&cookie), &[("csrf", &csrf), ("on", "0")]).await;
+    assert!(!State::load(&dir).unwrap().config.repair_duty);
+    let extra = tmp.path().join("bigdisk");
+    std::fs::create_dir_all(&extra).unwrap();
+    req(&app, "POST", "/donating/location", HOST, Some(&cookie), &[("csrf", &csrf), ("op", "add"), ("path", &extra.display().to_string()), ("gb", "0.001")]).await;
+    let page = r_body(&app, &cookie, "/donating").await;
+    assert!(page.contains("added") && page.contains("bigdisk"), "{page}");
+    assert_eq!(State::load(&dir).unwrap().config.locations.len(), 2);
+    drop(app);
+    assert_eq!(svc.await.unwrap(), 2);
+}

@@ -123,12 +123,20 @@ pub async fn open_repo(state: &State) -> Result<(Repo<NetworkStore, CoordIndex>,
     if !state.config.can_backup {
         bail!("this device is donate-only");
     }
+    let ep = ephemeral_endpoint().await?;
+    Ok((repo_on(state, ep.clone())?, ep))
+}
+
+/// The account's backups, reached through an endpoint that's already online.
+pub fn repo_on(state: &State, ep: iroh::Endpoint) -> Result<Repo<NetworkStore, CoordIndex>> {
+    if !state.config.can_backup {
+        bail!("this device is donate-only");
+    }
     let coord = Arc::new(Coordinator::new(&state.config.coordinator, state.device_key()?));
     let rt = tokio::runtime::Handle::current();
-    let ep = ephemeral_endpoint().await?;
     let cache = BlockCache::open(state.dir.join("cache"), TREE_CACHE_BYTES)?;
-    let store = NetworkStore::new(rt.clone(), coord.clone(), ep.clone(), state.tmp_dir(), Some(cache))?;
-    Ok((Repo::new(store, CoordIndex::new(rt, coord)), ep))
+    let store = NetworkStore::new(rt.clone(), coord.clone(), ep, state.tmp_dir(), Some(cache))?;
+    Ok(Repo::new(store, CoordIndex::new(rt, coord)))
 }
 
 pub struct RunResult {
@@ -308,6 +316,87 @@ async fn tick(dir: &Path, standing: &SharedStanding) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Adds a folder to back up (canonical path; no overlaps). Saves the config.
+pub fn add_folder(state: &mut State, path: &Path, skip: Vec<String>, builtin_skips: bool) -> Result<PathBuf> {
+    if !state.config.can_backup {
+        bail!("this device is donate-only: it doesn't back up folders");
+    }
+    let path = path.canonicalize().with_context(|| format!("opening {}", path.display()))?;
+    if !path.is_dir() {
+        bail!("{} is not a folder", path.display());
+    }
+    if state.config.folders.iter().any(|f| f.path == path) {
+        bail!("{} is already backed up", path.display());
+    }
+    if let Some(f) = state.config.folders.iter().find(|f| path.starts_with(&f.path) || f.path.starts_with(&path)) {
+        bail!("{} overlaps {} (already backed up); back up one or the other", path.display(), f.path.display());
+    }
+    state.config.folders.push(FolderConfig { path: path.clone(), skip, builtin_skips });
+    state.save_config()?;
+    Ok(path)
+}
+
+/// Stops backing a folder up (its backups stay until they expire).
+pub fn remove_folder(state: &mut State, path: &Path) -> Result<()> {
+    let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let before = state.config.folders.len();
+    state.config.folders.retain(|f| f.path != path);
+    if state.config.folders.len() == before {
+        bail!("{} isn't backed up", path.display());
+    }
+    state.save_config()
+}
+
+/// Adds (or with `remove`, removes) a folder's skip pattern; or switches the
+/// built-in list. Returns the folder's own patterns.
+pub fn set_skip(state: &mut State, path: &Path, pattern: Option<&str>, remove: bool, builtin: Option<bool>) -> Result<Vec<String>> {
+    let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let Some(f) = state.config.folders.iter_mut().find(|f| f.path == path) else {
+        bail!("{} isn't backed up", path.display());
+    };
+    if let Some(p) = pattern.map(str::trim).filter(|p| !p.is_empty()) {
+        if remove {
+            f.skip.retain(|x| x != p);
+        } else if !f.skip.iter().any(|x| x == p) {
+            f.skip.push(p.to_string());
+        }
+    }
+    if let Some(b) = builtin {
+        f.builtin_skips = b;
+    }
+    let out = f.skip.clone();
+    state.save_config()?;
+    Ok(out)
+}
+
+/// How often the service checks the folders (15 min to 24 h).
+pub fn set_interval(state: &mut State, minutes: u64) -> Result<()> {
+    if !(15..=1440).contains(&minutes) {
+        bail!("choose 15 to 1440 minutes");
+    }
+    state.config.backup_interval_secs = Some(minutes * 60);
+    state.save_config()
+}
+
+/// Backs these folders up now, one after the other, recording each outcome
+/// for configured folders.
+pub async fn run_now(state: &State, folders: &[FolderConfig]) -> Vec<(PathBuf, Result<RunResult>)> {
+    let interval = state.config.backup_interval_secs.unwrap_or(DEFAULT_INTERVAL_SECS);
+    let mut out = Vec::new();
+    for f in folders {
+        let outcome = run_folder(state, f).await;
+        if state.config.folders.iter().any(|c| c.path == f.path) {
+            let mut statuses = Statuses::load(state);
+            record(statuses.folders.entry(folder_key(&f.path)).or_default(), &outcome, now(), interval);
+            if let Err(e) = statuses.save(state) {
+                warn!("saving backup status: {e:#}");
+            }
+        }
+        out.push((f.path.clone(), outcome));
+    }
+    out
 }
 
 /// Status lines for `sparepact-agent status`.

@@ -67,6 +67,19 @@ fn yes() -> bool {
     true
 }
 
+/// Atomic replace; each write has its own temporary file (the app and the
+/// service write from one process).
+fn write_config(dir: &Path, c: &Config) -> Result<()> {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!("config.json.{}-{n}.tmp", std::process::id()));
+    fs::write(&tmp, serde_json::to_vec_pretty(c)?)?;
+    fs::rename(&tmp, dir.join("config.json")).inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })?;
+    Ok(())
+}
+
 pub struct State {
     pub dir: PathBuf,
     pub config: Config,
@@ -102,10 +115,15 @@ impl State {
     }
 
     pub fn save_config(&self) -> Result<()> {
-        let tmp = self.dir.join("config.json.tmp");
-        fs::write(&tmp, serde_json::to_vec_pretty(&self.config)?)?;
-        fs::rename(tmp, self.dir.join("config.json"))?;
-        Ok(())
+        write_config(&self.dir, &self.config)
+    }
+
+    /// Changes one thing in the config as saved now, not as loaded: the app
+    /// edits folders and donated space while the service runs on its copy.
+    fn update_saved_config(&self, f: impl FnOnce(&mut Config)) -> Result<()> {
+        let mut c = Self::load(&self.dir).map(|s| s.config).unwrap_or_else(|_| self.config.clone());
+        f(&mut c);
+        write_config(&self.dir, &c)
     }
 
     pub fn device_key(&self) -> Result<DeviceKey> {
@@ -145,23 +163,13 @@ impl State {
 
     /// Pins the coordinator's public key in the config.
     pub fn save_coordinator_key(&self, key: &str) -> Result<()> {
-        let mut c = self.config.clone();
-        c.coordinator_key = Some(key.to_string());
-        let tmp = self.dir.join("config.json.tmp");
-        fs::write(&tmp, serde_json::to_vec_pretty(&c)?)?;
-        fs::rename(tmp, self.dir.join("config.json"))?;
-        Ok(())
+        self.update_saved_config(|c| c.coordinator_key = Some(key.to_string()))
     }
 
     /// Records that this device has left the network (or was removed), so
     /// the service stays idle from now on, even after a restart.
     pub fn mark_left(&self, at: i64) -> Result<()> {
-        let mut c = self.config.clone();
-        c.left_at = Some(at);
-        let tmp = self.dir.join("config.json.tmp");
-        fs::write(&tmp, serde_json::to_vec_pretty(&c)?)?;
-        fs::rename(tmp, self.dir.join("config.json"))?;
-        Ok(())
+        self.update_saved_config(|c| c.left_at = Some(at))
     }
 
     /// Exclusive lock for backup/prune on this device. An OS file lock, so
@@ -305,5 +313,21 @@ mod tests {
         assert!(err.to_string().contains("another backup or prune is running"), "{err}");
         drop(held);
         st.lock("prune").expect("released when dropped");
+    }
+
+    #[test]
+    fn the_service_keeps_what_the_app_saved_meanwhile() {
+        let t = tempfile::tempdir().unwrap();
+        let service = State::create(t.path(), cfg(), &DeviceKey::generate(), None).unwrap();
+        // The app adds a folder while the service runs on its own copy.
+        let mut app = State::load(t.path()).unwrap();
+        app.config.folders.push(crate::autobackup::FolderConfig { path: "/docs".into(), skip: Vec::new(), builtin_skips: true });
+        app.save_config().unwrap();
+        service.save_coordinator_key("k").unwrap();
+        service.mark_left(5).unwrap();
+        let c = State::load(t.path()).unwrap().config;
+        assert_eq!((c.folders.len(), c.coordinator_key.as_deref(), c.left_at), (1, Some("k"), Some(5)));
+        let leftovers: Vec<_> = fs::read_dir(t.path()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".tmp")).collect();
+        assert!(leftovers.is_empty());
     }
 }

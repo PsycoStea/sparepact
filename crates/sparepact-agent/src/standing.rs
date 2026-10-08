@@ -8,6 +8,16 @@ fn days(secs: i64) -> String {
     if d >= 1.0 { format!("{d:.0} days") } else { format!("{:.0} hours", secs.max(0) as f64 / 3600.0) }
 }
 
+/// A size for reading: MB below a gigabyte, so small backups don't show 0.00 GB.
+pub fn size(b: u64) -> String {
+    match b {
+        0 => "0 GB".into(),
+        1..1_000_000 => "under 1 MB".into(),
+        1_000_000..1_000_000_000 => format!("{:.0} MB", b as f64 / 1e6),
+        _ => format!("{:.2} GB", b as f64 / 1e9),
+    }
+}
+
 fn short(id: &str) -> &str {
     id.get(..8).unwrap_or(id)
 }
@@ -24,13 +34,12 @@ pub fn describe(st: &Standing, this_device: &str, now: i64) -> Vec<String> {
         format!("{stars} (not donating: donate space to earn stars)")
     }];
     if st.used_bytes > 0 || st.allowance_bytes > 0 {
-        let gb = |b: u64| b as f64 / 1e9;
-        let mut line = format!("Backups: {:.2} GB of {:.2} GB", gb(st.used_bytes), gb(st.allowance_bytes));
+        let mut line = format!("Backups: {} of {}", size(st.used_bytes), size(st.allowance_bytes));
         if st.credited_bytes > 0 {
-            line.push_str(&format!(" (donated space earning credit {:.2} GB, ratio {})", gb(st.credited_bytes), st.ratio));
+            line.push_str(&format!(" (donated space earning credit {}, ratio {})", size(st.credited_bytes), st.ratio));
         }
         if st.bonus_bytes > 0 {
-            line.push_str(&format!(", incl. a {:.2} GB bonus", gb(st.bonus_bytes)));
+            line.push_str(&format!(", incl. a {} bonus", size(st.bonus_bytes)));
         }
         out.push(line);
     } else if !st.donating {

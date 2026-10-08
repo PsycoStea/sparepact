@@ -37,6 +37,17 @@ pub struct RunOptions {
     pub checkin_secs: Option<u64>,
     /// Run the configured folders' automatic backups (backup devices).
     pub backups: bool,
+    /// Stops the service's work when notified (the app pauses it to change
+    /// settings; `service.rs`).
+    pub stop: Option<Arc<tokio::sync::Notify>>,
+}
+
+/// Waits for `stop`, or forever without one.
+async fn stopped(stop: &Option<Arc<tokio::sync::Notify>>) {
+    match stop {
+        Some(n) => n.notified().await,
+        None => std::future::pending().await,
+    }
 }
 
 /// Rejected check-ins in a row, as an unknown or removed device, before this
@@ -48,7 +59,10 @@ pub async fn run(state: &State, opts: RunOptions) -> Result<()> {
     if let Some(at) = cfg.left_at {
         // Idle rather than exit, so a service manager doesn't restart it in a loop.
         info!(left_at = at, "this device has left the network; nothing to do (the service can be disabled)");
-        let _ = tokio::signal::ctrl_c().await;
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = stopped(&opts.stop) => {}
+        }
         return Ok(());
     }
     let key = state.device_key()?;
@@ -84,8 +98,9 @@ pub async fn run(state: &State, opts: RunOptions) -> Result<()> {
     // Automatic backups (backup devices): stars set how long old versions
     // are kept, so the check-in loop shares them.
     let shared_standing: crate::autobackup::SharedStanding = Arc::default();
-    if cfg.can_backup && opts.backups {
-        tokio::spawn(crate::autobackup::scheduler(state.dir.clone(), shared_standing.clone()));
+    let scheduler = (cfg.can_backup && opts.backups)
+        .then(|| tokio::spawn(crate::autobackup::scheduler(state.dir.clone(), shared_standing.clone())));
+    if scheduler.is_some() {
         info!(folders = cfg.folders.len(), "automatic backups on");
     }
     let mut reconcile_due = cfg.can_donate;
@@ -243,7 +258,14 @@ pub async fn run(state: &State, opts: RunOptions) -> Result<()> {
                 info!("shutting down");
                 break;
             }
+            _ = stopped(&opts.stop) => {
+                info!("pausing the service's work");
+                break;
+            }
         }
+    }
+    if let Some(s) = scheduler {
+        s.abort();
     }
     accept.abort();
     ep.close().await;
