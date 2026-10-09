@@ -112,7 +112,7 @@ impl Flight {
     }
 
     fn done(&self, conn: &Connection, dir: Dir, lane: Lane, bytes: u64) -> Transfer {
-        Transfer {
+        let t = Transfer {
             device: hex::encode(conn.remote_id().as_bytes()),
             dir,
             bytes,
@@ -120,7 +120,9 @@ impl Flight {
             relayed: conn.paths().iter().any(|p| p.is_selected() && p.is_relay()),
             concurrent: self.concurrent,
             limited: lane != Lane::Free && limits::limited(dir),
-        }
+        };
+        crate::transfers::record(&t);
+        t
     }
 }
 

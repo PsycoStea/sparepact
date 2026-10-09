@@ -828,6 +828,21 @@ pub async fn donating_repair_duty(AxState(ctx): AxState<Ctx>, me: Me, Form(f): F
 
 // ----------------------------------------------------------------- speed
 
+/// How fast a donating device serves pieces, as other accounts measured it,
+/// and its limits now.
+fn serving(d: &sparepact_protocol::DeviceSummary) -> String {
+    if !d.can_donate {
+        return String::new();
+    }
+    let speed = d.serve_kbps.map_or("not measured yet".to_string(), |k| format!("typically {}", limits::mbps(Some(k))));
+    match d.limits {
+        Some(l) if l.up_kbps.is_some() || l.down_kbps.is_some() => {
+            format!("{speed} (limited now: {})", limits::rate_text(Rate { up_kbps: l.up_kbps, down_kbps: l.down_kbps }))
+        }
+        _ => speed,
+    }
+}
+
 /// A limit as a form value: blank for unlimited.
 fn mbps_value(k: Option<u32>) -> String {
     limits::mbps(k).trim_end_matches(" Mbps").replace("unlimited", "")
@@ -844,6 +859,18 @@ pub async fn speed(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
     );
     if donating {
         h.push_str(r#"<p class="muted">Limits slow down other people's restores and backups that need this computer, so while it donates they can't go below 2 Mbps; other people's transfers go first and your backups use the rest. Serving speed is being measured and will count toward stars.</p>"#);
+        let measured = coord_get::<DeviceList>(&state, "/v0/devices")
+            .await
+            .ok()
+            .and_then(|l| l.devices.into_iter().find(|d| d.device_id == state.config.device_id))
+            .and_then(|d| d.serve_kbps);
+        write!(
+            h,
+            r#"<div class="card">How fast other people get this computer's pieces: <b>{}</b>{}.</div>"#,
+            measured.map_or("not measured yet".to_string(), |k| format!("typically {}", limits::mbps(Some(k)))),
+            if measured.is_some() { " (measured by their devices over the last 30 days)" } else { "" }
+        )
+        .unwrap();
     }
     write!(
         h,
@@ -963,7 +990,7 @@ pub async fn devices(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
     let c = csrf_input(&me);
     match coord_get::<DeviceList>(&state, "/v0/devices").await {
         Ok(list) => {
-            h.push_str(r#"<div class="card"><table><tr><th>Device</th><th>Does</th><th>Last seen</th><th class="num">Uptime</th><th></th></tr>"#);
+            h.push_str(r#"<div class="card"><table><tr><th>Device</th><th>Does</th><th>Last seen</th><th class="num">Uptime</th><th>Serving speed</th><th></th></tr>"#);
             for d in &list.devices {
                 let does = match (d.can_backup, d.can_donate) {
                     (true, true) => "backs up + donates",
@@ -981,11 +1008,12 @@ pub async fn devices(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
                 };
                 write!(
                     h,
-                    r#"<tr><td>{} <span class="muted">{}</span></td><td>{does}</td><td>{}</td><td class="num">{}%</td><td>{action}</td></tr>"#,
+                    r#"<tr><td>{} <span class="muted">{}</span></td><td>{does}</td><td>{}</td><td class="num">{}%</td><td>{}</td><td>{action}</td></tr>"#,
                     esc(&d.name),
                     esc(&d.platform),
                     d.last_seen.map_or("never".to_string(), |s| ago(t, s)),
-                    d.uptime_pct
+                    d.uptime_pct,
+                    esc(&serving(d))
                 )
                 .unwrap();
             }

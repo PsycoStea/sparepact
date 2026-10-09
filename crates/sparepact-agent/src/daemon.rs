@@ -15,7 +15,7 @@ use std::{
 
 use anyhow::Result;
 use sparepact_protocol::{
-    ChallengeAnswer, ChallengeResult, CheckinRequest, CheckinResponse, PieceAddr, ReconcileResponse, RepairJob,
+    ChallengeAnswer, ChallengeResult, CheckinRequest, CheckinResponse, LimitsNow, PieceAddr, ReconcileResponse, RepairJob,
     reconcile_pages,
 };
 use tokio::runtime::Handle;
@@ -142,6 +142,8 @@ pub async fn run(state: &State, opts: RunOptions) -> Result<()> {
                 Err(e) => warn!("reconcile failed: {e:#}"),
             }
         }
+        let rate = crate::limits::now_rate();
+        let transfers = crate::transfers::take(&state.dir);
         let req = CheckinRequest {
             offered_bytes: store.offered(),
             free_bytes: store.free(),
@@ -149,6 +151,8 @@ pub async fn run(state: &State, opts: RunOptions) -> Result<()> {
             deleted: acks.clone(),
             client_version: env!("CARGO_PKG_VERSION").to_string(),
             peer_repair: duty,
+            limits: Some(LimitsNow { up_kbps: rate.up_kbps, down_kbps: rate.down_kbps }),
+            transfers,
         };
         let wait = match coord.send::<_, CheckinResponse>("POST", "/v0/checkin", Some(&req)).await {
             Ok(r) => {
@@ -247,6 +251,7 @@ pub async fn run(state: &State, opts: RunOptions) -> Result<()> {
             }
             Err(e) => {
                 warn!("check-in failed: {e:#}");
+                crate::transfers::put_back(&state.dir, req.transfers);
                 opts.checkin_secs.unwrap_or(60).min(60)
             }
         };

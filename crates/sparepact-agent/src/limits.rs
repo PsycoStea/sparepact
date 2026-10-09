@@ -479,10 +479,15 @@ pub fn apply(limits: &Limits, donating: bool) {
 }
 
 fn refresh() {
-    let current = CURRENT.lock().unwrap().clone();
-    let r = current.map_or(Rate::default(), |(l, d)| with_floor(l.at(Local::now().naive_local()), d));
+    let r = now_rate();
     UP.set_kbps(r.up_kbps);
     DOWN.set_kbps(r.down_kbps);
+}
+
+/// The limits that apply in this process now (the floor included).
+pub fn now_rate() -> Rate {
+    let current = CURRENT.lock().unwrap().clone();
+    current.map_or(Rate::default(), |(l, d)| with_floor(l.at(Local::now().naive_local()), d))
 }
 
 /// Keeps this process's limiter on the device's limits: re-reads them from

@@ -185,7 +185,51 @@ pub struct DeviceSummary {
     /// Set while the device is leaving properly (moving its pieces away).
     #[serde(default)]
     pub leaving_since: Option<i64>,
+    /// Its bandwidth limits right now, as it last reported them (none: an
+    /// older agent that doesn't say).
+    #[serde(default)]
+    pub limits: Option<LimitsNow>,
+    /// How fast it typically serves pieces, as measured by other accounts'
+    /// devices fetching them (kbps; none: not measured yet).
+    #[serde(default)]
+    pub serve_kbps: Option<u32>,
 }
+
+/// A device's bandwidth limits right now (docs/research/bandwidth-limits.md),
+/// in kbps; none: unlimited.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LimitsNow {
+    pub up_kbps: Option<u32>,
+    pub down_kbps: Option<u32>,
+}
+
+/// Piece transfers this device started with one other device, summed over an
+/// hour, measured on this side (bandwidth-limits.md §5). Only transfers this
+/// device's own limits didn't slow are reported.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TransferReport {
+    /// The other device.
+    pub device_id: String,
+    /// `fetch`: it served pieces to this device; `store`: it received them.
+    pub kind: String,
+    /// The hour (Unix seconds / 3600) the transfers ended in.
+    pub hour: i64,
+    pub transfers: u32,
+    pub bytes: u64,
+    pub ms: u64,
+    /// Of `transfers`, how many went through a relay.
+    pub relayed: u32,
+    /// Sum over the transfers of how many were going at once when each started.
+    pub concurrent: u64,
+}
+
+pub mod transfer_kind {
+    pub const FETCH: &str = "fetch";
+    pub const STORE: &str = "store";
+}
+
+/// At most this many transfer reports per check-in.
+pub const MAX_TRANSFER_REPORTS: usize = 200;
 
 /// How other devices reach this one over iroh.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -218,6 +262,12 @@ pub struct CheckinRequest {
     /// nothing and so never get peer jobs.
     #[serde(default)]
     pub peer_repair: bool,
+    /// The bandwidth limits that apply on this device now (older agents: none).
+    #[serde(default)]
+    pub limits: Option<LimitsNow>,
+    /// Measured piece transfers since the last check-in.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transfers: Vec<TransferReport>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

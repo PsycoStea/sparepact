@@ -400,14 +400,15 @@ async fn real_main() -> Result<()> {
             let list: DeviceList = coordinator(&state)?.get("/v0/devices").await?;
             for d in &list.devices {
                 println!(
-                    "  {} {:<20} {:<8} backup={} donate={} uptime={}% last_seen={}",
+                    "  {} {:<20} {:<8} backup={} donate={} uptime={}% last_seen={}{}",
                     &d.device_id[..8],
                     d.name,
                     d.platform,
                     d.can_backup,
                     d.can_donate,
                     d.uptime_pct,
-                    d.last_seen.map_or("never".into(), |t| format!("{}s ago", now() - t))
+                    d.last_seen.map_or("never".into(), |t| format!("{}s ago", now() - t)),
+                    d.serve_kbps.map_or(String::new(), |k| format!(" serves={}", limits::mbps(Some(k))))
                 );
             }
             for line in autobackup::describe(&state, now()) {
@@ -727,6 +728,8 @@ async fn real_main() -> Result<()> {
             );
         }
     }
+    // Measured transfers wait for the service's next check-in.
+    sparepact_agent::transfers::save(&dir);
     Ok(())
 }
 
