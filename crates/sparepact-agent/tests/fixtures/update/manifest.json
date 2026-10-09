@@ -1,0 +1,7 @@
+{
+  "version": "0.2.1",
+  "published_at": 1760000000,
+  "files": {
+    "x86_64-linux": { "name": "sparepact-agent-0.2.1-x86_64-linux", "size": 1234, "blake3": "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262" }
+  }
+}

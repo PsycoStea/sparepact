@@ -64,6 +64,10 @@ pub struct Config {
     /// Bandwidth limits and their schedule (none: unlimited).
     #[serde(default, skip_serializing_if = "crate::limits::Limits::is_default")]
     pub limits: crate::limits::Limits,
+    /// Install new versions automatically (default) or only say they exist
+    /// (docs/research/packaging.md).
+    #[serde(default, skip_serializing_if = "crate::update::Mode::is_default")]
+    pub updates: crate::update::Mode,
 }
 
 fn yes() -> bool {
@@ -272,6 +276,7 @@ mod tests {
             folders: Vec::new(),
             backup_interval_secs: None,
             limits: Default::default(),
+            updates: Default::default(),
         }
     }
 

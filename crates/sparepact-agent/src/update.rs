@@ -1,0 +1,761 @@
+//! Updates (docs/research/packaging.md): the service checks the coordinator's
+//! `/download/manifest.json` once a day, verifies its minisign signature
+//! against the release keys built in here, and, when it can write to its own
+//! binary, installs a newer version itself:
+//!
+//! 1. download the file for this computer beside the running binary, check
+//!    its size and BLAKE3, and run it with `--version`;
+//! 2. stop the work, keep the running binary as `.prev`, rename the new one
+//!    into place (never written over in place: macOS kills a binary whose
+//!    file changed under it), restart;
+//! 3. the new version is confirmed by its first good check-in. If it keeps
+//!    failing to start, or can't check in while the coordinator is up, the
+//!    `.prev` binary is put back and that version is skipped.
+//!
+//! Never to the same or an older version: an old manifest stays validly
+//! signed. Where the binary isn't writable (`.deb`, lab donors) or
+//! `SPAREPACT_UPDATES=notify` (Docker), it only tells.
+//!
+//! ```text
+//! update.json   last check, latest version, an update waiting for its
+//!               first check-in, the last update or undo
+//! ```
+
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    sync::{LazyLock, Mutex, OnceLock},
+    time::Duration,
+};
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use tracing::{info, warn};
+
+/// This build's version (`SPAREPACT_BUILD_VERSION` at build time overrides
+/// Cargo's, for lab builds).
+pub const VERSION: &str = match option_env!("SPAREPACT_BUILD_VERSION") {
+    Some(v) => v,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
+/// minisign public keys whose signatures are accepted (a new key ships in a
+/// release signed by an old one).
+pub const RELEASE_KEYS: &[&str] = &["RWQ1I6O5X/M9dTq316/1jWrkagKa31VWQ4GLeMSVqyLzVESu0rdbEJ5N"];
+
+/// Starts of a new version without a good check-in before it's undone.
+const MAX_STARTS: u32 = 3;
+/// A new version that runs but can't check in this long, while the
+/// coordinator answers, is undone.
+const CONFIRM_WITHIN_SECS: i64 = 15 * 60;
+/// Largest download accepted (the agent is ~35 MB).
+const MAX_SIZE: u64 = 200 << 20;
+
+/// This computer, as the manifest names it: `x86_64-linux`, `aarch64-macos`,
+/// `x86_64-windows`.
+pub fn platform() -> String {
+    format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS)
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    /// Install new versions automatically (where the binary is writable).
+    #[default]
+    Auto,
+    /// Only say a new version is available.
+    Notify,
+}
+
+impl Mode {
+    pub fn is_default(&self) -> bool {
+        *self == Mode::Auto
+    }
+}
+
+/// What `/download/manifest.json` holds.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Manifest {
+    pub version: String,
+    #[serde(default)]
+    pub published_at: i64,
+    /// Per platform (see `platform()`).
+    pub files: BTreeMap<String, FileEntry>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FileEntry {
+    /// File name under `/download/`.
+    pub name: String,
+    pub size: u64,
+    /// BLAKE3 of the file, hex.
+    pub blake3: String,
+}
+
+/// `a.b.c` as numbers; anything else is refused.
+pub fn parse_version(v: &str) -> Option<(u64, u64, u64)> {
+    let mut it = v.trim().split('.').map(|p| p.parse::<u64>().ok());
+    let r = (it.next()??, it.next()??, it.next()??);
+    it.next().is_none().then_some(r)
+}
+
+/// True when `a` is a newer version than `b` (false if either is malformed).
+pub fn newer(a: &str, b: &str) -> bool {
+    matches!((parse_version(a), parse_version(b)), (Some(x), Some(y)) if x > y)
+}
+
+/// Checks the manifest against `keys`; only then reads it.
+pub fn verify_manifest(json: &[u8], sig: &str, keys: &[&str]) -> Result<Manifest> {
+    let sig = minisign_verify::Signature::decode(sig).context("the update's signature is malformed")?;
+    let ok = keys.iter().any(|k| {
+        minisign_verify::PublicKey::from_base64(k).is_ok_and(|pk| pk.verify(json, &sig, false).is_ok())
+    });
+    if !ok {
+        bail!("the update isn't signed with Sparepact's release key: ignored");
+    }
+    let m: Manifest = serde_json::from_slice(json).context("reading the update manifest")?;
+    if parse_version(&m.version).is_none() {
+        bail!("the update manifest has a malformed version {:?}", m.version);
+    }
+    Ok(m)
+}
+
+/// What to do about a verified manifest.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Decision {
+    UpToDate,
+    /// A version that was undone here before.
+    Skipped,
+    /// Newer, but not built for this computer.
+    NoBuild,
+    Install(FileEntry),
+}
+
+pub fn decide(m: &Manifest, current: &str, skip: Option<&str>, platform: &str) -> Decision {
+    if !newer(&m.version, current) {
+        return Decision::UpToDate;
+    }
+    if skip == Some(m.version.as_str()) {
+        return Decision::Skipped;
+    }
+    match m.files.get(platform) {
+        Some(f) => Decision::Install(f.clone()),
+        None => Decision::NoBuild,
+    }
+}
+
+// ------------------------------------------------------------------ status
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Done {
+    pub from: String,
+    pub to: String,
+    pub at: i64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Pending {
+    pub from: String,
+    pub to: String,
+    pub at: i64,
+    /// Starts of `to` so far.
+    pub starts: u32,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Status {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// The coordinator's minimum version, as of the last check-in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending: Option<Pending>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last: Option<Done>,
+    /// The last update that was undone; its version is skipped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undone: Option<Done>,
+}
+
+static STATUS_LOCK: Mutex<()> = Mutex::new(());
+
+impl Status {
+    pub fn load(dir: &Path) -> Status {
+        fs::read(dir.join("update.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+
+    /// Read-modify-write under one lock (the check-in loop and the updater
+    /// both write).
+    pub fn change<T>(dir: &Path, f: impl FnOnce(&mut Status) -> T) -> T {
+        let _g = STATUS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = Status::load(dir);
+        let r = f(&mut s);
+        let tmp = dir.join(format!("update.json.{}.tmp", std::process::id()));
+        let saved = serde_json::to_vec_pretty(&s)
+            .map_err(anyhow::Error::from)
+            .and_then(|b| Ok(fs::write(&tmp, b)?))
+            .and_then(|()| Ok(fs::rename(&tmp, dir.join("update.json"))?));
+        if let Err(e) = saved {
+            let _ = fs::remove_file(&tmp);
+            warn!("saving update.json: {e:#}");
+        }
+        r
+    }
+}
+
+/// How updates work on this device: off, notify, or auto.
+pub fn effective_mode(cfg: &Mode) -> Option<Mode> {
+    match std::env::var("SPAREPACT_UPDATES").ok().as_deref() {
+        Some("off") => None,
+        Some("notify") => Some(Mode::Notify),
+        _ if cfg == &Mode::Auto && exe().is_some_and(|e| can_replace(&e)) => Some(Mode::Auto),
+        _ => Some(Mode::Notify),
+    }
+}
+
+/// Plain-words lines for `status` and the app (`!` marks a warning).
+pub fn describe(dir: &Path, cfg: &Mode, base: &str, now: i64) -> Vec<String> {
+    let s = Status::load(dir);
+    let mode = effective_mode(cfg);
+    let mut out = Vec::new();
+    let how = match &mode {
+        None => "updates are off here".to_string(),
+        Some(Mode::Auto) => "updates install themselves".to_string(),
+        Some(Mode::Notify) => "updates are announced only".to_string(),
+    };
+    let checked = s.checked_at.map_or("not checked yet".to_string(), |t| format!("checked {}", ago(now - t)));
+    match s.latest.as_deref() {
+        Some(l) if newer(l, VERSION) && s.undone.as_ref().is_some_and(|u| u.from == l) => {
+            out.push(format!("version {VERSION} · {l} didn't start properly here and was undone · {how}"))
+        }
+        Some(l) if newer(l, VERSION) => {
+            let what = match &mode {
+                Some(Mode::Auto) => "it installs itself shortly".to_string(),
+                _ => format!("get it from {}/download", base.trim_end_matches('/')),
+            };
+            out.push(format!("version {VERSION} · {l} is available: {what}"));
+        }
+        _ => out.push(format!("version {VERSION} · up to date ({checked}) · {how}")),
+    }
+    if let Some(m) = s.min_version.as_deref()
+        && newer(m, VERSION)
+    {
+        out.push(format!("! this version is older than the network's minimum ({m}): please update"));
+    }
+    if let Some(e) = &s.error {
+        out.push(format!("! couldn't check for updates: {e}"));
+    }
+    if let Some(d) = &s.last
+        && d.to == VERSION
+        && now - d.at < 7 * 86400
+    {
+        out.push(format!("updated from {} {}", d.from, ago(now - d.at)));
+    }
+    if let Some(d) = &s.undone
+        && now - d.at < 7 * 86400
+    {
+        out.push(format!("! version {} was undone {}: it didn't start properly", d.from, ago(now - d.at)));
+    }
+    out
+}
+
+fn ago(secs: i64) -> String {
+    match secs.max(0) {
+        s if s < 120 => "just now".into(),
+        s if s < 7200 => format!("{} min ago", s / 60),
+        s if s < 2 * 86400 => format!("{} h ago", s / 3600),
+        s => format!("{} days ago", s / 86400),
+    }
+}
+
+// --------------------------------------------------------------- binaries
+
+static EXE: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+/// Remembers where the running binary is, before anything can rename it.
+pub fn remember_exe() {
+    EXE.get_or_init(|| std::env::current_exe().and_then(|p| p.canonicalize()).ok());
+}
+
+pub fn exe() -> Option<PathBuf> {
+    EXE.get_or_init(|| std::env::current_exe().and_then(|p| p.canonicalize()).ok()).clone()
+}
+
+fn prev_path(exe: &Path) -> PathBuf {
+    let name = exe.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    match name.strip_suffix(".exe") {
+        Some(stem) => exe.with_file_name(format!("{stem}.prev.exe")),
+        None => exe.with_file_name(format!("{name}.prev")),
+    }
+}
+
+/// True if this user can replace `exe` (its folder is writable).
+pub fn can_replace(exe: &Path) -> bool {
+    let Some(dir) = exe.parent() else { return false };
+    let probe = dir.join(format!(".sparepact-write-test-{}", std::process::id()));
+    let ok = fs::File::create(&probe).is_ok();
+    let _ = fs::remove_file(&probe);
+    ok
+}
+
+/// A verified new binary beside the running one, waiting to be swapped in.
+#[derive(Debug, Clone)]
+pub struct Staged {
+    pub path: PathBuf,
+    pub version: String,
+}
+
+/// Checks a downloaded binary: size, hash, and that it runs and answers
+/// `--version` with the manifest's version.
+fn check_staged(path: &Path, entry: &FileEntry, version: &str) -> Result<()> {
+    let bytes = fs::read(path)?;
+    if bytes.len() as u64 != entry.size {
+        bail!("the download is {} bytes, the manifest says {}", bytes.len(), entry.size);
+    }
+    let h = blake3::hash(&bytes).to_hex().to_string();
+    if !h.eq_ignore_ascii_case(&entry.blake3) {
+        bail!("the download doesn't match the manifest's fingerprint");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+    }
+    let out = std::process::Command::new(path).arg("--version").output().context("running the new version")?;
+    let said = String::from_utf8_lossy(&out.stdout);
+    if !out.status.success() || said.split_whitespace().nth(1) != Some(version) {
+        bail!("the new binary says {:?}, expected version {version}", said.trim());
+    }
+    Ok(())
+}
+
+/// The temporary name a download gets, beside the running binary.
+fn staging_path(exe: &Path, version: &str) -> PathBuf {
+    let ext = if exe.extension().is_some_and(|e| e == "exe") { ".exe" } else { "" };
+    exe.with_file_name(format!(".sparepact-agent-{version}.download{ext}"))
+}
+
+/// Swaps `staged` in for `exe`, keeping the old binary as `.prev`.
+pub fn swap(exe: &Path, staged: &Staged) -> Result<()> {
+    let prev = prev_path(exe);
+    let _ = fs::remove_file(&prev);
+    #[cfg(unix)]
+    {
+        // The running path stays valid throughout: link the old one aside,
+        // then one rename puts the new one in place.
+        if fs::hard_link(exe, &prev).is_err() {
+            fs::copy(exe, &prev).context("keeping the old version")?;
+        }
+        fs::rename(&staged.path, exe).context("putting the new version in place")?;
+    }
+    #[cfg(windows)]
+    {
+        // A running .exe can be renamed but not replaced.
+        fs::rename(exe, &prev).context("moving the running version aside")?;
+        if let Err(e) = fs::rename(&staged.path, exe) {
+            let _ = fs::rename(&prev, exe);
+            return Err(e).context("putting the new version in place");
+        }
+    }
+    Ok(())
+}
+
+/// Puts `.prev` back in place of `exe`.
+fn undo_swap(exe: &Path) -> Result<()> {
+    let prev = prev_path(exe);
+    if !prev.exists() {
+        bail!("no previous version to go back to ({})", prev.display());
+    }
+    // Copied, not moved: .prev stays in case going back is needed by hand.
+    #[cfg(unix)]
+    {
+        let back = exe.with_file_name(".sparepact-agent.undo");
+        fs::copy(&prev, &back)?;
+        fs::rename(&back, exe)?;
+    }
+    #[cfg(windows)]
+    {
+        // The failed version may still be running: move it aside first.
+        let aside = exe.with_extension("bad.exe");
+        let _ = fs::remove_file(&aside);
+        fs::rename(exe, &aside)?;
+        fs::copy(&prev, exe)?;
+    }
+    Ok(())
+}
+
+/// Restarts into the binary now at the running binary's path, with the same
+/// arguments. Unix replaces this process (same PID: the service manager
+/// doesn't notice); Windows starts the new one and exits, since a scheduled
+/// task doesn't restart a program that exits.
+pub fn restart() -> Result<()> {
+    let exe = exe().context("can't tell where this program is")?;
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let e = std::process::Command::new(&exe).args(&args).exec();
+        Err(e).context("restarting")
+    }
+    #[cfg(windows)]
+    {
+        // The new process waits for this one to let go of the app's port.
+        std::process::Command::new(&exe).args(&args).env("SPAREPACT_RESTARTED", "1").spawn().context("restarting")?;
+        std::process::exit(0)
+    }
+}
+
+/// At the start of `run`: counts starts of a new version, and puts the old
+/// one back after too many.
+pub fn on_start(dir: &Path) -> Result<()> {
+    if std::env::var_os("SPAREPACT_RESTARTED").is_some() {
+        std::thread::sleep(Duration::from_secs(3));
+    }
+    let undo = Status::change(dir, |s| match &mut s.pending {
+        Some(p) if p.to == VERSION => {
+            p.starts += 1;
+            p.starts > MAX_STARTS
+        }
+        Some(_) => {
+            // Running something else (put back by hand): nothing to confirm.
+            s.pending = None;
+            false
+        }
+        None => false,
+    });
+    if undo {
+        undo_update(dir, "it kept failing to start")?;
+    }
+    Ok(())
+}
+
+/// The first good check-in confirms a new version; also records the
+/// coordinator's minimum. Returns true if this version is below it.
+pub fn after_checkin(dir: &Path, min: Option<&str>, now: i64) -> bool {
+    Status::change(dir, |s| {
+        if let Some(p) = s.pending.take_if(|p| p.to == VERSION) {
+            info!(from = %p.from, to = %p.to, "the new version checked in: update confirmed");
+            s.last = Some(Done { from: p.from, to: p.to, at: now });
+        }
+        s.min_version = min.map(str::to_string);
+        min.is_some_and(|m| newer(m, VERSION))
+    })
+}
+
+fn undo_update(dir: &Path, why: &str) -> Result<()> {
+    let exe = exe().context("can't tell where this program is")?;
+    warn!(version = VERSION, "undoing the update: {why}");
+    undo_swap(&exe)?;
+    Status::change(dir, |s| {
+        let p = s.pending.take();
+        s.undone = Some(Done {
+            from: VERSION.to_string(),
+            to: p.map(|p| p.from).unwrap_or_default(),
+            at: now_secs(),
+        });
+    });
+    restart()
+}
+
+// ------------------------------------------------------------------- check
+
+/// Nudged when the coordinator's minimum is newer than this version.
+pub static NUDGE: LazyLock<tokio::sync::Notify> = LazyLock::new(tokio::sync::Notify::new);
+
+fn http() -> reqwest::Client {
+    crate::coord::Coordinator::install_tls();
+    reqwest::Client::builder().timeout(Duration::from_secs(600)).build().unwrap_or_default()
+}
+
+/// Fetches and verifies the manifest. `None`: none published yet.
+pub async fn fetch_manifest(base: &str, keys: &[&str]) -> Result<Option<Manifest>> {
+    let base = base.trim_end_matches('/');
+    let get = |path: &'static str| {
+        let url = format!("{base}/download/{path}");
+        async move {
+            let r = http()
+                .get(&url)
+                .header("cache-control", "no-cache")
+                .send()
+                .await
+                .with_context(|| format!("contacting {base}"))?;
+            match r.status().as_u16() {
+                200 => Ok(Some(r.bytes().await?.to_vec())),
+                404 => Ok(None),
+                s => bail!("{url}: HTTP {s}"),
+            }
+        }
+    };
+    let (Some(json), Some(sig)) = (get("manifest.json").await?, get("manifest.json.minisig").await?) else {
+        return Ok(None);
+    };
+    // A manifest and signature from different releases (one cached, one
+    // fresh) fail here; the next check tries again.
+    verify_manifest(&json, &String::from_utf8_lossy(&sig), keys).map(Some)
+}
+
+/// Streams `entry` into `dest`, stopping at its size.
+async fn download(base: &str, entry: &FileEntry, dest: &Path) -> Result<()> {
+    if entry.size > MAX_SIZE {
+        bail!("the update is too large ({} bytes)", entry.size);
+    }
+    let url = format!("{}/download/{}", base.trim_end_matches('/'), entry.name);
+    let mut r = http().get(&url).send().await.with_context(|| format!("downloading {url}"))?;
+    if !r.status().is_success() {
+        bail!("{url}: HTTP {}", r.status().as_u16());
+    }
+    let mut f = fs::File::create(dest)?;
+    let mut n = 0u64;
+    while let Some(chunk) = r.chunk().await? {
+        n += chunk.len() as u64;
+        if n > entry.size {
+            bail!("the download is larger than the manifest says");
+        }
+        f.write_all(&chunk)?;
+    }
+    f.sync_all()?;
+    Ok(())
+}
+
+/// One check: records what's available and, in auto mode, stages it.
+pub async fn check(dir: &Path, base: &str, cfg: &Mode, now: i64) -> Option<Staged> {
+    let mode = effective_mode(cfg)?;
+    let r = check_inner(dir, base, &mode).await;
+    Status::change(dir, |s| {
+        s.checked_at = Some(now);
+        match &r {
+            Ok((latest, _)) => {
+                s.latest = latest.clone();
+                s.error = None;
+            }
+            Err(e) => s.error = Some(format!("{e:#}")),
+        }
+    });
+    match r {
+        Ok((_, staged)) => staged,
+        Err(e) => {
+            warn!("update check: {e:#}");
+            None
+        }
+    }
+}
+
+async fn check_inner(dir: &Path, base: &str, mode: &Mode) -> Result<(Option<String>, Option<Staged>)> {
+    let Some(m) = fetch_manifest(base, RELEASE_KEYS).await? else {
+        return Ok((None, None));
+    };
+    let skip = Status::load(dir).undone.map(|d| d.from);
+    let entry = match decide(&m, VERSION, skip.as_deref(), &platform()) {
+        Decision::Install(e) if *mode == Mode::Auto => e,
+        Decision::NoBuild => {
+            info!(latest = %m.version, platform = %platform(), "a newer version exists, but not for this computer yet");
+            return Ok((Some(m.version), None));
+        }
+        _ => return Ok((Some(m.version), None)),
+    };
+    let exe = exe().context("can't tell where this program is")?;
+    let path = staging_path(&exe, &m.version);
+    info!(version = %m.version, size = entry.size, "downloading the new version");
+    let staged = async {
+        download(base, &entry, &path).await?;
+        check_staged(&path, &entry, &m.version)?;
+        anyhow::Ok(Staged { path: path.clone(), version: m.version.clone() })
+    }
+    .await;
+    if staged.is_err() {
+        let _ = fs::remove_file(&path);
+    }
+    Ok((Some(m.version), Some(staged?)))
+}
+
+/// Swaps in a staged version (the work is stopped) and restarts into it.
+/// Returns only on failure, with the old version still in place.
+pub fn install(dir: &Path, staged: Staged) -> Result<()> {
+    let exe = exe().context("can't tell where this program is")?;
+    if let Err(e) = swap(&exe, &staged) {
+        let _ = fs::remove_file(&staged.path);
+        return Err(e);
+    }
+    Status::change(dir, |s| {
+        s.pending = Some(Pending { from: VERSION.to_string(), to: staged.version.clone(), at: now_secs(), starts: 0 })
+    });
+    info!(from = VERSION, to = %staged.version, "updated: restarting into the new version");
+    restart()
+}
+
+/// The service's updater: checks a few minutes after start, then daily (or
+/// when nudged), and hands a staged version to the service loop. Also undoes
+/// a new version that can't check in while the coordinator is reachable.
+pub async fn run_loop(dir: PathBuf, tx: tokio::sync::mpsc::Sender<crate::service::Request>) {
+    let every: u64 = std::env::var("SPAREPACT_UPDATE_CHECK_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(86400);
+    // Spread checks out so releases don't arrive everywhere at once.
+    let first = if every < 86400 { every } else { 120 + jitter() % 600 };
+    let mut next = tokio::time::Instant::now() + Duration::from_secs(first);
+    loop {
+        let wake = if Status::load(&dir).pending.is_some() { Duration::from_secs(60) } else { Duration::from_secs(3600) };
+        tokio::select! {
+            _ = tokio::time::sleep(wake.min(next.saturating_duration_since(tokio::time::Instant::now()))) => {}
+            // Below the minimum: every check-in nudges, at most hourly checks.
+            _ = NUDGE.notified() => {
+                if Status::load(&dir).checked_at.is_none_or(|t| now_secs() - t >= 3600) {
+                    next = tokio::time::Instant::now();
+                }
+            }
+        }
+        let Ok(state) = crate::state::State::load(&dir) else { continue };
+        let base = state.config.coordinator.clone();
+        if let Some(p) = Status::load(&dir).pending
+            && p.to == VERSION
+            && now_secs() - p.at > CONFIRM_WITHIN_SECS
+            && coordinator_up(&base).await
+        {
+            if let Err(e) = undo_update(&dir, "it couldn't check in") {
+                warn!("{e:#}");
+            }
+            continue;
+        }
+        if tokio::time::Instant::now() < next {
+            continue;
+        }
+        next = tokio::time::Instant::now() + Duration::from_secs(every);
+        if let Some(staged) = check(&dir, &base, &state.config.updates, now_secs()).await {
+            if tx.send(crate::service::Request::Update(staged)).await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+async fn coordinator_up(base: &str) -> bool {
+    http()
+        .get(format!("{}/v0/health", base.trim_end_matches('/')))
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await
+        .is_ok_and(|r| r.status().is_success())
+}
+
+/// Good enough to spread start times: the clock's nanoseconds and the PID.
+fn jitter() -> u64 {
+    let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+    u64::from(n ^ std::process::id().rotate_left(16))
+}
+
+fn now_secs() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Signed with a throwaway test key (`minisign -G -W`), not a release key.
+    const TEST_KEY: &str = include_str!("../tests/fixtures/update/test.pub");
+    const MANIFEST: &[u8] = include_bytes!("../tests/fixtures/update/manifest.json");
+    const SIG: &str = include_str!("../tests/fixtures/update/manifest.json.minisig");
+
+    fn test_key() -> &'static str {
+        TEST_KEY.lines().last().unwrap().trim()
+    }
+
+    #[test]
+    fn versions() {
+        assert_eq!(parse_version("0.2.1"), Some((0, 2, 1)));
+        assert_eq!(parse_version("0.2"), None);
+        assert_eq!(parse_version("0.2.1.4"), None);
+        assert_eq!(parse_version("0.2.x"), None);
+        assert!(newer("0.10.0", "0.9.9"));
+        assert!(newer("1.0.0", "0.99.99"));
+        assert!(!newer("0.2.0", "0.2.0"));
+        assert!(!newer("0.1.9", "0.2.0"));
+        assert!(!newer("junk", "0.1.0"));
+    }
+
+    #[test]
+    fn signed_manifest_is_read() {
+        let m = verify_manifest(MANIFEST, SIG, &[test_key()]).unwrap();
+        assert_eq!(m.version, "0.2.1");
+        assert!(m.files.contains_key("x86_64-linux"));
+    }
+
+    #[test]
+    fn tampered_manifest_is_refused() {
+        let mut t = MANIFEST.to_vec();
+        let at = t.iter().position(|&b| b == b'1').unwrap();
+        t[at] = b'9';
+        let e = verify_manifest(&t, SIG, &[test_key()]).unwrap_err();
+        assert!(format!("{e:#}").contains("release key"), "{e:#}");
+    }
+
+    #[test]
+    fn other_keys_are_refused() {
+        let e = verify_manifest(MANIFEST, SIG, RELEASE_KEYS).unwrap_err();
+        assert!(format!("{e:#}").contains("release key"), "{e:#}");
+        assert!(verify_manifest(MANIFEST, "not a signature", &[test_key()]).is_err());
+    }
+
+    #[test]
+    fn decisions() {
+        let m = verify_manifest(MANIFEST, SIG, &[test_key()]).unwrap();
+        assert_eq!(decide(&m, "0.2.1", None, "x86_64-linux"), Decision::UpToDate);
+        // A replayed older manifest never downgrades.
+        assert_eq!(decide(&m, "0.3.0", None, "x86_64-linux"), Decision::UpToDate);
+        assert_eq!(decide(&m, "0.2.0", Some("0.2.1"), "x86_64-linux"), Decision::Skipped);
+        assert_eq!(decide(&m, "0.2.0", None, "riscv64-linux"), Decision::NoBuild);
+        assert!(matches!(decide(&m, "0.2.0", Some("0.2.0"), "x86_64-linux"), Decision::Install(f) if f.size > 0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage_swap_and_undo() {
+        let d = tempfile::tempdir().unwrap();
+        let exe = d.path().join("sparepact-agent");
+        fs::write(&exe, "#!/bin/sh\necho sparepact-agent 0.2.0\n").unwrap();
+        let new = b"#!/bin/sh\necho sparepact-agent 0.2.1\n".to_vec();
+        let entry = FileEntry { name: "x".into(), size: new.len() as u64, blake3: blake3::hash(&new).to_hex().to_string() };
+        let path = staging_path(&exe, "0.2.1");
+        fs::write(&path, &new).unwrap();
+        // The wrong version is refused even with the right hash.
+        assert!(check_staged(&path, &entry, "0.2.2").is_err());
+        check_staged(&path, &entry, "0.2.1").unwrap();
+        let bad = FileEntry { blake3: "00".repeat(32), ..entry.clone() };
+        assert!(check_staged(&path, &bad, "0.2.1").is_err());
+
+        swap(&exe, &Staged { path: path.clone(), version: "0.2.1".into() }).unwrap();
+        assert_eq!(fs::read(&exe).unwrap(), new);
+        assert!(fs::read_to_string(prev_path(&exe)).unwrap().contains("0.2.0"));
+        assert!(!path.exists());
+
+        undo_swap(&exe).unwrap();
+        assert!(fs::read_to_string(&exe).unwrap().contains("0.2.0"));
+        assert!(prev_path(&exe).exists());
+    }
+
+    #[test]
+    fn prev_names() {
+        assert_eq!(prev_path(Path::new("/a/sparepact-agent")), Path::new("/a/sparepact-agent.prev"));
+        assert_eq!(prev_path(Path::new("C:/a/sparepact-agent.exe")), Path::new("C:/a/sparepact-agent.prev.exe"));
+    }
+
+    #[test]
+    fn status_lines() {
+        let d = tempfile::tempdir().unwrap();
+        Status::change(d.path(), |s| {
+            s.checked_at = Some(1000);
+            s.latest = Some("99.0.0".into());
+            s.min_version = Some("98.0.0".into());
+        });
+        let lines = describe(d.path(), &Mode::Notify, "https://c.example/", 1060);
+        assert!(lines[0].contains("99.0.0 is available: get it from https://c.example/download"), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("! this version is older")), "{lines:?}");
+        assert!(after_checkin(d.path(), Some("98.0.0"), 2000));
+        assert!(!after_checkin(d.path(), None, 2000));
+    }
+}

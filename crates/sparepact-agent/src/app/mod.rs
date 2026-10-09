@@ -179,6 +179,7 @@ fn router(ctx: Ctx) -> Router {
         .route("/devices/remove", post(pages::device_remove))
         .route("/pending/cancel", post(pages::pending_cancel))
         .route("/kit", post(pages::new_kit))
+        .route("/updates", post(pages::updates))
         .route("/setup", get(pages::setup))
         .route("/setup/create", post(pages::setup_create))
         .route("/setup/join", post(pages::setup_join))

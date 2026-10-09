@@ -22,6 +22,7 @@ pub mod setup;
 pub mod standing;
 pub mod state;
 pub mod transfers;
+pub mod update;
 
 use anyhow::{Result, anyhow, bail};
 use iroh::{Endpoint, EndpointAddr, PublicKey, RelayUrl, SecretKey, TransportAddr, endpoint::presets};

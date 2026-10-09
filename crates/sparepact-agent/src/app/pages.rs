@@ -183,6 +183,7 @@ pub async fn home(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
     if state.config.left_at.is_some() {
         h.push_str(r#"<div class="card warn">This device has left the network.</div>"#);
     }
+    write!(h, r#"<div class="card">{} <a href="/devices">Updates</a></div>"#, update_lines(&state, t)).unwrap();
     if !state.config.limits.is_default() {
         let now = limits::describe_now(&state.config.limits, state.config.can_donate);
         write!(h, r#"<div class="card">Speed: {}. <a href="/speed">Change</a></div>"#, esc(&now)).unwrap();
@@ -863,6 +864,47 @@ pub async fn donating_repair_duty(AxState(ctx): AxState<Ctx>, me: Me, Form(f): F
     see_other("/donating")
 }
 
+/// This version and what's available (`update::describe`), as HTML.
+fn update_lines(state: &State, t: i64) -> String {
+    let mut h = String::new();
+    for line in crate::update::describe(&state.dir, &state.config.updates, &state.config.coordinator, t) {
+        match line.strip_prefix("! ") {
+            Some(w) => write!(h, r#"<div class="warn">{}</div>"#, esc(w)).unwrap(),
+            None => write!(h, "<div>{}</div>", esc(&capital(&line))).unwrap(),
+        }
+    }
+    h
+}
+
+fn capital(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
+}
+
+#[derive(Deserialize)]
+pub struct UpdatesForm {
+    csrf: String,
+    auto: String,
+}
+
+pub async fn updates(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<UpdatesForm>) -> Response {
+    checked!(ctx, me, f.csrf);
+    let auto = f.auto == "1";
+    let r = ctx
+        .ctl
+        .apply(Box::new(move |st| {
+            st.config.updates = if auto { crate::update::Mode::Auto } else { crate::update::Mode::Notify };
+            st.save_config()?;
+            Ok(if auto { "new versions now install themselves".into() } else { "new versions are now only announced".into() })
+        }))
+        .await;
+    ctx.flash(&me, match r {
+        Ok(m) => esc(&m),
+        Err(e) => format!("Not changed: {}", esc(&format!("{e:#}"))),
+    });
+    see_other("/devices")
+}
+
 // ----------------------------------------------------------------- speed
 
 /// How fast a donating device serves pieces, as other accounts measured it,
@@ -1052,9 +1094,10 @@ pub async fn devices(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
                 };
                 write!(
                     h,
-                    r#"<tr><td>{} <span class="muted">{}</span></td><td>{does}</td><td>{}</td><td class="num">{}%</td><td>{}</td><td>{action}</td></tr>"#,
+                    r#"<tr><td>{} <span class="muted">{} {}</span></td><td>{does}</td><td>{}</td><td class="num">{}%</td><td>{}</td><td>{action}</td></tr>"#,
                     esc(&d.name),
                     esc(&d.platform),
+                    esc(&d.client_version.as_deref().map_or(String::new(), |v| format!("v{v}"))),
                     d.last_seen.map_or("never".to_string(), |s| ago(t, s)),
                     d.uptime_pct,
                     esc(&serving(d))
@@ -1072,6 +1115,17 @@ pub async fn devices(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
         h,
         r#"<h2>Add a device</h2><form class="card" method="post" action="/devices/link-code">{c}<p>Get a code to enter on the new device (valid 10 minutes). A device that backs up also needs your recovery kit.</p><button>Get a code</button></form>
 <h2>Recovery kit</h2><form class="card" method="post" action="/kit" onsubmit="return confirm('Make a new recovery kit? It replaces your old one after 24 hours.')">{c}<p>One line of text that gets you back into your account, and decrypts your backups, if every device is lost. Keep it in a password manager or on paper.</p><button class="plain">Make a new recovery kit</button></form>"#
+    )
+    .unwrap();
+    h.push_str(r#"<h2>Updates</h2><div class="card">"#);
+    h.push_str(&update_lines(&state, t));
+    let auto = state.config.updates == crate::update::Mode::Auto;
+    write!(
+        h,
+        r#"<form class="row" method="post" action="/updates">{c}New versions on this device: <b>{}</b>. <button class="plain" name="auto" value="{}">{}</button></form></div>"#,
+        if auto { "install themselves" } else { "just tell me" },
+        if auto { "0" } else { "1" },
+        if auto { "Just tell me instead" } else { "Install them automatically" },
     )
     .unwrap();
     page(&me, &state, "Devices", "/devices", &h)

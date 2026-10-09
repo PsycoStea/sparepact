@@ -157,7 +157,7 @@ pub async fn run(state: &State, opts: RunOptions) -> Result<()> {
             free_bytes: store.free(),
             dial: dial_info(&ep),
             deleted: acks.clone(),
-            client_version: env!("CARGO_PKG_VERSION").to_string(),
+            client_version: crate::update::VERSION.to_string(),
             peer_repair: duty,
             limits: Some(LimitsNow { up_kbps: rate.up_kbps, down_kbps: rate.down_kbps }),
             transfers,
@@ -173,6 +173,12 @@ pub async fn run(state: &State, opts: RunOptions) -> Result<()> {
                     }
                 }
                 info!(used = store.used(), free = store.free(), deleted = acks.len(), ip = %r.observed_ip, "checked in");
+                // Confirms a just-installed version; below the network's
+                // minimum, check for an update now.
+                if crate::update::after_checkin(&state.dir, r.min_agent_version.as_deref(), r.server_time) {
+                    warn!(minimum = r.min_agent_version.as_deref().unwrap_or(""), "this version is older than the network's minimum: checking for an update");
+                    crate::update::NUDGE.notify_one();
+                }
                 // Stars and penalties: logged when they change.
                 if let Some(st) = &r.standing {
                     *shared_standing.lock().unwrap() = Some(st.clone());

@@ -25,6 +25,9 @@ pub enum Request {
     Apply(Change, oneshot::Sender<Result<String>>),
     /// The device was just set up: start the work.
     SetupDone,
+    /// A new version is downloaded and checked: stop the work, swap it in
+    /// and restart (`update.rs`).
+    Update(crate::update::Staged),
 }
 
 /// The app's handle on the service.
@@ -61,6 +64,10 @@ pub struct ServiceOptions {
 /// Runs until Ctrl-C (or the work stops on its own).
 pub async fn run(dir: PathBuf, opts: ServiceOptions) -> Result<()> {
     let (tx, mut rx) = mpsc::channel::<Request>(8);
+    if let Err(e) = crate::update::on_start(&dir) {
+        warn!("couldn't undo the update: {e:#}");
+    }
+    tokio::spawn(crate::update::run_loop(dir.clone(), tx.clone()));
     if opts.app {
         if let Err(e) = crate::app::start(dir.clone(), ServiceCtl { tx: tx.clone() }).await {
             warn!("the app's page isn't available: {e:#}");
@@ -76,6 +83,8 @@ pub async fn run(dir: PathBuf, opts: ServiceOptions) -> Result<()> {
                         let _ = reply.send(Err(anyhow::anyhow!("this device isn't set up yet")));
                     }
                     Some(Request::SetupDone) => info!("set up: starting"),
+                    // Not set up: nothing is running, so nothing to stop.
+                    Some(Request::Update(staged)) => install_update(&dir, staged),
                     None => return Ok(()),
                 },
             }
@@ -105,8 +114,18 @@ pub async fn run(dir: PathBuf, opts: ServiceOptions) -> Result<()> {
                 let _ = reply.send(r);
             }
             Some(Request::SetupDone) => {}
+            Some(Request::Update(staged)) => install_update(&dir, staged),
             None => return Ok(()),
         }
         info!("resuming the service's work");
+    }
+}
+
+/// Returns only if the update couldn't be put in place (the old version
+/// carries on).
+fn install_update(dir: &std::path::Path, staged: crate::update::Staged) {
+    let version = staged.version.clone();
+    if let Err(e) = crate::update::install(dir, staged) {
+        warn!(version, "couldn't install the new version: {e:#}");
     }
 }

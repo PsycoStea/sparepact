@@ -193,6 +193,10 @@ pub struct DeviceSummary {
     /// devices fetching them (kbps; none: not measured yet).
     #[serde(default)]
     pub serve_kbps: Option<u32>,
+    /// The agent version it last reported (none: hasn't checked in since the
+    /// coordinator started recording it).
+    #[serde(default)]
+    pub client_version: Option<String>,
 }
 
 /// A device's bandwidth limits right now (docs/research/bandwidth-limits.md),
@@ -306,6 +310,10 @@ pub struct CheckinResponse {
     /// The account's stars and anything holding it back.
     #[serde(default)]
     pub standing: Option<Standing>,
+    /// The oldest agent version the coordinator wants (docs/research/
+    /// packaging.md). Older agents update now; not enforced yet.
+    #[serde(default)]
+    pub min_agent_version: Option<String>,
 }
 
 /// A storage check (DESIGN.md §5): prove this device still holds a piece by

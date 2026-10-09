@@ -44,7 +44,7 @@ use sparepact_protocol::{
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
-#[command(version, about = "Sparepact background service and backup tool")]
+#[command(version = sparepact_agent::update::VERSION, about = "Sparepact background service and backup tool")]
 struct Cli {
     /// State folder for this device.
     #[arg(long, global = true)]
@@ -164,6 +164,13 @@ enum Cmd {
     /// first one takes effect at once; a replacement after 24 h, so a stolen
     /// device can't quietly swap it (your other devices can cancel it).
     RecoveryKit,
+    /// Updates: shows this version and what's available, or sets whether new
+    /// versions install themselves (`auto`, the default) or are only
+    /// announced (`notify`). Restart the service to apply.
+    Updates {
+        #[arg(value_parser = ["auto", "notify"])]
+        setting: Option<String>,
+    },
     /// Every device lost: get back into the account on this new device with
     /// the recovery kit. Your other devices are removed (they're lost or
     /// stolen) unless --keep-devices, and you get a new kit.
@@ -347,6 +354,8 @@ async fn real_main() -> Result<()> {
         )
         .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
         .init();
+    // Before anything can rename the running binary (update.rs).
+    sparepact_agent::update::remember_exe();
     let cli = Cli::parse();
     let dir = cli.state.clone().unwrap_or_else(State::default_dir);
     limits::start(dir.clone());
@@ -400,10 +409,11 @@ async fn real_main() -> Result<()> {
             let list: DeviceList = coordinator(&state)?.get("/v0/devices").await?;
             for d in &list.devices {
                 println!(
-                    "  {} {:<20} {:<8} backup={} donate={} uptime={}% last_seen={}{}",
+                    "  {} {:<20} {:<8} {:<7} backup={} donate={} uptime={}% last_seen={}{}",
                     &d.device_id[..8],
                     d.name,
                     d.platform,
+                    d.client_version.as_deref().map_or("v?".to_string(), |v| format!("v{v}")),
                     d.can_backup,
                     d.can_donate,
                     d.uptime_pct,
@@ -412,6 +422,9 @@ async fn real_main() -> Result<()> {
                 );
             }
             for line in autobackup::describe(&state, now()) {
+                println!("{line}");
+            }
+            for line in sparepact_agent::update::describe(&dir, &state.config.updates, &c.coordinator, now()) {
                 println!("{line}");
             }
             // Older coordinators have no /v0/account: say nothing then.
@@ -632,6 +645,18 @@ async fn real_main() -> Result<()> {
                 println!("repair duty is now {s}; restart the Sparepact service to apply");
             } else {
                 println!("repair duty is {}", if state.config.repair_duty { "on" } else { "off" });
+            }
+        }
+        Cmd::Updates { setting } => {
+            let mut state = State::load(&dir)?;
+            if let Some(s) = setting {
+                state.config.updates =
+                    if s == "auto" { sparepact_agent::update::Mode::Auto } else { sparepact_agent::update::Mode::Notify };
+                state.save_config()?;
+                println!("updates: {s}; restart the Sparepact service to apply");
+            }
+            for line in sparepact_agent::update::describe(&dir, &state.config.updates, &state.config.coordinator, now()) {
+                println!("{line}");
             }
         }
         Cmd::RecoveryKit => {
