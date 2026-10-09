@@ -67,6 +67,9 @@ pub async fn run(dir: PathBuf, opts: ServiceOptions) -> Result<()> {
     if let Err(e) = crate::update::on_start(&dir) {
         warn!("couldn't undo the update: {e:#}");
     }
+    if crate::update::lab_break("start") {
+        anyhow::bail!("lab: this version fails to start on purpose");
+    }
     tokio::spawn(crate::update::run_loop(dir.clone(), tx.clone()));
     if opts.app {
         if let Err(e) = crate::app::start(dir.clone(), ServiceCtl { tx: tx.clone() }).await {

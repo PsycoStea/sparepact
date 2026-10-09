@@ -48,8 +48,16 @@ pub const RELEASE_KEYS: &[&str] = &["RWQ1I6O5X/M9dTq316/1jWrkagKa31VWQ4GLeMSVqyL
 /// Starts of a new version without a good check-in before it's undone.
 const MAX_STARTS: u32 = 3;
 /// A new version that runs but can't check in this long, while the
-/// coordinator answers, is undone.
-const CONFIRM_WITHIN_SECS: i64 = 15 * 60;
+/// coordinator answers, is undone (`SPAREPACT_UPDATE_CONFIRM_SECS` in the lab).
+fn confirm_within_secs() -> i64 {
+    std::env::var("SPAREPACT_UPDATE_CONFIRM_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(15 * 60)
+}
+
+/// Lab only: `SPAREPACT_LAB_BREAK=<version>:start` makes that version fail
+/// to start, `<version>:checkin` never check in, to exercise the undo.
+pub fn lab_break(stage: &str) -> bool {
+    std::env::var("SPAREPACT_LAB_BREAK").is_ok_and(|v| v == format!("{VERSION}:{stage}"))
+}
 /// Largest download accepted (the agent is ~35 MB).
 const MAX_SIZE: u64 = 200 << 20;
 
@@ -233,7 +241,7 @@ pub fn describe(dir: &Path, cfg: &Mode, base: &str, now: i64) -> Vec<String> {
     let checked = s.checked_at.map_or("not checked yet".to_string(), |t| format!("checked {}", ago(now - t)));
     match s.latest.as_deref() {
         Some(l) if newer(l, VERSION) && s.undone.as_ref().is_some_and(|u| u.from == l) => {
-            out.push(format!("version {VERSION} · {l} didn't start properly here and was undone · {how}"))
+            out.push(format!("version {VERSION} · {l} didn't work properly here and was undone · {how}"))
         }
         Some(l) if newer(l, VERSION) => {
             let what = match &mode {
@@ -261,7 +269,7 @@ pub fn describe(dir: &Path, cfg: &Mode, base: &str, now: i64) -> Vec<String> {
     if let Some(d) = &s.undone
         && now - d.at < 7 * 86400
     {
-        out.push(format!("! version {} was undone {}: it didn't start properly", d.from, ago(now - d.at)));
+        out.push(format!("! version {} was undone {}: it didn't work properly here (details in the log)", d.from, ago(now - d.at)));
     }
     out
 }
@@ -437,16 +445,25 @@ pub fn on_start(dir: &Path) -> Result<()> {
 }
 
 /// The first good check-in confirms a new version; also records the
-/// coordinator's minimum. Returns true if this version is below it.
+/// coordinator's minimum. While this version is below it, nudges the updater
+/// (which checks at most hourly) and warns once.
 pub fn after_checkin(dir: &Path, min: Option<&str>, now: i64) -> bool {
-    Status::change(dir, |s| {
+    let (below, changed) = Status::change(dir, |s| {
         if let Some(p) = s.pending.take_if(|p| p.to == VERSION) {
             info!(from = %p.from, to = %p.to, "the new version checked in: update confirmed");
             s.last = Some(Done { from: p.from, to: p.to, at: now });
         }
+        let changed = s.min_version.as_deref() != min;
         s.min_version = min.map(str::to_string);
-        min.is_some_and(|m| newer(m, VERSION))
-    })
+        (min.is_some_and(|m| newer(m, VERSION)), changed)
+    });
+    if below {
+        if changed {
+            warn!(minimum = min.unwrap_or(""), "this version is older than the network's minimum: checking for an update");
+        }
+        NUDGE.notify_one();
+    }
+    below
 }
 
 fn undo_update(dir: &Path, why: &str) -> Result<()> {
@@ -613,7 +630,7 @@ pub async fn run_loop(dir: PathBuf, tx: tokio::sync::mpsc::Sender<crate::service
         let base = state.config.coordinator.clone();
         if let Some(p) = Status::load(&dir).pending
             && p.to == VERSION
-            && now_secs() - p.at > CONFIRM_WITHIN_SECS
+            && now_secs() - p.at > confirm_within_secs()
             && coordinator_up(&base).await
         {
             if let Err(e) = undo_update(&dir, "it couldn't check in") {

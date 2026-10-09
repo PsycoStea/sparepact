@@ -162,7 +162,12 @@ pub async fn run(state: &State, opts: RunOptions) -> Result<()> {
             limits: Some(LimitsNow { up_kbps: rate.up_kbps, down_kbps: rate.down_kbps }),
             transfers,
         };
-        let wait = match coord.send::<_, CheckinResponse>("POST", "/v0/checkin", Some(&req)).await {
+        let sent = if crate::update::lab_break("checkin") {
+            Err(anyhow::anyhow!("lab: this version doesn't check in on purpose"))
+        } else {
+            coord.send::<_, CheckinResponse>("POST", "/v0/checkin", Some(&req)).await
+        };
+        let wait = match sent {
             Ok(r) => {
                 rejected = 0;
                 acks.clear();
@@ -174,11 +179,8 @@ pub async fn run(state: &State, opts: RunOptions) -> Result<()> {
                 }
                 info!(used = store.used(), free = store.free(), deleted = acks.len(), ip = %r.observed_ip, "checked in");
                 // Confirms a just-installed version; below the network's
-                // minimum, check for an update now.
-                if crate::update::after_checkin(&state.dir, r.min_agent_version.as_deref(), r.server_time) {
-                    warn!(minimum = r.min_agent_version.as_deref().unwrap_or(""), "this version is older than the network's minimum: checking for an update");
-                    crate::update::NUDGE.notify_one();
-                }
+                // minimum, checks for an update.
+                crate::update::after_checkin(&state.dir, r.min_agent_version.as_deref(), r.server_time);
                 // Stars and penalties: logged when they change.
                 if let Some(st) = &r.standing {
                     *shared_standing.lock().unwrap() = Some(st.clone());
