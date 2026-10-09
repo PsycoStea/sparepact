@@ -373,7 +373,14 @@ impl NetworkStore {
         // Fetch tickets are issued for this endpoint's identity, which donors
         // check against the connection (exposing-the-coordinator.md D).
         let fetcher = hex::encode(self.endpoint.id().as_bytes());
-        let loc: BlockLocation = self.coord.get(&format!("/v0/blocks/{block_id}?fetcher={fetcher}")).await?;
+        let loc: BlockLocation = self.coord.get(&format!("/v0/blocks/{block_id}?fetcher={fetcher}")).await.map_err(|e| {
+            // Over the download cap (download-caps.md): the coordinator's
+            // reason is the whole message.
+            match e.downcast_ref::<crate::coord::Refused>() {
+                Some(r) if r.status == 403 => anyhow!("{}", r.msg),
+                _ => e,
+            }
+        })?;
         let (data, parity): (Vec<&PieceLocation>, Vec<&PieceLocation>) =
             loc.pieces.iter().partition(|p| (p.index as usize) < DATA_SHARDS);
         let mut ok = Vec::new();

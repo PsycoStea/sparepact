@@ -2,7 +2,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use serde::{Serialize, de::DeserializeOwned};
 use sparepact_protocol::{ErrorBody, auth::DeviceKey};
 
@@ -74,7 +74,7 @@ impl Coordinator {
             let msg = serde_json::from_slice::<ErrorBody>(&resp)
                 .map(|e| e.error)
                 .unwrap_or_else(|_| String::from_utf8_lossy(&resp).into_owned());
-            bail!("coordinator: {method} {path} -> {status}: {msg}");
+            return Err(Refused { method: method.into(), path: path.into(), status, msg }.into());
         }
         Ok(resp)
     }
@@ -118,3 +118,22 @@ impl Coordinator {
         self.send::<(), R>("GET", path, None).await
     }
 }
+
+/// The coordinator answered with an error. Callers can tell a refusal
+/// meant for the user (such as the download cap) from a fault by `status`.
+#[derive(Debug)]
+pub struct Refused {
+    pub method: String,
+    pub path: String,
+    pub status: u16,
+    /// The coordinator's reason, in plain words.
+    pub msg: String,
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "coordinator: {} {} -> {}: {}", self.method, self.path, self.status, self.msg)
+    }
+}
+
+impl std::error::Error for Refused {}
