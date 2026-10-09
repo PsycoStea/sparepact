@@ -78,13 +78,17 @@ pub struct Speeds {
 pub struct Agg {
     pub bytes: u64,
     pub ms: u64,
+    /// Time this device was busy for us (see `Transfer::busy_ms`).
+    pub busy_ms: u64,
     pub pieces: u32,
     pub relayed: u32,
 }
 
 impl Agg {
+    /// The speed the device delivered: pieces sent to it at once share it.
     pub fn mbps(&self) -> f64 {
-        self.bytes as f64 * 8.0 / 1000.0 / self.ms.max(1) as f64
+        let ms = if self.busy_ms > 0 { self.busy_ms } else { self.ms };
+        self.bytes as f64 * 8.0 / 1000.0 / ms.max(1) as f64
     }
 }
 
@@ -98,12 +102,13 @@ impl Speeds {
         .or_default();
         a.bytes += t.bytes;
         a.ms += t.ms;
+        a.busy_ms += t.busy_ms;
         a.pieces += 1;
         a.relayed += u32::from(t.relayed);
     }
 
     /// One line per direction: "16 pieces up to 16 devices: typically 45
-    /// Mbps per piece, slowest a7aa7ce4 at 12 Mbps".
+    /// Mbps per device, slowest a7aa7ce4 at 12 Mbps".
     pub fn summary(&self) -> Vec<String> {
         [("up to", &self.up), ("down from", &self.down)]
             .into_iter()
@@ -116,7 +121,7 @@ impl Speeds {
                 let typical = v[v.len() / 2].1.mbps();
                 let (slow_id, slow) = v[0];
                 let mut line = format!(
-                    "{pieces} piece(s) {what} {} device(s): typically {typical:.1} Mbps per piece",
+                    "{pieces} piece(s) {what} {} device(s): typically {typical:.1} Mbps per device",
                     v.len()
                 );
                 if v.len() > 1 {

@@ -49,6 +49,7 @@ fn add(map: &mut BTreeMap<Key, TransferReport>, r: TransferReport) {
             s.ms += r.ms;
             s.relayed += r.relayed;
             s.concurrent += r.concurrent;
+            s.busy_ms += r.busy_ms;
         }
         None => {
             map.insert(key, r);
@@ -76,6 +77,7 @@ pub fn record(t: &Transfer) {
             ms: t.ms,
             relayed: u32::from(t.relayed),
             concurrent: t.concurrent as u64,
+            busy_ms: t.busy_ms,
         },
     );
 }
@@ -142,7 +144,7 @@ mod tests {
     use super::*;
 
     fn t(device: &str, dir: Dir, bytes: u64, ms: u64, limited: bool) -> Transfer {
-        Transfer { device: device.into(), dir, bytes, ms, relayed: false, concurrent: 2, limited }
+        Transfer { device: device.into(), dir, bytes, ms, relayed: false, concurrent: 2, busy_ms: ms / 2, limited }
     }
 
     #[test]
@@ -159,7 +161,7 @@ mod tests {
         let r = take(tmp.path());
         assert_eq!(r.len(), 2, "{r:?}");
         let fetch = r.iter().find(|r| r.kind == "fetch").unwrap();
-        assert_eq!((fetch.transfers, fetch.bytes, fetch.ms, fetch.concurrent), (3, 5000, 50, 6));
+        assert_eq!((fetch.transfers, fetch.bytes, fetch.ms, fetch.concurrent, fetch.busy_ms), (3, 5000, 50, 6, 25));
         assert!(take(tmp.path()).is_empty(), "sent once");
         // A failed check-in keeps them.
         put_back(tmp.path(), r);

@@ -221,6 +221,12 @@ pub struct TransferReport {
     pub relayed: u32,
     /// Sum over the transfers of how many were going at once when each started.
     pub concurrent: u64,
+    /// How long at least one of these transfers with the device was going.
+    /// Several pieces from one donor at once share its bandwidth, so
+    /// `bytes / busy_ms` is the speed it delivered, not `bytes / ms`.
+    /// Older agents send 0.
+    #[serde(default)]
+    pub busy_ms: u64,
 }
 
 pub mod transfer_kind {
