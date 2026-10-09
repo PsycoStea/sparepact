@@ -23,6 +23,7 @@ use crate::{
     autobackup,
     coord::Coordinator,
     donate::{self, LocationChange},
+    limits::{self, Days, Rate},
     locations::{Locations, Reservation},
     recovery::Kit,
     setup::{self, NewDevice},
@@ -182,6 +183,10 @@ pub async fn home(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
     if state.config.left_at.is_some() {
         h.push_str(r#"<div class="card warn">This device has left the network.</div>"#);
     }
+    if !state.config.limits.is_default() {
+        let now = limits::describe_now(&state.config.limits, state.config.can_donate);
+        write!(h, r#"<div class="card">Speed: {}. <a href="/speed">Change</a></div>"#, esc(&now)).unwrap();
+    }
 
     if state.config.can_backup {
         h.push_str("<h2>Backups</h2>");
@@ -268,13 +273,16 @@ pub async fn backup_now(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<CsrfOn
         let mut lines = Vec::new();
         for (path, r) in autobackup::run_now(&state, &folders).await {
             match r {
-                Ok(r) if r.stats.new_snapshot => lines.push(format!(
-                    "{}: backed up {} files ({}), {} new or changed",
-                    path.display(),
-                    r.stats.files,
-                    size(r.stats.bytes),
-                    r.stats.packed_files
-                )),
+                Ok(r) if r.stats.new_snapshot => {
+                    lines.push(format!(
+                        "{}: backed up {} files ({}), {} new or changed",
+                        path.display(),
+                        r.stats.files,
+                        size(r.stats.bytes),
+                        r.stats.packed_files
+                    ));
+                    lines.extend(r.net.speeds.summary().into_iter().map(|l| format!("speed: {l}")));
+                }
                 Ok(_) => lines.push(format!("{}: no changes", path.display())),
                 Err(e) => {
                     ok = false;
@@ -495,7 +503,8 @@ async fn with_repo<T: Send + 'static>(
     f: impl FnOnce(&sparepact_backup::Repo<crate::netstore::NetworkStore, crate::netstore::CoordIndex>, &sparepact_core::MasterKey) -> Result<T> + Send + 'static,
 ) -> Result<T> {
     let ep = ctx.endpoint.get_or_try_init(crate::ephemeral_endpoint).await?.clone();
-    let repo = autobackup::repo_on(state, ep)?;
+    // Browsing and restores the user started: full speed (bandwidth-limits.md decision 2).
+    let repo = autobackup::repo_on(state, ep, crate::limits::Lane::Free)?;
     let key = state.master_key()?;
     tokio::task::spawn_blocking(move || f(&repo, &key)).await?
 }
@@ -686,15 +695,17 @@ pub async fn restore_start(AxState(ctx): AxState<Ctx>, me: Me, UrlPath(id): UrlP
     let started = start_job(&ctx, &title, async move {
         let r = with_repo(&ctx2, &state, move |repo, key| {
             let hd = repo.load_header(key, &repo.find(&id)?)?;
-            restore(repo, key, &hd, &dest, (!item.is_empty()).then_some(item.as_str())).map(|s| (s, dest))
+            restore(repo, key, &hd, &dest, (!item.is_empty()).then_some(item.as_str()))
+                .map(|s| (s, dest, repo.store().stats().speeds))
         })
         .await;
         match r {
-            Ok((s, dest)) => {
+            Ok((s, dest, speeds)) => {
                 let mut lines = vec![
                     format!("restored {} files ({}) and {} folders to {}", s.files, size(s.bytes), s.dirs, dest.display()),
                     format!("verified {} of {} files", s.verified, s.files),
                 ];
+                lines.extend(speeds.summary().into_iter().map(|l| format!("speed: {l}")));
                 lines.extend(s.warnings.iter().map(|w| format!("warning: {w}")));
                 lines.extend(s.failed.iter().map(|f| format!("FAILED {f}")));
                 (s.failed.is_empty(), lines)
@@ -813,6 +824,133 @@ pub async fn donating_repair_duty(AxState(ctx): AxState<Ctx>, me: Me, Form(f): F
         Err(e) => format!("Not changed: {}", esc(&format!("{e:#}"))),
     });
     see_other("/donating")
+}
+
+// ----------------------------------------------------------------- speed
+
+/// A limit as a form value: blank for unlimited.
+fn mbps_value(k: Option<u32>) -> String {
+    limits::mbps(k).trim_end_matches(" Mbps").replace("unlimited", "")
+}
+
+pub async fn speed(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
+    let Some(state) = load(&ctx) else { return see_other("/setup") };
+    let c = csrf_input(&me);
+    let (l, donating) = (&state.config.limits, state.config.can_donate);
+    let mut h = String::from("<h1>Speed</h1>");
+    write!(h, r#"<div class="card"><b>Now:</b> {}.</div>"#, esc(&limits::describe_now(l, donating))).unwrap();
+    h.push_str(
+        r#"<p>One upload and one download limit for all of Sparepact's traffic on this computer: your backups, donating and repair. Restores you start always run at full speed.</p>"#,
+    );
+    if donating {
+        h.push_str(r#"<p class="muted">Limits slow down other people's restores and backups that need this computer, so while it donates they can't go below 2 Mbps; other people's transfers go first and your backups use the rest. Serving speed is being measured and will count toward stars.</p>"#);
+    }
+    write!(
+        h,
+        r#"<h2>Normal limits</h2><form class="card" method="post" action="/speed/normal">{c}
+<div class="row"><label>Upload <input type="text" inputmode="decimal" name="up" value="{}" placeholder="unlimited" style="width:7em"> Mbps</label>
+<label>Download <input type="text" inputmode="decimal" name="down" value="{}" placeholder="unlimited" style="width:7em"> Mbps</label></div>
+<p class="muted">Blank means unlimited. They apply whenever no time rule does.</p><button>Save</button></form>"#,
+        esc(&mbps_value(l.normal.up_kbps)),
+        esc(&mbps_value(l.normal.down_kbps))
+    )
+    .unwrap();
+    h.push_str("<h2>Time rules</h2>");
+    if l.rules.is_empty() {
+        h.push_str(r#"<div class="card muted">No time rules: the normal limits apply all the time.</div>"#);
+    } else {
+        h.push_str(r#"<div class="card"><table><tr><th>#</th><th>When</th><th>Limits</th><th></th></tr>"#);
+        for (i, r) in l.rules.iter().enumerate() {
+            let when = format!("{} {:02}:{:02}–{:02}:{:02}", r.days.label(), r.from / 60, r.from % 60, r.to / 60, r.to % 60);
+            write!(
+                h,
+                r#"<tr><td>{n}</td><td>{}</td><td>{}</td><td><form class="inline" method="post" action="/speed/rule/remove">{c}<input type="hidden" name="n" value="{n}"><button class="plain">Remove</button></form></td></tr>"#,
+                esc(&when),
+                esc(&limits::rate_text(r.rate)),
+                n = i + 1
+            )
+            .unwrap();
+        }
+        h.push_str(r#"</table><p class="muted">The first rule that matches wins.</p></div>"#);
+    }
+    if l.rules.len() < limits::MAX_RULES {
+        let days: String = Days::ALL.iter().map(|d| format!(r#"<option value="{}">{}</option>"#, d.key(), d.label())).collect();
+        write!(
+            h,
+            r#"<form class="card" method="post" action="/speed/rule/add">{c}
+<div class="row"><label>On <select name="days">{days}</select></label> <label>from <input type="time" name="from" value="07:00" required></label> <label>to <input type="time" name="to" value="18:00" required></label></div>
+<div class="row"><label>Upload <input type="text" inputmode="decimal" name="up" placeholder="unlimited" style="width:7em"> Mbps</label>
+<label>Download <input type="text" inputmode="decimal" name="down" placeholder="unlimited" style="width:7em"> Mbps</label></div>
+<p class="muted">A rule that ends before it starts runs overnight (22:00 to 06:00).</p><button>Add rule</button></form>"#
+        )
+        .unwrap();
+    }
+    page(&me, &state, "Speed", "/speed", &h)
+}
+
+#[derive(Deserialize)]
+pub struct NormalForm {
+    csrf: String,
+    #[serde(default)]
+    up: String,
+    #[serde(default)]
+    down: String,
+}
+
+pub async fn speed_normal(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<NormalForm>) -> Response {
+    checked!(ctx, me, f.csrf);
+    let Some(mut state) = load(&ctx) else { return see_other("/setup") };
+    let r = (|| {
+        let rate = Rate { up_kbps: limits::parse_mbps(&f.up)?, down_kbps: limits::parse_mbps(&f.down)? };
+        limits::set_normal(&mut state, rate)
+    })();
+    ctx.flash(&me, match r {
+        Ok(m) => esc(&m),
+        Err(e) => format!("Not saved: {}", esc(&format!("{e:#}"))),
+    });
+    see_other("/speed")
+}
+
+#[derive(Deserialize)]
+pub struct RuleForm {
+    csrf: String,
+    days: String,
+    from: String,
+    to: String,
+    #[serde(default)]
+    up: String,
+    #[serde(default)]
+    down: String,
+}
+
+pub async fn speed_rule_add(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<RuleForm>) -> Response {
+    checked!(ctx, me, f.csrf);
+    let Some(mut state) = load(&ctx) else { return see_other("/setup") };
+    let r = (|| {
+        let rate = Rate { up_kbps: limits::parse_mbps(&f.up)?, down_kbps: limits::parse_mbps(&f.down)? };
+        limits::add_rule(&mut state, Days::parse(&f.days)?, &f.from, &f.to, rate)
+    })();
+    ctx.flash(&me, match r {
+        Ok(m) => esc(&m),
+        Err(e) => format!("Not added: {}", esc(&format!("{e:#}"))),
+    });
+    see_other("/speed")
+}
+
+#[derive(Deserialize)]
+pub struct RuleRemoveForm {
+    csrf: String,
+    n: usize,
+}
+
+pub async fn speed_rule_remove(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<RuleRemoveForm>) -> Response {
+    checked!(ctx, me, f.csrf);
+    let Some(mut state) = load(&ctx) else { return see_other("/setup") };
+    ctx.flash(&me, match limits::remove_rule(&mut state, f.n) {
+        Ok(m) => esc(&m),
+        Err(e) => format!("Not removed: {}", esc(&format!("{e:#}"))),
+    });
+    see_other("/speed")
 }
 
 // --------------------------------------------------------------- devices

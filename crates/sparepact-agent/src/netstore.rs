@@ -50,7 +50,8 @@ use crate::{
     cache::BlockCache,
     coord::Coordinator,
     endpoint_addr,
-    pieces::{PIECE_ALPN, PieceStore, StoreHeader, fetch_piece, store_piece},
+    limits::{Dir, Lane},
+    pieces::{PIECE_ALPN, PieceStore, StoreHeader, Transfer, fetch_piece, store_piece},
 };
 
 #[derive(Clone, Debug, Default)]
@@ -63,6 +64,71 @@ pub struct NetStats {
     pub bytes_down: u64,
     /// Tree blocks served from the local cache instead of the network.
     pub cache_hits: usize,
+    pub speeds: Speeds,
+}
+
+/// Piece transfers per device and direction, for the summary after a run.
+#[derive(Clone, Debug, Default)]
+pub struct Speeds {
+    pub up: HashMap<String, Agg>,
+    pub down: HashMap<String, Agg>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Agg {
+    pub bytes: u64,
+    pub ms: u64,
+    pub pieces: u32,
+    pub relayed: u32,
+}
+
+impl Agg {
+    pub fn mbps(&self) -> f64 {
+        self.bytes as f64 * 8.0 / 1000.0 / self.ms.max(1) as f64
+    }
+}
+
+impl Speeds {
+    pub fn add(&mut self, t: &Transfer) {
+        let a = match t.dir {
+            Dir::Up => &mut self.up,
+            Dir::Down => &mut self.down,
+        }
+        .entry(t.device.clone())
+        .or_default();
+        a.bytes += t.bytes;
+        a.ms += t.ms;
+        a.pieces += 1;
+        a.relayed += u32::from(t.relayed);
+    }
+
+    /// One line per direction: "16 pieces up to 16 devices: typically 45
+    /// Mbps per piece, slowest a7aa7ce4 at 12 Mbps".
+    pub fn summary(&self) -> Vec<String> {
+        [("up to", &self.up), ("down from", &self.down)]
+            .into_iter()
+            .filter(|(_, m)| !m.is_empty())
+            .map(|(what, m)| {
+                let mut v: Vec<(&String, &Agg)> = m.iter().collect();
+                v.sort_by(|a, b| a.1.mbps().total_cmp(&b.1.mbps()));
+                let pieces: u32 = v.iter().map(|(_, a)| a.pieces).sum();
+                let relayed: u32 = v.iter().map(|(_, a)| a.relayed).sum();
+                let typical = v[v.len() / 2].1.mbps();
+                let (slow_id, slow) = v[0];
+                let mut line = format!(
+                    "{pieces} piece(s) {what} {} device(s): typically {typical:.1} Mbps per piece",
+                    v.len()
+                );
+                if v.len() > 1 {
+                    line.push_str(&format!(", slowest {} at {:.1} Mbps", &slow_id[..8.min(slow_id.len())], slow.mbps()));
+                }
+                if relayed > 0 {
+                    line.push_str(&format!(", {relayed} through a relay"));
+                }
+                line
+            })
+            .collect()
+    }
 }
 
 pub struct NetworkStore {
@@ -72,6 +138,9 @@ pub struct NetworkStore {
     tmp: PathBuf,
     cache: Option<BlockCache>,
     stats: Mutex<NetStats>,
+    /// Whose traffic this is, for the bandwidth limits: background work
+    /// (backups, repair) unless set to `Free` for a restore.
+    lane: Lane,
     /// This device's ID and piece store, when it also donates: pieces of a
     /// block it holds itself are read from disk (a device can't dial itself).
     local: Option<(String, Arc<PieceStore>)>,
@@ -86,7 +155,13 @@ impl NetworkStore {
         cache: Option<BlockCache>,
     ) -> Result<Self> {
         fs::create_dir_all(&tmp)?;
-        Ok(Self { rt, coord, endpoint, tmp, cache, stats: Mutex::default(), local: None })
+        Ok(Self { rt, coord, endpoint, tmp, cache, stats: Mutex::default(), lane: Lane::Own, local: None })
+    }
+
+    /// Restores the user started run at full speed (bandwidth-limits.md decision 2).
+    pub fn with_lane(mut self, lane: Lane) -> Self {
+        self.lane = lane;
+        self
     }
 
     /// Reads pieces this device holds from its own piece store instead of
@@ -209,10 +284,12 @@ impl NetworkStore {
                     Some(Err(e)) => bail!("piece {}: {e:#}", t.index),
                     None => bail!("piece {}: no connection", t.index),
                 };
-                let receipt = match store_piece(conn, &header, &path).await {
+                // Uploads are this device's own work, whatever the store is for.
+                let (receipt, transfer) = match store_piece(conn, &header, &path, Lane::Own).await {
                     Ok(r) => r,
-                    Err(_) => store_piece(conn, &header, &path).await?, // one retry
+                    Err(_) => store_piece(conn, &header, &path, Lane::Own).await?, // one retry
                 };
+                self.stats.lock().unwrap().speeds.add(&transfer);
                 Ok::<_, anyhow::Error>(CommittedPiece {
                     index: t.index,
                     device_id: t.device_id.clone(),
@@ -320,7 +397,9 @@ impl NetworkStore {
                             Some(Err(e)) => bail!("piece {}: {e:#}", p.index),
                             None => bail!("piece {}: no connection", p.index),
                         };
-                        fetch_piece(conn, block_id, p.index, p.fetch_ticket.as_ref(), &dest).await?
+                        let t = fetch_piece(conn, block_id, p.index, p.fetch_ticket.as_ref(), &dest, self.lane).await?;
+                        self.stats.lock().unwrap().speeds.add(&t);
+                        t.bytes
                     };
                     let check = dest.clone();
                     let footer = tokio::task::spawn_blocking(move || verify_piece(&mut File::open(check)?))

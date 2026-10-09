@@ -7,6 +7,7 @@ use sparepact_agent::{
     device_endpoint,
     locations::LocationConfig,
     pieces::{PIECE_ALPN, PieceStore, StoreHeader, fetch_piece, store_piece},
+    limits::Lane,
 };
 use sparepact_core::{EncodeOptions, MasterKey, encode_block, suite::TOTAL_SHARDS};
 use sparepact_protocol::{
@@ -106,23 +107,24 @@ async fn store_receipt_fetch_and_delete() {
     let (block, hs) = pieces(t.path());
     let (ep, conn) = owner_conn(&d).await;
 
-    let receipt = store_piece(&conn, &d.ticketed(&hs[3]), &t.path().join("p03.piece")).await.unwrap();
+    let (receipt, transfer) = store_piece(&conn, &d.ticketed(&hs[3]), &t.path().join("p03.piece"), Lane::Free).await.unwrap();
+    assert_eq!((transfer.device.as_str(), transfer.bytes), (d.id.as_str(), hs[3].piece_len));
     verify_receipt(&d.id, &block, 3, &hs[3].piece_hash, hs[3].piece_len, &receipt).expect("receipt verifies");
     assert_eq!(d.store.used(), hs[3].piece_len);
 
     // Storing the same piece again is harmless and doesn't use more space.
-    store_piece(&conn, &d.ticketed(&hs[3]), &t.path().join("p03.piece")).await.unwrap();
+    store_piece(&conn, &d.ticketed(&hs[3]), &t.path().join("p03.piece"), Lane::Free).await.unwrap();
     assert_eq!(d.store.used(), hs[3].piece_len);
 
     let back = t.path().join("fetched");
-    let len = fetch_piece(&conn, &block, 3, Some(&d.fetch_ticket(&block, 3, &ep)), &back).await.unwrap();
+    let len = fetch_piece(&conn, &block, 3, Some(&d.fetch_ticket(&block, 3, &ep)), &back, Lane::Free).await.unwrap().bytes;
     assert_eq!(len, hs[3].piece_len);
     assert_eq!(std::fs::read(&back).unwrap(), std::fs::read(t.path().join("p03.piece")).unwrap());
 
     d.store.delete(&block, 3).unwrap();
     assert_eq!(d.store.used(), 0);
     assert!(
-        fetch_piece(&conn, &block, 3, Some(&d.fetch_ticket(&block, 3, &ep)), &back)
+        fetch_piece(&conn, &block, 3, Some(&d.fetch_ticket(&block, 3, &ep)), &back, Lane::Free)
             .await
             .unwrap_err()
             .to_string()
@@ -141,19 +143,19 @@ async fn bad_pieces_are_refused() {
     let mut bytes = std::fs::read(t.path().join("p05.piece")).unwrap();
     bytes[100] ^= 1;
     std::fs::write(t.path().join("bad.piece"), &bytes).unwrap();
-    let err = store_piece(&conn, &d.ticketed(&hs[5]), &t.path().join("bad.piece")).await.unwrap_err();
+    let err = store_piece(&conn, &d.ticketed(&hs[5]), &t.path().join("bad.piece"), Lane::Free).await.unwrap_err();
     assert!(err.to_string().contains("rejected"), "{err}");
 
     // A genuine piece claimed to be a different index.
     let mut wrong = hs[6].clone();
     wrong.index = 7;
-    let err = store_piece(&conn, &d.ticketed(&wrong), &t.path().join("p06.piece")).await.unwrap_err();
+    let err = store_piece(&conn, &d.ticketed(&wrong), &t.path().join("p06.piece"), Lane::Free).await.unwrap_err();
     assert!(err.to_string().contains("rejected"), "{err}");
 
     // Announced length doesn't match.
     let mut short = hs[2].clone();
     short.piece_len += 1;
-    assert!(store_piece(&conn, &d.ticketed(&short), &t.path().join("p02.piece")).await.is_err());
+    assert!(store_piece(&conn, &d.ticketed(&short), &t.path().join("p02.piece"), Lane::Free).await.is_err());
 
     assert_eq!(d.store.used(), 0, "nothing refused may count against the quota");
 }
@@ -165,9 +167,9 @@ async fn quota_is_enforced() {
     let d = donor(t.path(), hs[0].piece_len * 2).await; // room for two pieces
     let (_ep, conn) = owner_conn(&d).await;
     for (i, h) in hs.iter().enumerate().take(2) {
-        store_piece(&conn, &d.ticketed(h), &t.path().join(format!("p{i:02}.piece"))).await.unwrap();
+        store_piece(&conn, &d.ticketed(h), &t.path().join(format!("p{i:02}.piece")), Lane::Free).await.unwrap();
     }
-    let err = store_piece(&conn, &d.ticketed(&hs[2]), &t.path().join("p02.piece")).await.unwrap_err();
+    let err = store_piece(&conn, &d.ticketed(&hs[2]), &t.path().join("p02.piece"), Lane::Free).await.unwrap_err();
     assert!(err.to_string().contains("no space"), "{err}");
     assert_eq!(d.store.free(), 0);
 }
@@ -179,7 +181,7 @@ async fn storage_check_proofs_verify_against_the_piece_hash() {
     let d = donor(t.path(), 10_000_000).await;
     let (block, hs) = pieces(t.path());
     let (_ep, conn) = owner_conn(&d).await;
-    store_piece(&conn, &d.ticketed(&hs[4]), &t.path().join("p04.piece")).await.unwrap();
+    store_piece(&conn, &d.ticketed(&hs[4]), &t.path().join("p04.piece"), Lane::Free).await.unwrap();
 
     let root = blake3::Hash::from_hex(&hs[4].piece_hash).unwrap();
     let payload_len = hs[4].piece_len - sparepact_core::piece::FOOTER_LEN as u64;
@@ -204,7 +206,7 @@ async fn reconcile_inventory_lists_held_pieces_and_forgets_deleted_ones() {
     let (block, hs) = pieces(t.path());
     let (_ep, conn) = owner_conn(&d).await;
     for i in [1usize, 4, 7] {
-        store_piece(&conn, &d.ticketed(&hs[i]), &t.path().join(format!("p{i:02}.piece"))).await.unwrap();
+        store_piece(&conn, &d.ticketed(&hs[i]), &t.path().join(format!("p{i:02}.piece")), Lane::Free).await.unwrap();
     }
     let start = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
 
@@ -236,7 +238,7 @@ async fn tickets_are_required_to_store_and_fetch() {
     let (ep, conn) = owner_conn(&d).await;
     let file = t.path().join("p01.piece");
 
-    let err = store_piece(&conn, &hs[1], &file).await.unwrap_err();
+    let err = store_piece(&conn, &hs[1], &file, Lane::Free).await.unwrap_err();
     assert!(err.to_string().contains("no store ticket"), "{err}");
     // A ticket for another donor, or from a fake coordinator, or expired.
     let other = StoreHeader {
@@ -250,7 +252,7 @@ async fn tickets_are_required_to_store_and_fetch() {
         )),
         ..hs[1].clone()
     };
-    assert!(store_piece(&conn, &other, &file).await.unwrap_err().to_string().contains("ticket refused"));
+    assert!(store_piece(&conn, &other, &file, Lane::Free).await.unwrap_err().to_string().contains("ticket refused"));
     let fake = StoreHeader {
         ticket: Some(DeviceKey::generate().sign_store_ticket(
             &block,
@@ -262,26 +264,26 @@ async fn tickets_are_required_to_store_and_fetch() {
         )),
         ..hs[1].clone()
     };
-    assert!(store_piece(&conn, &fake, &file).await.unwrap_err().to_string().contains("ticket refused"));
+    assert!(store_piece(&conn, &fake, &file, Lane::Free).await.unwrap_err().to_string().contains("ticket refused"));
     let expired = StoreHeader {
         ticket: Some(d.coord.sign_store_ticket(&block, 1, &d.id, &hs[1].piece_hash, hs[1].piece_len, now() - 1)),
         ..hs[1].clone()
     };
-    assert!(store_piece(&conn, &expired, &file).await.unwrap_err().to_string().contains("expired"));
+    assert!(store_piece(&conn, &expired, &file, Lane::Free).await.unwrap_err().to_string().contains("expired"));
     assert_eq!(d.store.used(), 0);
 
-    store_piece(&conn, &d.ticketed(&hs[1]), &file).await.unwrap();
+    store_piece(&conn, &d.ticketed(&hs[1]), &file, Lane::Free).await.unwrap();
     let back = t.path().join("back");
-    let err = fetch_piece(&conn, &block, 1, None, &back).await.unwrap_err();
+    let err = fetch_piece(&conn, &block, 1, None, &back, Lane::Free).await.unwrap_err();
     assert!(err.to_string().contains("no fetch ticket"), "{err}");
     // A ticket issued to another endpoint doesn't work for this one.
     let stranger = Endpoint::builder(iroh::endpoint::presets::N0).bind().await.unwrap();
     let theirs = d.fetch_ticket(&block, 1, &stranger);
     assert!(
-        fetch_piece(&conn, &block, 1, Some(&theirs), &back).await.unwrap_err().to_string().contains("ticket refused")
+        fetch_piece(&conn, &block, 1, Some(&theirs), &back, Lane::Free).await.unwrap_err().to_string().contains("ticket refused")
     );
     assert_eq!(
-        fetch_piece(&conn, &block, 1, Some(&d.fetch_ticket(&block, 1, &ep)), &back).await.unwrap(),
+        fetch_piece(&conn, &block, 1, Some(&d.fetch_ticket(&block, 1, &ep)), &back, Lane::Free).await.unwrap().bytes,
         hs[1].piece_len
     );
 }

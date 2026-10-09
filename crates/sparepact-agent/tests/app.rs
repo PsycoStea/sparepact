@@ -203,3 +203,34 @@ async fn donated_space_changes_go_through_the_service() {
     drop(app);
     assert_eq!(svc.await.unwrap(), 2);
 }
+
+#[tokio::test]
+async fn speed_limits_and_rules_with_the_floor() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("state");
+    set_up(&dir, true);
+    let (app, secret, _rx) = app(&dir);
+    let cookie = login(&app, &secret).await;
+    let page = r_body(&app, &cookie, "/speed").await;
+    assert!(page.contains("Now:</b> Unlimited") && page.contains("can't go below 2 Mbps"));
+    let csrf = csrf_of(&page);
+    // Below the floor while donating: refused with the reason.
+    req(&app, "POST", "/speed/normal", HOST, Some(&cookie), &[("csrf", &csrf), ("up", "1"), ("down", "")]).await;
+    assert!(r_body(&app, &cookie, "/speed").await.contains("Not saved: while this device donates"));
+    assert!(State::load(&dir).unwrap().config.limits.is_default());
+    req(&app, "POST", "/speed/normal", HOST, Some(&cookie), &[("csrf", &csrf), ("up", "10"), ("down", "")]).await;
+    let rule = [("csrf", csrf.as_str()), ("days", "weekdays"), ("from", "07:00"), ("to", "18:00"), ("up", "2.5"), ("down", "20")];
+    req(&app, "POST", "/speed/rule/add", HOST, Some(&cookie), &rule).await;
+    let page = r_body(&app, &cookie, "/speed").await;
+    assert!(page.contains("Added: weekdays 07:00–18:00: 2.5 Mbps up, 20 Mbps down"), "{page}");
+    assert!(page.contains(r#"name="up" value="10""#));
+    let l = State::load(&dir).unwrap().config.limits;
+    assert_eq!((l.normal.up_kbps, l.rules.len(), l.rules[0].rate.down_kbps), (Some(10_000), 1, Some(20_000)));
+    // Home says what applies now.
+    assert!(r_body(&app, &cookie, "/").await.contains("Speed: Limited to"));
+    // Same start and end: refused; remove the rule.
+    req(&app, "POST", "/speed/rule/add", HOST, Some(&cookie), &[("csrf", &csrf), ("days", "everyday"), ("from", "09:00"), ("to", "09:00"), ("up", "5")]).await;
+    assert!(r_body(&app, &cookie, "/speed").await.contains("different start and end"));
+    req(&app, "POST", "/speed/rule/remove", HOST, Some(&cookie), &[("csrf", &csrf), ("n", "1")]).await;
+    assert!(State::load(&dir).unwrap().config.limits.rules.is_empty());
+}

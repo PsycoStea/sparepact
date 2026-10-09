@@ -26,6 +26,7 @@ use clap::{Parser, Subcommand};
 use sparepact_agent::{
     autobackup::{self, FolderConfig},
     donate::{self, LocationChange},
+    limits::{self, Lane},
     setup,
     coord::Coordinator,
     locations::{Locations, Reservation},
@@ -144,6 +145,14 @@ enum Cmd {
         #[arg(long)]
         no_wait: bool,
     },
+    /// Bandwidth limits: show them, or set them. One upload and one
+    /// download limit for all of Sparepact's traffic on this device, plus up
+    /// to 4 time rules. Restores you start aren't limited. Applies within
+    /// 15 seconds, no restart needed.
+    Limits {
+        #[command(subcommand)]
+        cmd: Option<LimitsCmd>,
+    },
     /// Repair duty: help rebuild other people's backups when their owners
     /// are away (uses some bandwidth; you never see their files). Shows the
     /// setting, or turns it on/off. Restart the service to apply.
@@ -217,6 +226,44 @@ enum FolderCmd {
     },
     /// How often the service checks the folders, in minutes (15-1440).
     Every { minutes: u64 },
+}
+
+#[derive(Subcommand)]
+enum LimitsCmd {
+    /// The normal limits, in Mbps ("unlimited" to clear one). While this
+    /// device donates, a limit can't be below 2 Mbps.
+    Set {
+        #[arg(long)]
+        up: Option<String>,
+        #[arg(long)]
+        down: Option<String>,
+    },
+    /// Time rules: other limits at set times (the first matching rule wins).
+    Rule {
+        #[command(subcommand)]
+        cmd: RuleCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum RuleCmd {
+    /// e.g. `rule add --days weekdays --from 07:00 --to 18:00 --up 5`. A rule
+    /// whose end is before its start runs overnight.
+    Add {
+        /// everyday, weekdays, weekends, or a day (mon … sun).
+        #[arg(long, default_value = "everyday")]
+        days: String,
+        #[arg(long)]
+        from: String,
+        #[arg(long)]
+        to: String,
+        #[arg(long)]
+        up: Option<String>,
+        #[arg(long)]
+        down: Option<String>,
+    },
+    /// Remove rule N (as numbered by `limits`).
+    Remove { n: usize },
 }
 
 #[derive(Subcommand)]
@@ -302,6 +349,7 @@ async fn real_main() -> Result<()> {
         .init();
     let cli = Cli::parse();
     let dir = cli.state.clone().unwrap_or_else(State::default_dir);
+    limits::start(dir.clone());
 
     match cli.cmd {
         Cmd::Init { coordinator, email, invite, device } => {
@@ -348,6 +396,7 @@ async fn real_main() -> Result<()> {
                 c.can_donate,
                 c.offered_bytes as f64 / 1e9
             );
+            println!("speed: {}", limits::describe_now(&c.limits, c.can_donate));
             let list: DeviceList = coordinator(&state)?.get("/v0/devices").await?;
             for d in &list.devices {
                 println!(
@@ -492,7 +541,7 @@ async fn real_main() -> Result<()> {
         }
         Cmd::Snapshots => {
             let state = State::load(&dir)?;
-            let net = Net::open(&state).await?;
+            let net = Net::open(&state, Lane::Free).await?;
             let key = state.master_key()?;
             let lines = tokio::task::spawn_blocking(move || -> Result<Vec<String>> {
                 let mut out = Vec::new();
@@ -515,7 +564,7 @@ async fn real_main() -> Result<()> {
         }
         Cmd::Ls { snapshot } => {
             let state = State::load(&dir)?;
-            let net = Net::open(&state).await?;
+            let net = Net::open(&state, Lane::Free).await?;
             let key = state.master_key()?;
             tokio::task::spawn_blocking(move || -> Result<()> {
                 let h = net.repo.load_header(&key, &net.repo.find(&snapshot)?)?;
@@ -536,7 +585,7 @@ async fn real_main() -> Result<()> {
         }
         Cmd::Restore { snapshot, to, path } => {
             let state = State::load(&dir)?;
-            let net = Net::open(&state).await?;
+            let net = Net::open(&state, Lane::Free).await?;
             let key = state.master_key()?;
             let t = Instant::now();
             let (repo, result) = tokio::task::spawn_blocking(move || {
@@ -569,6 +618,7 @@ async fn real_main() -> Result<()> {
             }
         }
         Cmd::Location { cmd } => location(&dir, cmd)?,
+        Cmd::Limits { cmd } => limits_cmd(&dir, cmd)?,
         Cmd::Leave { status, cancel, no_wait } => leave(&dir, status, cancel, no_wait).await?,
         Cmd::RepairDuty { setting } => {
             let mut state = State::load(&dir)?;
@@ -663,7 +713,7 @@ async fn real_main() -> Result<()> {
         }
         Cmd::Prune { keep_days } => {
             let state = State::load(&dir)?;
-            let net = Net::open(&state).await?;
+            let net = Net::open(&state, Lane::Own).await?;
             let lock = state.lock("prune")?;
             let key = state.master_key()?;
             let p = tokio::task::spawn_blocking(move || {
@@ -685,6 +735,34 @@ fn gb(bytes: u64) -> f64 {
     bytes as f64 / 1e9
 }
 
+
+fn limits_cmd(dir: &Path, cmd: Option<LimitsCmd>) -> Result<()> {
+    let mut state = State::load(dir)?;
+    let opt = |v: Option<String>| v.as_deref().map(limits::parse_mbps).transpose();
+    match cmd {
+        None => {}
+        Some(LimitsCmd::Set { up, down }) => {
+            let old = state.config.limits.normal;
+            let rate = limits::Rate {
+                up_kbps: opt(up)?.unwrap_or(old.up_kbps),
+                down_kbps: opt(down)?.unwrap_or(old.down_kbps),
+            };
+            println!("{}", limits::set_normal(&mut state, rate)?);
+        }
+        Some(LimitsCmd::Rule { cmd: RuleCmd::Add { days, from, to, up, down } }) => {
+            let rate = limits::Rate { up_kbps: opt(up)?.flatten(), down_kbps: opt(down)?.flatten() };
+            println!("{}", limits::add_rule(&mut state, limits::Days::parse(&days)?, &from, &to, rate)?);
+        }
+        Some(LimitsCmd::Rule { cmd: RuleCmd::Remove { n } }) => println!("{}", limits::remove_rule(&mut state, n)?),
+    }
+    let l = &state.config.limits;
+    println!("normal: {}", limits::rate_text(l.normal));
+    for (i, r) in l.rules.iter().enumerate() {
+        println!("rule {}: {}", i + 1, r.describe());
+    }
+    println!("now: {}", limits::describe_now(l, state.config.can_donate));
+    Ok(())
+}
 
 fn location(dir: &Path, cmd: LocationCmd) -> Result<()> {
     let mut state = State::load(dir)?;
@@ -814,8 +892,8 @@ struct Net {
 }
 
 impl Net {
-    async fn open(state: &State) -> Result<Self> {
-        let (repo, ep) = autobackup::open_repo(state).await?;
+    async fn open(state: &State, lane: Lane) -> Result<Self> {
+        let (repo, ep) = autobackup::open_repo(state, lane).await?;
         let _ = NET_ENDPOINT.set(ep);
         Ok(Self { repo })
     }
@@ -832,4 +910,7 @@ fn print_net(s: &sparepact_agent::netstore::NetStats) {
         mb(s.bytes_down),
         s.cache_hits
     );
+    for line in s.speeds.summary() {
+        println!("  speed: {line}");
+    }
 }

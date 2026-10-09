@@ -16,6 +16,7 @@ use sparepact_protocol::{MoveCommitRequest, MoveJob};
 use tracing::{info, warn};
 
 use crate::{
+    limits::Lane,
     coord::Coordinator,
     endpoint_addr,
     pieces::{PIECE_ALPN, PieceStore, StoreHeader, store_piece},
@@ -111,9 +112,10 @@ async fn move_one(ep: &Endpoint, coord: &Coordinator, store: &PieceStore, job: &
         piece_len: job.piece_len,
         ticket: job.target.ticket.clone(),
     };
-    let receipt = match store_piece(&conn, &header, &path).await {
+    // Background work for the bandwidth limits.
+    let (receipt, _) = match store_piece(&conn, &header, &path, Lane::Own).await {
         Ok(r) => r,
-        Err(_) => store_piece(&conn, &header, &path).await?,
+        Err(_) => store_piece(&conn, &header, &path, Lane::Own).await?,
     };
     coord
         .send_empty("POST", &format!("/v0/moves/{}", job.id), Some(&MoveCommitRequest { receipt }))

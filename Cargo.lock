@@ -3053,6 +3053,7 @@ dependencies = [
  "axum",
  "bao",
  "blake3",
+ "chrono",
  "clap",
  "dirs",
  "fs4",

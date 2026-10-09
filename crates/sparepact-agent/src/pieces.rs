@@ -20,7 +20,11 @@
 
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Instant,
 };
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -33,7 +37,10 @@ use sparepact_protocol::{
     is_hex_id,
 };
 
-use crate::locations::{Location, LocationConfig, Locations};
+use crate::{
+    limits::{self, Dir, Lane},
+    locations::{Location, LocationConfig, Locations},
+};
 use tokio::{
     fs,
     io::{AsyncReadExt, AsyncWriteExt},
@@ -65,6 +72,62 @@ struct FetchHeader {
     /// The coordinator's permission for the connected endpoint to fetch it.
     #[serde(default)]
     ticket: Option<Ticket>,
+}
+
+/// One piece transfer, measured by the side that started it
+/// (docs/research/bandwidth-limits.md §5).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Transfer {
+    /// The other device.
+    pub device: String,
+    /// `Up`: this device sent the piece (a store); `Down`: it received it.
+    pub dir: Dir,
+    pub bytes: u64,
+    pub ms: u64,
+    /// Through a relay rather than a direct path.
+    pub relayed: bool,
+    /// Piece transfers this process had going when it started, itself included.
+    pub concurrent: usize,
+    /// This device's own limit applied, so the speed says less about the other side.
+    pub limited: bool,
+}
+
+impl Transfer {
+    pub fn mbps(&self) -> f64 {
+        self.bytes as f64 * 8.0 / 1000.0 / self.ms.max(1) as f64
+    }
+}
+
+static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+/// Counts a transfer as in flight for as long as it lives.
+struct Flight {
+    started: Instant,
+    concurrent: usize,
+}
+
+impl Flight {
+    fn start() -> Self {
+        Self { started: Instant::now(), concurrent: IN_FLIGHT.fetch_add(1, Ordering::Relaxed) + 1 }
+    }
+
+    fn done(&self, conn: &Connection, dir: Dir, lane: Lane, bytes: u64) -> Transfer {
+        Transfer {
+            device: hex::encode(conn.remote_id().as_bytes()),
+            dir,
+            bytes,
+            ms: self.started.elapsed().as_millis() as u64,
+            relayed: conn.paths().iter().any(|p| p.is_selected() && p.is_relay()),
+            concurrent: self.concurrent,
+            limited: lane != Lane::Free && limits::limited(dir),
+        }
+    }
+}
+
+impl Drop for Flight {
+    fn drop(&mut self) {
+        IN_FLIGHT.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -321,6 +384,8 @@ impl PieceStore {
                 bail!("piece is longer than announced");
             }
             file.write_all(&buf[..n]).await?;
+            // Reading slower makes QUIC slow the sender down.
+            limits::take(Dir::Down, Lane::Others, n).await;
         }
         if got != h.piece_len {
             bail!("piece is shorter than announced ({got} of {} bytes)", h.piece_len);
@@ -381,6 +446,7 @@ impl PieceStore {
             if n == 0 {
                 break;
             }
+            limits::take(Dir::Up, Lane::Others, n).await;
             send.write_all(&buf[..n]).await?;
         }
         send.finish()?;
@@ -393,8 +459,10 @@ async fn drain(recv: &mut RecvStream) {
     while let Ok(Some(_)) = recv.read(&mut buf).await {}
 }
 
-/// Owner side: send a piece file; returns the donor's signed receipt.
-pub async fn store_piece(conn: &Connection, h: &StoreHeader, file: &Path) -> Result<String> {
+/// Owner side: send a piece file; returns the donor's signed receipt and
+/// how the transfer went.
+pub async fn store_piece(conn: &Connection, h: &StoreHeader, file: &Path, lane: Lane) -> Result<(String, Transfer)> {
+    let flight = Flight::start();
     let (mut send, mut recv) = conn.open_bi().await?;
     let sent: Result<()> = async {
         send.write_all(&[OP_STORE]).await?;
@@ -406,6 +474,7 @@ pub async fn store_piece(conn: &Connection, h: &StoreHeader, file: &Path) -> Res
             if n == 0 {
                 break;
             }
+            limits::take(Dir::Up, lane, n).await;
             send.write_all(&buf[..n]).await?;
         }
         send.finish()?;
@@ -422,20 +491,22 @@ pub async fn store_piece(conn: &Connection, h: &StoreHeader, file: &Path) -> Res
     };
     match (reply.error, reply.receipt) {
         (Some(e), _) => bail!("donor refused piece {}: {e}", h.index),
-        (None, Some(r)) => Ok(r),
+        (None, Some(r)) => Ok((r, flight.done(conn, Dir::Up, lane, h.piece_len))),
         (None, None) => bail!("donor sent no receipt"),
     }
 }
 
 /// Owner side: fetch a piece into `dest`, with the coordinator's fetch
-/// ticket for this endpoint. Returns its length.
+/// ticket for this endpoint. Returns how the transfer went.
 pub async fn fetch_piece(
     conn: &Connection,
     block_id: &str,
     index: u8,
     ticket: Option<&Ticket>,
     dest: &Path,
-) -> Result<u64> {
+    lane: Lane,
+) -> Result<Transfer> {
+    let flight = Flight::start();
     let (mut send, mut recv) = conn.open_bi().await?;
     send.write_all(&[OP_FETCH]).await?;
     write_frame(&mut send, &FetchHeader { block_id: block_id.to_string(), index, ticket: ticket.cloned() }).await?;
@@ -457,12 +528,14 @@ pub async fn fetch_piece(
             bail!("piece {index}: more data than announced");
         }
         file.write_all(&buf[..n]).await?;
+        limits::take(Dir::Down, lane, n).await;
     }
     if got != len {
         bail!("piece {index}: stream ended early ({got} of {len} bytes)");
     }
+    let transfer = flight.done(conn, Dir::Down, lane, len);
     file.sync_all().await?;
-    Ok(len)
+    Ok(transfer)
 }
 
 fn now() -> i64 {

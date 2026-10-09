@@ -61,6 +61,9 @@ pub struct Config {
     /// How often the service checks the folders (default 1 h).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backup_interval_secs: Option<u64>,
+    /// Bandwidth limits and their schedule (none: unlimited).
+    #[serde(default, skip_serializing_if = "crate::limits::Limits::is_default")]
+    pub limits: crate::limits::Limits,
 }
 
 fn yes() -> bool {
@@ -268,6 +271,7 @@ mod tests {
             coordinator_key: None,
             folders: Vec::new(),
             backup_interval_secs: None,
+            limits: Default::default(),
         }
     }
 

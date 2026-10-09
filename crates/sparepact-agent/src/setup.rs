@@ -80,6 +80,7 @@ pub fn config(coordinator: &str, c: &AccountCreated, reg: &DeviceRegistration, o
         coordinator_key: None,
         folders: Vec::new(),
         backup_interval_secs: None,
+        limits: Default::default(),
     }
 }
 

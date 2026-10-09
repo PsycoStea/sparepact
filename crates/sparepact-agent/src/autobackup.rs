@@ -24,6 +24,7 @@ use crate::{
     cache::BlockCache,
     coord::Coordinator,
     ephemeral_endpoint,
+    limits::Lane,
     netstore::{CoordIndex, NetStats, NetworkStore},
     state::State,
 };
@@ -119,23 +120,25 @@ pub fn folder_key(p: &Path) -> String {
 
 /// The account's repository on the network, with its own endpoint (close it
 /// when done).
-pub async fn open_repo(state: &State) -> Result<(Repo<NetworkStore, CoordIndex>, iroh::Endpoint)> {
+/// `lane`: `Own` for backups and pruning, `Free` for restores the user
+/// started (bandwidth-limits.md decision 2).
+pub async fn open_repo(state: &State, lane: Lane) -> Result<(Repo<NetworkStore, CoordIndex>, iroh::Endpoint)> {
     if !state.config.can_backup {
         bail!("this device is donate-only");
     }
     let ep = ephemeral_endpoint().await?;
-    Ok((repo_on(state, ep.clone())?, ep))
+    Ok((repo_on(state, ep.clone(), lane)?, ep))
 }
 
 /// The account's backups, reached through an endpoint that's already online.
-pub fn repo_on(state: &State, ep: iroh::Endpoint) -> Result<Repo<NetworkStore, CoordIndex>> {
+pub fn repo_on(state: &State, ep: iroh::Endpoint, lane: Lane) -> Result<Repo<NetworkStore, CoordIndex>> {
     if !state.config.can_backup {
         bail!("this device is donate-only");
     }
     let coord = Arc::new(Coordinator::new(&state.config.coordinator, state.device_key()?));
     let rt = tokio::runtime::Handle::current();
     let cache = BlockCache::open(state.dir.join("cache"), TREE_CACHE_BYTES)?;
-    let store = NetworkStore::new(rt.clone(), coord.clone(), ep, state.tmp_dir(), Some(cache))?;
+    let store = NetworkStore::new(rt.clone(), coord.clone(), ep, state.tmp_dir(), Some(cache))?.with_lane(lane);
     Ok(Repo::new(store, CoordIndex::new(rt, coord)))
 }
 
@@ -153,7 +156,7 @@ pub async fn run_folder(state: &State, f: &FolderConfig) -> Result<RunResult> {
         // up as empty.
         bail!("folder not found: {} (missing or on a drive that isn't connected)", f.path.display());
     }
-    let (repo, ep) = open_repo(state).await?;
+    let (repo, ep) = open_repo(state, Lane::Own).await?;
     let lock = state.lock("backup")?;
     let key = state.master_key()?;
     let (folder, opts) = (f.path.clone(), options(f));
@@ -171,7 +174,7 @@ pub async fn run_folder(state: &State, f: &FolderConfig) -> Result<RunResult> {
 
 /// Prune now, keeping replaced versions for `keep_days`.
 pub async fn prune_now(state: &State, keep_days: i64) -> Result<sparepact_backup::PruneStats> {
-    let (repo, ep) = open_repo(state).await?;
+    let (repo, ep) = open_repo(state, Lane::Own).await?;
     let lock = state.lock("prune")?;
     let key = state.master_key()?;
     let p = tokio::task::spawn_blocking(move || {
@@ -269,11 +272,16 @@ async fn tick(dir: &Path, standing: &SharedStanding) -> Result<()> {
                 ran |= outcome.is_ok();
             }
             match &outcome {
-                Ok(r) if r.stats.new_snapshot => info!(
-                    folder = %f.path.display(), snapshot = %r.snapshot.id, files = r.stats.files,
-                    packed_bytes = r.stats.packed_bytes, excluded = r.stats.excluded, checkpoints = r.stats.checkpoints,
-                    "automatic backup done"
-                ),
+                Ok(r) if r.stats.new_snapshot => {
+                    info!(
+                        folder = %f.path.display(), snapshot = %r.snapshot.id, files = r.stats.files,
+                        packed_bytes = r.stats.packed_bytes, excluded = r.stats.excluded, checkpoints = r.stats.checkpoints,
+                        "automatic backup done"
+                    );
+                    for line in r.net.speeds.summary() {
+                        info!(folder = %f.path.display(), "speed: {line}");
+                    }
+                }
                 Ok(_) => info!(folder = %f.path.display(), "automatic backup: no changes"),
                 Err(_) if busy => {}
                 Err(e) => warn!(folder = %f.path.display(), "automatic backup failed: {}", plain(e)),

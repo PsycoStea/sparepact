@@ -170,6 +170,10 @@ fn router(ctx: Ctx) -> Router {
         .route("/donating", get(pages::donating))
         .route("/donating/location", post(pages::donating_location))
         .route("/donating/repair-duty", post(pages::donating_repair_duty))
+        .route("/speed", get(pages::speed))
+        .route("/speed/normal", post(pages::speed_normal))
+        .route("/speed/rule/add", post(pages::speed_rule_add))
+        .route("/speed/rule/remove", post(pages::speed_rule_remove))
         .route("/devices", get(pages::devices))
         .route("/devices/link-code", post(pages::link_code))
         .route("/devices/remove", post(pages::device_remove))
@@ -337,7 +341,7 @@ pub fn shell_bare(title: &str, inner: &str) -> String {
 /// A donate-only device (no master key) gets no Folders or Restore.
 pub fn shell(title: &str, active: &str, me: &Me, device: &str, backs_up: bool, inner: &str) -> String {
     let mut nav = String::new();
-    for (path, label) in [("/", "Home"), ("/folders", "Folders"), ("/restore", "Restore"), ("/donating", "Donating"), ("/devices", "Devices")] {
+    for (path, label) in [("/", "Home"), ("/folders", "Folders"), ("/restore", "Restore"), ("/donating", "Donating"), ("/speed", "Speed"), ("/devices", "Devices")] {
         if !backs_up && matches!(path, "/folders" | "/restore") {
             continue;
         }
