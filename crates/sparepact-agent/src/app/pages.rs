@@ -854,11 +854,18 @@ pub async fn speed(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
     let (l, donating) = (&state.config.limits, state.config.can_donate);
     let mut h = String::from("<h1>Speed</h1>");
     write!(h, r#"<div class="card"><b>Now:</b> {}.</div>"#, esc(&limits::describe_now(l, donating))).unwrap();
-    h.push_str(
-        r#"<p>One upload and one download limit for all of Sparepact's traffic on this computer: your backups, donating and repair. Restores you start always run at full speed.</p>"#,
-    );
+    h.push_str(if state.config.can_backup {
+        r#"<p>One upload and one download limit for all of Sparepact's traffic on this computer: your backups, donating and repair. Restores you start always run at full speed.</p>"#
+    } else {
+        r#"<p>One upload and one download limit for all of Sparepact's traffic on this computer: donating and repair.</p>"#
+    });
     if donating {
-        h.push_str(r#"<p class="muted">Limits slow down other people's restores and backups that need this computer, so while it donates they can't go below 2 Mbps; other people's transfers go first and your backups use the rest. Serving speed is being measured and will count toward stars.</p>"#);
+        write!(
+            h,
+            r#"<p class="muted">Limits slow down other people's restores and backups that need this computer, so while it donates they can't go below 2 Mbps{}. Serving speed is being measured and will count toward stars.</p>"#,
+            if state.config.can_backup { "; other people's transfers go first and your backups use the rest" } else { "" }
+        )
+        .unwrap();
         let measured = coord_get::<DeviceList>(&state, "/v0/devices")
             .await
             .ok()
