@@ -257,10 +257,10 @@ fn restrict_dir(dir: &Path) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn cfg() -> Config {
+    pub(crate) fn cfg() -> Config {
         Config {
             coordinator: "http://c".into(),
             account_id: "a".into(),

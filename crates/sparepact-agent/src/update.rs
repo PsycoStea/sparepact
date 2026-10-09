@@ -26,7 +26,10 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    sync::{LazyLock, Mutex, OnceLock},
+    sync::{
+        LazyLock, Mutex, OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -37,8 +40,9 @@ use tracing::{info, warn};
 /// This build's version (`SPAREPACT_BUILD_VERSION` at build time overrides
 /// Cargo's, for lab builds).
 pub const VERSION: &str = match option_env!("SPAREPACT_BUILD_VERSION") {
-    Some(v) => v,
-    None => env!("CARGO_PKG_VERSION"),
+    // Set but empty counts as unset.
+    Some(v) if !v.is_empty() => v,
+    _ => env!("CARGO_PKG_VERSION"),
 };
 
 /// minisign public keys whose signatures are accepted (a new key ships in a
@@ -481,6 +485,43 @@ fn undo_update(dir: &Path, why: &str) -> Result<()> {
     restart()
 }
 
+// ------------------------------------------------------------------- busy
+
+/// App jobs (Back up now, restore) running in this process: an update waits
+/// for them, since restarting would cut them off.
+static APP_JOBS: AtomicUsize = AtomicUsize::new(0);
+
+/// Held while an app job runs.
+pub struct JobGuard(());
+
+impl JobGuard {
+    pub fn new() -> Self {
+        APP_JOBS.fetch_add(1, Ordering::SeqCst);
+        JobGuard(())
+    }
+}
+
+impl Default for JobGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for JobGuard {
+    fn drop(&mut self) {
+        APP_JOBS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// The backup lock, if nothing is running that an update would cut off (no
+/// app job, no backup or prune here or in another process).
+fn idle_lock(dir: &Path) -> Option<crate::state::Lock> {
+    if APP_JOBS.load(Ordering::SeqCst) > 0 {
+        return None;
+    }
+    crate::state::State::load(dir).ok()?.lock("update").ok()
+}
+
 // ------------------------------------------------------------------- check
 
 /// Nudged when the coordinator's minimum is newer than this version.
@@ -595,6 +636,12 @@ async fn check_inner(dir: &Path, base: &str, mode: &Mode) -> Result<(Option<Stri
 /// Swaps in a staged version (the work is stopped) and restarts into it.
 /// Returns only on failure, with the old version still in place.
 pub fn install(dir: &Path, staged: Staged) -> Result<()> {
+    // Held through the restart, so no backup starts in between (the lock's
+    // file is closed by exec).
+    let Some(_lock) = idle_lock(dir) else {
+        let _ = fs::remove_file(&staged.path);
+        bail!("a backup or restore is running: the update waits for it");
+    };
     let exe = exe().context("can't tell where this program is")?;
     if let Err(e) = swap(&exe, &staged) {
         let _ = fs::remove_file(&staged.path);
@@ -641,11 +688,18 @@ pub async fn run_loop(dir: PathBuf, tx: tokio::sync::mpsc::Sender<crate::service
         if tokio::time::Instant::now() < next {
             continue;
         }
+        // A backup or restore is running: look again in 15 min.
+        if idle_lock(&dir).is_none() {
+            next = tokio::time::Instant::now() + Duration::from_secs(every.min(900));
+            continue;
+        }
         next = tokio::time::Instant::now() + Duration::from_secs(every);
         if let Some(staged) = check(&dir, &base, &state.config.updates, now_secs()).await {
             if tx.send(crate::service::Request::Update(staged)).await.is_err() {
                 return;
             }
+            // Installing restarts this process; if it fails, try again in an hour.
+            next = tokio::time::Instant::now() + Duration::from_secs(every.min(3600));
         }
     }
 }
@@ -753,6 +807,23 @@ mod tests {
         undo_swap(&exe).unwrap();
         assert!(fs::read_to_string(&exe).unwrap().contains("0.2.0"));
         assert!(prev_path(&exe).exists());
+    }
+
+    #[test]
+    fn updates_wait_for_backups_and_app_jobs() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("dev");
+        let st = crate::state::State::create(&dir, crate::state::tests::cfg(), &sparepact_protocol::auth::DeviceKey::generate(), None).unwrap();
+        assert!(idle_lock(&dir).is_some());
+        let job = JobGuard::new();
+        assert!(idle_lock(&dir).is_none(), "an app job is running");
+        drop(job);
+        let backup = st.lock("backup").unwrap();
+        assert!(idle_lock(&dir).is_none(), "a backup holds the lock");
+        drop(backup);
+        let held = idle_lock(&dir).unwrap();
+        assert!(st.lock("backup").is_err(), "no backup starts during the swap");
+        drop(held);
     }
 
     #[test]

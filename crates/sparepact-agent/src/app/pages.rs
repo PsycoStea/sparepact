@@ -255,7 +255,10 @@ fn start_job(ctx: &Ctx, title: &str, fut: impl std::future::Future<Output = (boo
     }
     let ctx = ctx.clone();
     tokio::spawn(async move {
+        // An update waits while this runs.
+        let busy = crate::update::JobGuard::new();
         let (ok, lines) = fut.await;
+        drop(busy);
         if let Some(j) = ctx.job.lock().unwrap().as_mut() {
             j.finished = Some(now());
             j.ok = Some(ok);
