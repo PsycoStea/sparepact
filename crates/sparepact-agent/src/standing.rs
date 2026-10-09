@@ -55,6 +55,16 @@ pub fn describe(st: &Standing, this_device: &str, now: i64) -> Vec<String> {
             "! over the allowance for the whole grace period: old versions and deleted files are being trimmed (latest backups are kept)".into()
         });
     }
+    if st.download_cap_bytes > 0 {
+        let mut line = format!("Downloads: {} of {} in the last 30 days", size(st.downloaded_bytes), size(st.download_cap_bytes));
+        if st.download_extra_bytes > 0 {
+            line.push_str(&format!(", incl. {} extra", size(st.download_extra_bytes)));
+        }
+        out.push(line);
+        if let Some(w) = download_warning(st, now) {
+            out.push(format!("! {w}"));
+        }
+    }
     if !st.strikes.is_empty() {
         let clear = st.strikes_clear_at.map_or(String::new(), |c| format!(", wearing off in {} if no new one", days(c - now)));
         out.push(format!("! {} strike(s) for lost data{clear}", st.strikes.len()));
@@ -75,6 +85,21 @@ pub fn describe(st: &Standing, this_device: &str, now: i64) -> Vec<String> {
         out.push(format!("! {who} gets no new pieces {until}: {}", p.reason));
     }
     out
+}
+
+/// At 80% of the download cap or more: a warning in plain words
+/// (download-caps.md §4).
+pub fn download_warning(st: &Standing, now: i64) -> Option<String> {
+    let cap = st.download_cap_bytes;
+    if cap == 0 || st.downloaded_bytes * 5 < cap * 4 {
+        return None;
+    }
+    let more = st.download_frees_at.map_or(String::new(), |f| format!("; more becomes available in {}", days(f - now)));
+    Some(if st.downloaded_bytes >= cap {
+        format!("download cap reached: restoring file data is refused for now (backups carry on){more}")
+    } else {
+        format!("{} of {} downloaded in 30 days: near the download cap{more}", size(st.downloaded_bytes), size(cap))
+    })
 }
 
 #[cfg(test)]
@@ -126,5 +151,22 @@ mod tests {
         assert!(lines.iter().any(|l| l.starts_with("! over the allowance: new backups are paused") && l.contains("30 days")));
         let lines = describe(&Standing { donating: false, ..Default::default() }, "me", 0);
         assert!(lines.iter().any(|l| l.contains("no allowance yet")));
+    }
+
+    #[test]
+    fn download_cap_in_plain_words() {
+        let mut st = Standing { downloaded_bytes: 1_000_000_000, download_cap_bytes: 5_000_000_000, ..Default::default() };
+        let lines = describe(&st, "me", 0);
+        assert!(lines.iter().any(|l| l == "Downloads: 1.00 GB of 5.00 GB in the last 30 days"), "{lines:?}");
+        assert!(download_warning(&st, 0).is_none());
+        st.downloaded_bytes = 4_000_000_000;
+        st.download_frees_at = Some(3 * 86_400);
+        let w = download_warning(&st, 0).unwrap();
+        assert!(w.contains("near the download cap") && w.contains("3 days"), "{w}");
+        st.downloaded_bytes = 5_000_000_000;
+        st.download_extra_bytes = 1_000_000_000;
+        let lines = describe(&st, "me", 0);
+        assert!(lines.iter().any(|l| l.ends_with("incl. 1.00 GB extra")));
+        assert!(lines.iter().any(|l| l.starts_with("! download cap reached")));
     }
 }

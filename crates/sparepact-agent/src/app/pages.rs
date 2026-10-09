@@ -625,6 +625,16 @@ pub async fn restore_browse(AxState(ctx): AxState<Ctx>, me: Me, UrlPath(id): Url
         esc(&dest),
         urlenc(&here),
     );
+    // What the restore costs against the download cap (download-caps.md §4):
+    // known for everything and for one file; a folder's size isn't listed.
+    let estimate = if item.is_empty() {
+        Some(hd.bytes)
+    } else {
+        node.entries.iter().find(|e| e.kind == Kind::File && item == if path.is_empty() { e.name.clone() } else { format!("{path}/{}", e.name) }).map(|e| e.size)
+    };
+    if let Ok(AccountStatus { standing: Some(st), .. }) = coord_get::<AccountStatus>(&state, "/v0/account").await {
+        h.push_str(&download_note(&st, estimate, now()));
+    }
     h.push_str(r#"<div class="card"><table><tr><th>Name</th><th class="num">Size</th><th></th></tr>"#);
     if !path.is_empty() {
         let up = path.rsplit_once('/').map_or(String::new(), |(a, _)| a.to_string());
@@ -640,6 +650,33 @@ pub async fn restore_browse(AxState(ctx): AxState<Ctx>, me: Me, UrlPath(id): Url
     }
     h.push_str("</table></div>");
     page(&me, &state, "Restore", "/restore", &h)
+}
+
+/// "This restore is about 12 GB; 40 GB of downloads left in the last 30 days."
+/// Restores fetch whole blocks (up to 64 MB each) and compressed, so the
+/// size of the files is an estimate.
+fn download_note(st: &sparepact_protocol::Standing, estimate: Option<u64>, t: i64) -> String {
+    if st.download_cap_bytes == 0 {
+        return String::new();
+    }
+    let left = st.download_cap_bytes.saturating_sub(st.downloaded_bytes);
+    let mut text = match estimate {
+        Some(b) => format!("This restore is about {}; {} of downloads left in the last 30 days.", size(b), size(left)),
+        None => format!("{} of downloads left in the last 30 days.", size(left)),
+    };
+    let short = estimate.is_some_and(|b| b > left);
+    if let Some(w) = crate::standing::download_warning(st, t) {
+        text = format!("{text} {}", capitalise(&w));
+    } else if short {
+        text.push_str(" That isn't enough for all of it: the restore stops when the cap is reached.");
+    }
+    let class = if short || left == 0 { "card warn" } else { "card" };
+    format!(r#"<div class="{class}">{}</div>"#, esc(&text))
+}
+
+fn capitalise(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
 }
 
 #[derive(Deserialize)]
@@ -1306,6 +1343,19 @@ pub async fn setup_done(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<DoneFo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restore_cost_against_the_download_cap() {
+        let mut st = sparepact_protocol::Standing { downloaded_bytes: 2_000_000_000, download_cap_bytes: 10_000_000_000, ..Default::default() };
+        let n = download_note(&st, Some(3_000_000_000), 0);
+        assert!(n.contains("This restore is about 3.00 GB; 8.00 GB of downloads left") && n.contains(r#"class="card""#), "{n}");
+        let n = download_note(&st, Some(9_000_000_000), 0);
+        assert!(n.contains("isn&#39;t enough") && n.contains("card warn"), "{n}");
+        assert!(download_note(&st, None, 0).starts_with(r#"<div class="card">8.00 GB of downloads left"#));
+        st.downloaded_bytes = 10_000_000_000;
+        assert!(download_note(&st, None, 0).contains("Download cap reached"));
+        assert_eq!(download_note(&sparepact_protocol::Standing::default(), Some(1), 0), "");
+    }
 
     #[test]
     fn dates_and_overwrite_guard() {

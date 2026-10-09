@@ -408,6 +408,20 @@ pub struct Standing {
     pub over_since: Option<i64>,
     #[serde(default)]
     pub grace_ends: Option<i64>,
+    /// Download cap (docs/research/download-caps.md): bytes downloaded in the
+    /// last 30 days (download size, repairs free), and the cap: 1.5x
+    /// `used_bytes`, at least 5 GB, plus `download_extra_bytes` granted by an
+    /// admin within the same 30 days. Over it, file data is refused.
+    #[serde(default)]
+    pub downloaded_bytes: u64,
+    #[serde(default)]
+    pub download_cap_bytes: u64,
+    #[serde(default)]
+    pub download_extra_bytes: u64,
+    /// When the oldest counted download stops counting (more becomes
+    /// available then).
+    #[serde(default)]
+    pub download_frees_at: Option<i64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

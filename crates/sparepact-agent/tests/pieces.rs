@@ -41,12 +41,23 @@ fn now() -> i64 {
 }
 
 async fn donor(dir: &Path, quota: u64) -> Donor {
+    donor_pinned(dir, quota, true).await
+}
+
+/// A donor as the service runs it (tickets required), with the coordinator's
+/// key pinned or not yet.
+async fn donor_pinned(dir: &Path, quota: u64, pinned: bool) -> Donor {
     let key = DeviceKey::generate();
     let id = key.device_id();
     let ep = device_endpoint(&key, vec![PIECE_ALPN.to_vec()]).await.unwrap();
     let loc = LocationConfig { path: dir.join("pieces"), bytes: quota };
     let coord = DeviceKey::generate();
-    let store = Arc::new(PieceStore::open(vec![loc], key).unwrap().with_coordinator_key(Some(coord.device_id())));
+    let store = Arc::new(
+        PieceStore::open(vec![loc], key)
+            .unwrap()
+            .with_coordinator_key(pinned.then(|| coord.device_id()))
+            .requiring_tickets(),
+    );
     let (accept_ep, s) = (ep.clone(), store.clone());
     tokio::spawn(async move {
         while let Some(incoming) = accept_ep.accept().await {
@@ -285,5 +296,32 @@ async fn tickets_are_required_to_store_and_fetch() {
     assert_eq!(
         fetch_piece(&conn, &block, 1, Some(&d.fetch_ticket(&block, 1, &ep)), &back, Lane::Free).await.unwrap().bytes,
         hs[1].piece_len
+    );
+}
+
+/// A donor that doesn't know the coordinator's key yet refuses everything
+/// rather than serve unchecked (download-caps.md: the cap relies on fetch
+/// tickets), and accepts tickets once the key is pinned.
+#[tokio::test(flavor = "multi_thread")]
+async fn without_the_coordinators_key_nothing_is_served() {
+    let t = tempfile::tempdir().unwrap();
+    let d = donor_pinned(t.path(), 10_000_000, false).await;
+    let (block, hs) = pieces(t.path());
+    let (ep, conn) = owner_conn(&d).await;
+    let file = t.path().join("p02.piece");
+    for h in [hs[2].clone(), d.ticketed(&hs[2])] {
+        let err = store_piece(&conn, &h, &file, Lane::Free).await.unwrap_err();
+        assert!(err.to_string().contains("doesn't know the coordinator's key"), "{err}");
+    }
+    let back = t.path().join("back");
+    let err = fetch_piece(&conn, &block, 2, None, &back, Lane::Free).await.unwrap_err();
+    assert!(err.to_string().contains("doesn't know the coordinator's key"), "{err}");
+
+    d.store.set_coordinator_key(d.coord.device_id());
+    store_piece(&conn, &d.ticketed(&hs[2]), &file, Lane::Free).await.unwrap();
+    assert!(fetch_piece(&conn, &block, 2, None, &back, Lane::Free).await.unwrap_err().to_string().contains("no fetch ticket"));
+    assert_eq!(
+        fetch_piece(&conn, &block, 2, Some(&d.fetch_ticket(&block, 2, &ep)), &back, Lane::Free).await.unwrap().bytes,
+        hs[2].piece_len
     );
 }

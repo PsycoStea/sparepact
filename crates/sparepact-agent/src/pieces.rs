@@ -22,7 +22,7 @@ use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, RwLock,
         atomic::{AtomicUsize, Ordering},
     },
     time::Instant,
@@ -205,19 +205,50 @@ pub struct PieceStore {
     key: DeviceKey,
     /// The coordinator's public key. When known, every STORE and FETCH needs
     /// a ticket it signed (docs/research/exposing-the-coordinator.md C, D).
-    coordinator_key: Option<String>,
+    coordinator_key: RwLock<Option<String>>,
+    /// Without a known key, refuse STORE and FETCH rather than serve them
+    /// unchecked: the download cap relies on fetch tickets
+    /// (docs/research/download-caps.md). Only tests without tickets leave it off.
+    require_tickets: bool,
 }
 
 impl PieceStore {
     pub fn open(cfgs: Vec<LocationConfig>, key: DeviceKey) -> Result<Self> {
         let locs = Locations::open(&cfgs);
-        Ok(Self { locs: Mutex::new(locs), cfgs, key, coordinator_key: None })
+        Ok(Self { locs: Mutex::new(locs), cfgs, key, coordinator_key: RwLock::new(None), require_tickets: false })
     }
 
     /// Require the coordinator's tickets for every STORE and FETCH.
-    pub fn with_coordinator_key(mut self, key: Option<String>) -> Self {
-        self.coordinator_key = key;
+    pub fn with_coordinator_key(self, key: Option<String>) -> Self {
+        *self.coordinator_key.write().unwrap() = key;
         self
+    }
+
+    /// Refuse every STORE and FETCH until the coordinator's key is known.
+    pub fn requiring_tickets(mut self) -> Self {
+        self.require_tickets = true;
+        self
+    }
+
+    /// The coordinator's key, once pinned after startup.
+    pub fn set_coordinator_key(&self, key: String) {
+        *self.coordinator_key.write().unwrap() = Some(key);
+    }
+
+    pub fn knows_coordinator_key(&self) -> bool {
+        self.coordinator_key.read().unwrap().is_some()
+    }
+
+    /// The key to check tickets with; `Err` when tickets are required but the
+    /// key isn't known yet, `Ok(None)` when tickets aren't checked (tests).
+    fn ticket_key(&self) -> std::result::Result<Option<String>, String> {
+        match self.coordinator_key.read().unwrap().clone() {
+            Some(k) => Ok(Some(k)),
+            None if self.require_tickets => {
+                Err("this donor doesn't know the coordinator's key yet, so it can't check tickets".into())
+            }
+            None => Ok(None),
+        }
     }
 
     pub fn used(&self) -> u64 {
@@ -366,7 +397,7 @@ impl PieceStore {
         if !is_hex_id(&h.piece_hash, 32) || h.piece_len == 0 || h.piece_len > MAX_PIECE {
             bail!("invalid store request");
         }
-        if let Some(coord) = &self.coordinator_key {
+        if let Some(coord) = &self.ticket_key().map_err(|e| anyhow!(e))? {
             let ticket = h.ticket.as_ref().ok_or_else(|| anyhow!("no store ticket from the coordinator"))?;
             verify_store_ticket(
                 coord,
@@ -449,16 +480,17 @@ impl PieceStore {
 
     async fn fetch(&self, h: &FetchHeader, send: &mut SendStream, remote: &str) -> Result<()> {
         check_addr(&h.block_id, h.index)?;
-        if let Some(coord) = &self.coordinator_key {
-            let allowed = h.ticket.as_ref().map_or(Err("no fetch ticket from the coordinator".to_string()), |t| {
-                verify_fetch_ticket(coord, &h.block_id, h.index, &self.key.device_id(), remote, t, now())
+        let allowed = self.ticket_key().and_then(|coord| match coord {
+            None => Ok(()),
+            Some(coord) => h.ticket.as_ref().map_or(Err("no fetch ticket from the coordinator".to_string()), |t| {
+                verify_fetch_ticket(&coord, &h.block_id, h.index, &self.key.device_id(), remote, t, now())
                     .map_err(|e| format!("fetch ticket refused: {e}"))
-            });
-            if let Err(why) = allowed {
-                write_frame(send, &Reply { error: Some(why), ..Default::default() }).await?;
-                send.finish()?;
-                return Ok(());
-            }
+            }),
+        });
+        if let Err(why) = allowed {
+            write_frame(send, &Reply { error: Some(why), ..Default::default() }).await?;
+            send.finish()?;
+            return Ok(());
         }
         let opened = match self.locate(&h.block_id, h.index) {
             Ok(Some((path, _))) => fs::File::open(&path).await.ok(),

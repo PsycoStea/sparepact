@@ -72,12 +72,13 @@ pub async fn run(state: &State, opts: RunOptions) -> Result<()> {
         crate::pinned_coordinator_key(state, &crate::coord::Coordinator::new(&cfg.coordinator, state.device_key()?))
             .await;
     if coord_key.is_none() && cfg.can_donate {
-        warn!(
-            "the coordinator's key isn't known yet: pieces are accepted without tickets until it is (restart to retry)"
-        );
+        warn!("the coordinator's key isn't known yet: pieces are refused until it is (retried at every check-in)");
     }
-    let store =
-        Arc::new(PieceStore::open(state.donation_locations(), state.device_key()?)?.with_coordinator_key(coord_key));
+    let store = Arc::new(
+        PieceStore::open(state.donation_locations(), state.device_key()?)?
+            .with_coordinator_key(coord_key)
+            .requiring_tickets(),
+    );
     let coord = Arc::new(Coordinator::new(&cfg.coordinator, key));
     // Backup devices repair their own blocks, donors on repair duty other
     // people's (no key is needed either way); the daemon's endpoint dials out.
@@ -141,6 +142,13 @@ pub async fn run(state: &State, opts: RunOptions) -> Result<()> {
                 Ok(()) => reconcile_due = false,
                 Err(e) => warn!("reconcile failed: {e:#}"),
             }
+        }
+        if cfg.can_donate
+            && !store.knows_coordinator_key()
+            && let Some(k) = crate::pinned_coordinator_key(state, &coord).await
+        {
+            info!("the coordinator's key is known now: pieces with tickets are accepted");
+            store.set_coordinator_key(k);
         }
         let rate = crate::limits::now_rate();
         let transfers = crate::transfers::take(&state.dir);
