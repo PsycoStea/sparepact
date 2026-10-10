@@ -205,6 +205,18 @@ enum Cmd {
         #[arg(long, default_value_t = DEFAULT_RETENTION_SECS / 86_400)]
         keep_days: i64,
     },
+    /// Internal (Windows updates): run by the previous version to start the
+    /// new one, and put itself back if the new one stops before checking in.
+    #[command(hide = true)]
+    UpdateWatch {
+        #[arg(long)]
+        exe: PathBuf,
+        #[arg(long)]
+        to: String,
+        /// The service's arguments.
+        #[arg(last = true)]
+        args: Vec<std::ffi::OsString>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -659,6 +671,7 @@ async fn real_main() -> Result<()> {
                 println!("{line}");
             }
         }
+        Cmd::UpdateWatch { exe, to, args } => sparepact_agent::update::watch(&dir, &exe, &to, &args)?,
         Cmd::RecoveryKit => {
             let state = State::load(&dir)?;
             // A donate-only account's kit holds just the code; the

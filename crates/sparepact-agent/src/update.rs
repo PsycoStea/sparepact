@@ -396,8 +396,11 @@ fn undo_swap(exe: &Path) -> Result<()> {
     {
         // The failed version may still be running: move it aside first.
         let aside = exe.with_extension("bad.exe");
-        let _ = fs::remove_file(&aside);
-        fs::rename(exe, &aside)?;
+        // Already moved aside if a try before this one failed at the copy.
+        if exe.exists() {
+            let _ = fs::remove_file(&aside);
+            fs::rename(exe, &aside)?;
+        }
         fs::copy(&prev, exe)?;
     }
     Ok(())
@@ -651,7 +654,97 @@ pub fn install(dir: &Path, staged: Staged) -> Result<()> {
         s.pending = Some(Pending { from: VERSION.to_string(), to: staged.version.clone(), at: now_secs(), starts: 0 })
     });
     info!(from = VERSION, to = %staged.version, "updated: restarting into the new version");
+    restart_into(dir, &staged.version)
+}
+
+/// Restarts into a version just swapped in. Unix: `exec`, and systemd or
+/// launchd start it again if it stops. Windows: a scheduled task doesn't
+/// restart a program that stops, so a new version that stops before its
+/// first check-in stayed down until started by hand 3 more times (lab
+/// 2026-10-10). So this version stays on as a watcher (`update-watch`, run
+/// from `.prev.exe`) that starts the new one and puts itself back if the new
+/// one stops first; this process exits, letting go of the app's port.
+fn restart_into(dir: &Path, to: &str) -> Result<()> {
+    #[cfg(windows)]
+    {
+        let exe = exe().context("can't tell where this program is")?;
+        let args: Vec<_> = std::env::args_os().skip(1).collect();
+        let watcher = std::process::Command::new(prev_path(&exe))
+            .arg("--state")
+            .arg(dir)
+            .args(["update-watch", "--to", to, "--exe"])
+            .arg(&exe)
+            .arg("--")
+            .args(&args)
+            .spawn();
+        match watcher {
+            Ok(_) => std::process::exit(0),
+            // Unwatched is still better than not restarting.
+            Err(e) => warn!("starting the update's watcher: {e:#}; restarting without one"),
+        }
+    }
+    let _ = (dir, to);
     restart()
+}
+
+/// What the watcher does next.
+#[derive(Debug, PartialEq, Eq)]
+pub enum WatchStep {
+    Wait,
+    /// The update to `to` checked in (or was undone by the new version
+    /// itself), or the confirm window passed: nothing left to watch.
+    Done,
+    /// The new version stopped before its first check-in.
+    Undo,
+}
+
+pub fn watch_step(pending: Option<&Pending>, to: &str, exited: bool, timed_out: bool) -> WatchStep {
+    if !pending.is_some_and(|p| p.to == to) {
+        return WatchStep::Done;
+    }
+    if exited {
+        WatchStep::Undo
+    } else if timed_out {
+        WatchStep::Done
+    } else {
+        WatchStep::Wait
+    }
+}
+
+/// `update-watch` (Windows, see `restart_into`): starts the new version at
+/// `exe` with the service's arguments and waits for its first check-in. If
+/// it stops first, puts this version back, skips the new one, and starts
+/// this one. Stops watching after the confirm window: from then on the new
+/// version undoes itself if it can't check in (`run_loop`).
+pub fn watch(dir: &Path, exe: &Path, to: &str, args: &[std::ffi::OsString]) -> Result<()> {
+    let start = || std::process::Command::new(exe).args(args).env("SPAREPACT_RESTARTED", "1").spawn();
+    let mut child = start().context("starting the new version")?;
+    let until = std::time::Instant::now() + Duration::from_secs(confirm_within_secs().max(0) as u64 + 120);
+    loop {
+        std::thread::sleep(Duration::from_secs(2));
+        let exited = child.try_wait()?.is_some();
+        match watch_step(Status::load(dir).pending.as_ref(), to, exited, std::time::Instant::now() >= until) {
+            WatchStep::Wait => {}
+            WatchStep::Done => return Ok(()),
+            WatchStep::Undo => break,
+        }
+    }
+    warn!(version = to, "undoing the update: the new version stopped before its first check-in");
+    // The stopped version's file can stay locked for a moment.
+    let mut tries = 0;
+    while let Err(e) = undo_swap(exe) {
+        tries += 1;
+        if tries == 10 {
+            return Err(e).context("putting the previous version back");
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    Status::change(dir, |s| {
+        s.pending = None;
+        s.undone = Some(Done { from: to.to_string(), to: VERSION.to_string(), at: now_secs() });
+    });
+    start().context("starting the previous version again")?;
+    Ok(())
 }
 
 /// The service's updater: checks a few minutes after start, then daily (or
@@ -824,6 +917,49 @@ mod tests {
         let held = idle_lock(&dir).unwrap();
         assert!(st.lock("backup").is_err(), "no backup starts during the swap");
         drop(held);
+    }
+
+    #[test]
+    fn watch_steps() {
+        let p = Pending { from: "1.0.0".into(), to: "1.0.1".into(), at: 0, starts: 1 };
+        assert_eq!(watch_step(Some(&p), "1.0.1", false, false), WatchStep::Wait);
+        assert_eq!(watch_step(Some(&p), "1.0.1", true, false), WatchStep::Undo, "stopped before checking in");
+        assert_eq!(watch_step(Some(&p), "1.0.1", true, true), WatchStep::Undo);
+        assert_eq!(watch_step(Some(&p), "1.0.1", false, true), WatchStep::Done, "past the confirm window");
+        assert_eq!(watch_step(None, "1.0.1", true, false), WatchStep::Done, "checked in, then stopped");
+        assert_eq!(watch_step(Some(&p), "1.0.2", true, false), WatchStep::Done, "some other update");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watcher_puts_the_previous_version_back() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let exe = d.path().join("sparepact-agent");
+        let script = |path: &Path, body: &str| {
+            fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        // The new version fails at once; the previous one leaves a mark.
+        script(&exe, "exit 1");
+        let mark = d.path().join("previous-started");
+        script(&prev_path(&exe), &format!("touch {}", mark.display()));
+        Status::change(d.path(), |s| {
+            s.pending = Some(Pending { from: VERSION.into(), to: "99.0.0".into(), at: 0, starts: 1 })
+        });
+        watch(d.path(), &exe, "99.0.0", &[]).unwrap();
+        let s = Status::load(d.path());
+        assert_eq!(s.pending, None);
+        let undone = s.undone.unwrap();
+        assert_eq!((undone.from.as_str(), undone.to.as_str()), ("99.0.0", VERSION));
+        assert_eq!(fs::read(&exe).unwrap(), fs::read(prev_path(&exe)).unwrap(), "previous version back in place");
+        for _ in 0..50 {
+            if mark.exists() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        panic!("the previous version wasn't started again");
     }
 
     #[test]
