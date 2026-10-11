@@ -1,0 +1,21 @@
+#!/bin/sh
+# Stops every person's service on removal; an upgrade leaves them running
+# (postinst restarts them on the new version).
+set -e
+
+unit=sparepact-agent
+
+if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
+  for f in /etc/systemd/system/multi-user.target.wants/"$unit@"*.service; do
+    [ -L "$f" ] || continue
+    systemctl disable --now "$(basename "$f")" || true
+  done
+  systemctl stop "$unit@*.service" || true
+  cat <<'MSG'
+Sparepact has stopped. Each person's Sparepact folder (~/.local/share/sparepact:
+device keys and settings) is kept, so reinstalling carries on where it left off.
+If this device donated space and isn't coming back, reinstall and run
+`sparepact-agent leave` first: it hands the pieces it holds for others on to
+other devices, and uninstalling without it leaves them missing.
+MSG
+fi

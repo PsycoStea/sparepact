@@ -192,6 +192,11 @@ fn router(ctx: Ctx) -> Router {
 /// service's page is running.
 pub fn url(dir: &Path) -> Result<String> {
     let f: AppFile = serde_json::from_slice(&fs::read(dir.join("app.json")).context("the Sparepact service hasn't started its page (is it running?)")?)?;
+    // app.json stays after the service stops: check the page answers.
+    let addr = SocketAddr::from(([127, 0, 0, 1], f.port));
+    if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(2)).is_err() {
+        anyhow::bail!("the Sparepact service isn't running (nothing answers on port {})", f.port);
+    }
     let secret = fs::read_to_string(secret_path(dir))?.trim().to_string();
     Ok(format!("http://127.0.0.1:{}/login?t={secret}", f.port))
 }

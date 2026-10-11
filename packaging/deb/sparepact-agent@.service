@@ -1,0 +1,23 @@
+# One Sparepact service per person, run as them so backups can read their
+# files (docs/research/packaging.md decision 1). The installer enables it
+# for the user who ran apt; for anyone else:
+#   sudo systemctl enable --now sparepact-agent@<user>
+# State: ~<user>/.local/share/sparepact (systemd sets HOME for User=).
+[Unit]
+Description=Sparepact agent for %i
+Documentation=https://sparepact.psyconet.co.za/download
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=%i
+ExecStart=/usr/bin/sparepact-agent run
+# apt owns the binary: the agent announces new versions instead of
+# installing them, with the apt command.
+Environment=SPAREPACT_PACKAGE=deb
+Restart=always
+RestartSec=10
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

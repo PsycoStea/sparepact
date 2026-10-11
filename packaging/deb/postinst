@@ -1,0 +1,56 @@
+#!/bin/sh
+# Starts the service for the person who installed the package, or restarts
+# the running ones on the new binary after an upgrade
+# (docs/research/packaging.md).
+set -e
+
+unit=sparepact-agent
+wants=/etc/systemd/system/multi-user.target.wants
+
+# The person who ran apt: sudo sets SUDO_USER, pkexec PKEXEC_UID. Never root.
+installer() {
+  u=""
+  if [ -n "${SUDO_USER:-}" ]; then
+    u="$SUDO_USER"
+  elif [ -n "${PKEXEC_UID:-}" ]; then
+    u="$(getent passwd "$PKEXEC_UID" | cut -d: -f1)"
+  fi
+  if [ -n "$u" ] && [ "$u" != root ] && getent passwd "$u" >/dev/null; then
+    echo "$u"
+  fi
+}
+
+# An agent set up by hand (a user unit, or one running now): a second one
+# on the same folder would hold the same pieces twice.
+by_hand() {
+  home="$(getent passwd "$1" | cut -d: -f6)"
+  [ -e "$home/.config/systemd/user/default.target.wants/$unit.service" ] && return 0
+  command -v pgrep >/dev/null && pgrep -u "$1" -x "$unit" >/dev/null && return 0
+  return 1
+}
+
+if [ "$1" = configure ]; then
+  if [ ! -d /run/systemd/system ]; then
+    echo "Sparepact: no systemd here; start the service yourself with: sparepact-agent run"
+    exit 0
+  fi
+  systemctl daemon-reload || true
+  if ls "$wants/$unit@"*.service >/dev/null 2>&1; then
+    # Upgrade or reinstall: the services already set up keep running, now
+    # on the new version.
+    systemctl try-restart "$unit@*.service" || true
+  else
+    u="$(installer)"
+    if [ -z "$u" ]; then
+      echo "Sparepact: start it for your user with: sudo systemctl enable --now $unit@<your user name>"
+    elif by_hand "$u"; then
+      echo "Sparepact: $u already runs an agent set up by hand, so this one wasn't started."
+      echo "To switch to the installed one (same folder, nothing is set up again):"
+      echo "  systemctl --user disable --now $unit    (as $u; or stop the one running)"
+      echo "  sudo systemctl enable --now $unit@$u"
+    else
+      systemctl enable --now "$unit@$u.service"
+      echo "Sparepact is running for $u. Open it from the menu (Sparepact) or with: sparepact-agent app"
+    fi
+  fi
+fi

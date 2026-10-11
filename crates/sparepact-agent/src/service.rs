@@ -63,6 +63,7 @@ pub struct ServiceOptions {
 
 /// Runs until Ctrl-C (or the work stops on its own).
 pub async fn run(dir: PathBuf, opts: ServiceOptions) -> Result<()> {
+    let _one = crate::state::service_lock(&dir, std::time::Duration::from_secs(30))?;
     let (tx, mut rx) = mpsc::channel::<Request>(8);
     if let Err(e) = crate::update::on_start(&dir) {
         warn!("couldn't undo the update: {e:#}");

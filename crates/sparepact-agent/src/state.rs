@@ -201,6 +201,39 @@ impl State {
     }
 }
 
+/// One service per state folder (`service.lock`): two would donate the same
+/// pieces and run the same backups. Waits up to `wait` for the holder to go,
+/// since a restarted agent can start just before the old one has exited
+/// (the Windows update watcher). An OS file lock like `State::lock`; closed
+/// on `exec` (CLOEXEC), so an update on Unix takes it over.
+pub fn service_lock(dir: &Path, wait: std::time::Duration) -> Result<Lock> {
+    fs::create_dir_all(dir)?;
+    let path = dir.join("service.lock");
+    let mut f = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path)?;
+    let until = std::time::Instant::now() + wait;
+    loop {
+        match fs4::FileExt::try_lock(&f) {
+            Ok(()) => {
+                f.set_len(0)?;
+                writeln!(f, "{}", std::process::id())?;
+                return Ok(Lock { _file: f });
+            }
+            Err(fs4::TryLockError::WouldBlock) if std::time::Instant::now() < until => {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+            Err(fs4::TryLockError::WouldBlock) => {
+                let holder = fs::read_to_string(&path).unwrap_or_default();
+                bail!(
+                    "another Sparepact service is already running on {} (process {}): stop it first",
+                    dir.display(),
+                    holder.trim()
+                )
+            }
+            Err(fs4::TryLockError::Error(e)) => return Err(e.into()),
+        }
+    }
+}
+
 /// Held while a backup or prune runs; closing the file releases the lock.
 pub struct Lock {
     _file: fs::File,
@@ -322,6 +355,23 @@ pub(crate) mod tests {
         assert!(err.to_string().contains("another backup or prune is running"), "{err}");
         drop(held);
         st.lock("prune").expect("released when dropped");
+    }
+
+    #[test]
+    fn one_service_per_state_folder() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("not-yet-created");
+        let held = service_lock(&dir, std::time::Duration::ZERO).expect("creates the folder");
+        let err = service_lock(&dir, std::time::Duration::from_millis(600)).err().expect("second service refused");
+        assert!(err.to_string().contains(&format!("already running on {} (process {})", dir.display(), std::process::id())), "{err}");
+        // The holder exits while the next one waits: it takes over.
+        let waiter = std::thread::spawn({
+            let dir = dir.clone();
+            move || service_lock(&dir, std::time::Duration::from_secs(10)).map(|_| ())
+        });
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        drop(held);
+        waiter.join().unwrap().expect("takes the lock once it's free");
     }
 
     #[test]

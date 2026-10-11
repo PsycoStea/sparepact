@@ -71,6 +71,23 @@ pub fn platform() -> String {
     format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS)
 }
 
+/// The system package this agent was installed from, if any: the `.deb`'s
+/// unit sets `SPAREPACT_PACKAGE=deb`. Packaged installs never replace their
+/// own binary (the package manager owns it); the notice names the package.
+pub fn package() -> Option<String> {
+    std::env::var("SPAREPACT_PACKAGE").ok().filter(|p| !p.is_empty())
+}
+
+/// The `.deb` file for `version` on this computer, as `release.sh` names it.
+pub fn deb_name(version: &str) -> String {
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        a => a,
+    };
+    format!("sparepact-agent_{version}_{arch}.deb")
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
@@ -194,6 +211,9 @@ pub struct Status {
     /// The last update that was undone; its version is skipped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub undone: Option<Done>,
+    /// The service's `package()`, recorded at start for `status`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<String>,
 }
 
 static STATUS_LOCK: Mutex<()> = Mutex::new(());
@@ -227,6 +247,7 @@ pub fn effective_mode(cfg: &Mode) -> Option<Mode> {
     match std::env::var("SPAREPACT_UPDATES").ok().as_deref() {
         Some("off") => None,
         Some("notify") => Some(Mode::Notify),
+        _ if package().is_some() => Some(Mode::Notify),
         _ if cfg == &Mode::Auto && exe().is_some_and(|e| can_replace(&e)) => Some(Mode::Auto),
         _ => Some(Mode::Notify),
     }
@@ -235,7 +256,13 @@ pub fn effective_mode(cfg: &Mode) -> Option<Mode> {
 /// Plain-words lines for `status` and the app (`!` marks a warning).
 pub fn describe(dir: &Path, cfg: &Mode, base: &str, now: i64) -> Vec<String> {
     let s = Status::load(dir);
-    let mode = effective_mode(cfg);
+    // `status` in a terminal doesn't have the service's environment: the
+    // service records its package in update.json.
+    let pkg = package().or_else(|| s.package.clone());
+    let mode = match effective_mode(cfg) {
+        Some(Mode::Auto) if pkg.is_some() => Some(Mode::Notify),
+        m => m,
+    };
     let mut out = Vec::new();
     let how = match &mode {
         None => "updates are off here".to_string(),
@@ -248,9 +275,14 @@ pub fn describe(dir: &Path, cfg: &Mode, base: &str, now: i64) -> Vec<String> {
             out.push(format!("version {VERSION} · {l} didn't work properly here and was undone · {how}"))
         }
         Some(l) if newer(l, VERSION) => {
-            let what = match &mode {
-                Some(Mode::Auto) => "it installs itself shortly".to_string(),
-                _ => format!("get it from {}/download", base.trim_end_matches('/')),
+            let base = base.trim_end_matches('/');
+            let what = match (&mode, pkg.as_deref()) {
+                (Some(Mode::Auto), _) => "it installs itself shortly".to_string(),
+                (_, Some("deb")) => {
+                    let deb = deb_name(l);
+                    format!("get it from {base}/download/{deb} and install it with `sudo apt install ./{deb}`")
+                }
+                _ => format!("get it from {base}/download"),
             };
             out.push(format!("version {VERSION} · {l} is available: {what}"));
         }
@@ -433,17 +465,20 @@ pub fn on_start(dir: &Path) -> Result<()> {
     if std::env::var_os("SPAREPACT_RESTARTED").is_some() {
         std::thread::sleep(Duration::from_secs(3));
     }
-    let undo = Status::change(dir, |s| match &mut s.pending {
-        Some(p) if p.to == VERSION => {
-            p.starts += 1;
-            p.starts > MAX_STARTS
+    let undo = Status::change(dir, |s| {
+        s.package = package();
+        match &mut s.pending {
+            Some(p) if p.to == VERSION => {
+                p.starts += 1;
+                p.starts > MAX_STARTS
+            }
+            Some(_) => {
+                // Running something else (put back by hand): nothing to confirm.
+                s.pending = None;
+                false
+            }
+            None => false,
         }
-        Some(_) => {
-            // Running something else (put back by hand): nothing to confirm.
-            s.pending = None;
-            false
-        }
-        None => false,
     });
     if undo {
         undo_update(dir, "it kept failing to start")?;
@@ -981,5 +1016,25 @@ mod tests {
         assert!(lines.iter().any(|l| l.starts_with("! this version is older")), "{lines:?}");
         assert!(after_checkin(d.path(), Some("98.0.0"), 2000));
         assert!(!after_checkin(d.path(), None, 2000));
+    }
+
+    #[test]
+    fn a_deb_install_names_the_package() {
+        let d = tempfile::tempdir().unwrap();
+        // Recorded by the service; `status` in a terminal has no SPAREPACT_PACKAGE.
+        Status::change(d.path(), |s| {
+            s.checked_at = Some(1000);
+            s.latest = Some("99.0.0".into());
+            s.package = Some("deb".into());
+        });
+        let lines = describe(d.path(), &Mode::Auto, "https://c.example", 1060);
+        let deb = deb_name("99.0.0");
+        assert!(deb == "sparepact-agent_99.0.0_amd64.deb" || deb == "sparepact-agent_99.0.0_arm64.deb", "{deb}");
+        assert!(
+            lines[0].contains(&format!("99.0.0 is available: get it from https://c.example/download/{deb} and install it with `sudo apt install ./{deb}`")),
+            "{lines:?}"
+        );
+        Status::change(d.path(), |s| s.latest = None);
+        assert!(describe(d.path(), &Mode::Auto, "https://c.example", 1060)[0].contains("updates are announced only"));
     }
 }

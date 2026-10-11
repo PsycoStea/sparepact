@@ -1,0 +1,11 @@
+#!/bin/sh
+# Purge removes what the package set up, never anyone's Sparepact folder
+# (keys and recovery kit live there, in their home).
+set -e
+
+if [ "$1" = purge ]; then
+  rm -f /etc/systemd/system/multi-user.target.wants/sparepact-agent@*.service
+fi
+if { [ "$1" = remove ] || [ "$1" = purge ]; } && [ -d /run/systemd/system ]; then
+  systemctl daemon-reload || true
+fi

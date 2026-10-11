@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Sparepact
+GenericName=Backup
+Comment=Back up your files and donate spare space
+Exec=sparepact-agent app
+Icon=folder-remote
+Terminal=false
+Categories=Utility;Archiving;Network;
+Keywords=backup;restore;storage;

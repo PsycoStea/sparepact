@@ -464,7 +464,15 @@ async fn real_main() -> Result<()> {
             .await?;
         }
         Cmd::App { print } => {
-            let url = sparepact_agent::app::url(&dir)?;
+            let url = sparepact_agent::app::url(&dir).map_err(|e| {
+                // Installed from the .deb: its service is per user and enabled once.
+                if std::path::Path::new("/usr/lib/systemd/system/sparepact-agent@.service").exists() {
+                    let user = std::env::var("USER").unwrap_or_else(|_| "<your user name>".into());
+                    e.context(format!("start the service for you with: sudo systemctl enable --now sparepact-agent@{user}"))
+                } else {
+                    e
+                }
+            })?;
             if print || !open_browser(&url) {
                 println!("open this address in your browser (it's only for you; don't share it):");
                 println!("{url}");
