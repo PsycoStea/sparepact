@@ -57,8 +57,27 @@ fn confirm_within_secs() -> i64 {
     std::env::var("SPAREPACT_UPDATE_CONFIRM_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(15 * 60)
 }
 
+/// Failed check-ins of a new version, past the confirm window, after which
+/// it's undone although the coordinator doesn't answer it either: the old
+/// version reached the coordinator just before (it downloaded the update
+/// from there), so the new one is the likely problem (on a Mac, the Local
+/// Network permission doesn't carry over to an unsigned new build). Counted
+/// attempts, not time, so a laptop asleep since the update isn't undone the
+/// moment it wakes.
+fn unreachable_fails() -> u32 {
+    std::env::var("SPAREPACT_UPDATE_UNREACHABLE_FAILS").ok().and_then(|v| v.parse().ok()).unwrap_or(10)
+}
+
+/// How often the updater checks (`SPAREPACT_UPDATE_CHECK_SECS` in the lab);
+/// also when a version undone for being unreachable is tried again.
+fn check_every_secs() -> i64 {
+    std::env::var("SPAREPACT_UPDATE_CHECK_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(86400)
+}
+
 /// Lab only: `SPAREPACT_LAB_BREAK=<version>:start` makes that version fail
-/// to start, `<version>:checkin` never check in, to exercise the undo.
+/// to start, `<version>:checkin` never check in (the coordinator still
+/// answers), `<version>:offline` reach no coordinator at all, to exercise
+/// the undo.
 pub fn lab_break(stage: &str) -> bool {
     std::env::var("SPAREPACT_LAB_BREAK").is_ok_and(|v| v == format!("{VERSION}:{stage}"))
 }
@@ -182,6 +201,10 @@ pub struct Done {
     pub from: String,
     pub to: String,
     pub at: i64,
+    /// Undone because it couldn't reach the coordinator: skipped only until
+    /// then, since an outage looks the same (absent: skipped for good).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after: Option<i64>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -191,6 +214,9 @@ pub struct Pending {
     pub at: i64,
     /// Starts of `to` so far.
     pub starts: u32,
+    /// Check-ins `to` tried and couldn't make.
+    #[serde(default)]
+    pub failed_checkins: u32,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -271,9 +297,13 @@ pub fn describe(dir: &Path, cfg: &Mode, base: &str, now: i64) -> Vec<String> {
     };
     let checked = s.checked_at.map_or("not checked yet".to_string(), |t| format!("checked {}", ago(now - t)));
     match s.latest.as_deref() {
-        Some(l) if newer(l, VERSION) && s.undone.as_ref().is_some_and(|u| u.from == l) => {
-            out.push(format!("version {VERSION} · {l} didn't work properly here and was undone · {how}"))
-        }
+        Some(l) if newer(l, VERSION) && s.undone.as_ref().is_some_and(|u| u.from == l) => match s.undone.as_ref().and_then(|u| u.retry_after) {
+            Some(t) => out.push(format!(
+                "version {VERSION} · {l} couldn't reach the coordinator after updating and was undone · trying it again {} · {how}",
+                later(t - now)
+            )),
+            None => out.push(format!("version {VERSION} · {l} didn't work properly here and was undone · {how}")),
+        },
         Some(l) if newer(l, VERSION) => {
             let base = base.trim_end_matches('/');
             let what = match (&mode, pkg.as_deref()) {
@@ -305,9 +335,26 @@ pub fn describe(dir: &Path, cfg: &Mode, base: &str, now: i64) -> Vec<String> {
     if let Some(d) = &s.undone
         && now - d.at < 7 * 86400
     {
-        out.push(format!("! version {} was undone {}: it didn't work properly here (details in the log)", d.from, ago(now - d.at)));
+        if d.retry_after.is_some() {
+            let hint = if cfg!(target_os = "macos") {
+                " (on a Mac: allow sparepact-agent under System Settings → Privacy & Security → Local Network)"
+            } else {
+                ""
+            };
+            out.push(format!("! version {} was undone {}: after updating it couldn't reach the coordinator{hint}", d.from, ago(now - d.at)));
+        } else {
+            out.push(format!("! version {} was undone {}: it didn't work properly here (details in the log)", d.from, ago(now - d.at)));
+        }
     }
     out
+}
+
+fn later(secs: i64) -> String {
+    match secs {
+        s if s < 120 => "shortly".into(),
+        s if s < 7200 => format!("in {} min", s / 60),
+        s => format!("in {} h", s / 3600),
+    }
 }
 
 fn ago(secs: i64) -> String {
@@ -481,7 +528,7 @@ pub fn on_start(dir: &Path) -> Result<()> {
         }
     });
     if undo {
-        undo_update(dir, "it kept failing to start")?;
+        undo_update(dir, "it kept failing to start", None)?;
     }
     Ok(())
 }
@@ -493,8 +540,11 @@ pub fn after_checkin(dir: &Path, min: Option<&str>, now: i64) -> bool {
     let (below, changed) = Status::change(dir, |s| {
         if let Some(p) = s.pending.take_if(|p| p.to == VERSION) {
             info!(from = %p.from, to = %p.to, "the new version checked in: update confirmed");
-            s.last = Some(Done { from: p.from, to: p.to, at: now });
+            s.last = Some(Done { from: p.from, to: p.to, at: now, retry_after: None });
         }
+        // This version was undone before (a retry, or installed by hand) and
+        // works now: no longer worth a warning.
+        s.undone.take_if(|u| u.from == VERSION);
         let changed = s.min_version.as_deref() != min;
         s.min_version = min.map(str::to_string);
         (min.is_some_and(|m| newer(m, VERSION)), changed)
@@ -508,7 +558,8 @@ pub fn after_checkin(dir: &Path, min: Option<&str>, now: i64) -> bool {
     below
 }
 
-fn undo_update(dir: &Path, why: &str) -> Result<()> {
+/// `retry_after`: try this version again from then (see `Done`).
+fn undo_update(dir: &Path, why: &str, retry_after: Option<i64>) -> Result<()> {
     let exe = exe().context("can't tell where this program is")?;
     warn!(version = VERSION, "undoing the update: {why}");
     undo_swap(&exe)?;
@@ -518,9 +569,51 @@ fn undo_update(dir: &Path, why: &str) -> Result<()> {
             from: VERSION.to_string(),
             to: p.map(|p| p.from).unwrap_or_default(),
             at: now_secs(),
+            retry_after,
         });
     });
     restart()
+}
+
+/// A check-in this version couldn't make: counted while it's a new version
+/// waiting for its first good check-in.
+pub fn checkin_failed(dir: &Path) {
+    if Status::load(dir).pending.is_some_and(|p| p.to == VERSION) {
+        Status::change(dir, |s| {
+            if let Some(p) = s.pending.as_mut().filter(|p| p.to == VERSION) {
+                p.failed_checkins += 1;
+            }
+        });
+    }
+}
+
+/// The version not to install (again) now: the last one undone, unless it
+/// was undone for being unreachable and its retry time has come.
+pub fn skipped(s: &Status, now: i64) -> Option<String> {
+    s.undone.as_ref().filter(|d| d.retry_after.is_none_or(|t| now < t)).map(|d| d.from.clone())
+}
+
+/// What to do about a new version still waiting for its first check-in.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Unconfirmed {
+    Wait,
+    /// The coordinator answers but this version can't check in: undo, skip
+    /// it for good.
+    Undo,
+    /// Nothing answers this version, after enough tries: undo, retry later.
+    UndoRetry,
+}
+
+pub fn unconfirmed(p: &Pending, now: i64, coordinator_up: bool) -> Unconfirmed {
+    if p.to != VERSION || now - p.at <= confirm_within_secs() {
+        Unconfirmed::Wait
+    } else if coordinator_up {
+        Unconfirmed::Undo
+    } else if p.failed_checkins >= unreachable_fails() {
+        Unconfirmed::UndoRetry
+    } else {
+        Unconfirmed::Wait
+    }
 }
 
 // ------------------------------------------------------------------- busy
@@ -647,7 +740,7 @@ async fn check_inner(dir: &Path, base: &str, mode: &Mode) -> Result<(Option<Stri
     let Some(m) = fetch_manifest(base, RELEASE_KEYS).await? else {
         return Ok((None, None));
     };
-    let skip = Status::load(dir).undone.map(|d| d.from);
+    let skip = skipped(&Status::load(dir), now_secs());
     let entry = match decide(&m, VERSION, skip.as_deref(), &platform()) {
         Decision::Install(e) if *mode == Mode::Auto => e,
         Decision::NoBuild => {
@@ -686,7 +779,7 @@ pub fn install(dir: &Path, staged: Staged) -> Result<()> {
         return Err(e);
     }
     Status::change(dir, |s| {
-        s.pending = Some(Pending { from: VERSION.to_string(), to: staged.version.clone(), at: now_secs(), starts: 0 })
+        s.pending = Some(Pending { from: VERSION.to_string(), to: staged.version.clone(), at: now_secs(), starts: 0, failed_checkins: 0 })
     });
     info!(from = VERSION, to = %staged.version, "updated: restarting into the new version");
     restart_into(dir, &staged.version)
@@ -776,7 +869,7 @@ pub fn watch(dir: &Path, exe: &Path, to: &str, args: &[std::ffi::OsString]) -> R
     }
     Status::change(dir, |s| {
         s.pending = None;
-        s.undone = Some(Done { from: to.to_string(), to: VERSION.to_string(), at: now_secs() });
+        s.undone = Some(Done { from: to.to_string(), to: VERSION.to_string(), at: now_secs(), retry_after: None });
     });
     start().context("starting the previous version again")?;
     Ok(())
@@ -786,7 +879,7 @@ pub fn watch(dir: &Path, exe: &Path, to: &str, args: &[std::ffi::OsString]) -> R
 /// when nudged), and hands a staged version to the service loop. Also undoes
 /// a new version that can't check in while the coordinator is reachable.
 pub async fn run_loop(dir: PathBuf, tx: tokio::sync::mpsc::Sender<crate::service::Request>) {
-    let every: u64 = std::env::var("SPAREPACT_UPDATE_CHECK_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(86400);
+    let every = check_every_secs().max(1) as u64;
     // Spread checks out so releases don't arrive everywhere at once.
     let first = if every < 86400 { every } else { 120 + jitter() % 600 };
     let mut next = tokio::time::Instant::now() + Duration::from_secs(first);
@@ -806,12 +899,21 @@ pub async fn run_loop(dir: PathBuf, tx: tokio::sync::mpsc::Sender<crate::service
         if let Some(p) = Status::load(&dir).pending
             && p.to == VERSION
             && now_secs() - p.at > confirm_within_secs()
-            && coordinator_up(&base).await
         {
-            if let Err(e) = undo_update(&dir, "it couldn't check in") {
-                warn!("{e:#}");
+            let undone = match unconfirmed(&p, now_secs(), coordinator_up(&base).await) {
+                Unconfirmed::Wait => None,
+                Unconfirmed::Undo => Some(undo_update(&dir, "it couldn't check in", None)),
+                Unconfirmed::UndoRetry => {
+                    let why = format!("it couldn't reach the coordinator after {} tries", p.failed_checkins);
+                    Some(undo_update(&dir, &why, Some(now_secs() + check_every_secs())))
+                }
+            };
+            if let Some(r) = undone {
+                if let Err(e) = r {
+                    warn!("{e:#}");
+                }
+                continue;
             }
-            continue;
         }
         if tokio::time::Instant::now() < next {
             continue;
@@ -833,6 +935,9 @@ pub async fn run_loop(dir: PathBuf, tx: tokio::sync::mpsc::Sender<crate::service
 }
 
 async fn coordinator_up(base: &str) -> bool {
+    if lab_break("offline") {
+        return false;
+    }
     http()
         .get(format!("{}/v0/health", base.trim_end_matches('/')))
         .timeout(Duration::from_secs(20))
@@ -956,7 +1061,7 @@ mod tests {
 
     #[test]
     fn watch_steps() {
-        let p = Pending { from: "1.0.0".into(), to: "1.0.1".into(), at: 0, starts: 1 };
+        let p = Pending { from: "1.0.0".into(), to: "1.0.1".into(), at: 0, starts: 1, failed_checkins: 0 };
         assert_eq!(watch_step(Some(&p), "1.0.1", false, false), WatchStep::Wait);
         assert_eq!(watch_step(Some(&p), "1.0.1", true, false), WatchStep::Undo, "stopped before checking in");
         assert_eq!(watch_step(Some(&p), "1.0.1", true, true), WatchStep::Undo);
@@ -980,7 +1085,7 @@ mod tests {
         let mark = d.path().join("previous-started");
         script(&prev_path(&exe), &format!("touch {}", mark.display()));
         Status::change(d.path(), |s| {
-            s.pending = Some(Pending { from: VERSION.into(), to: "99.0.0".into(), at: 0, starts: 1 })
+            s.pending = Some(Pending { from: VERSION.into(), to: "99.0.0".into(), at: 0, starts: 1, failed_checkins: 0 })
         });
         watch(d.path(), &exe, "99.0.0", &[]).unwrap();
         let s = Status::load(d.path());
@@ -1016,6 +1121,74 @@ mod tests {
         assert!(lines.iter().any(|l| l.starts_with("! this version is older")), "{lines:?}");
         assert!(after_checkin(d.path(), Some("98.0.0"), 2000));
         assert!(!after_checkin(d.path(), None, 2000));
+    }
+
+    #[test]
+    fn a_new_version_nothing_answers_is_undone_after_enough_tries_and_retried_later() {
+        let p = |at, failed| Pending { from: "1.0.0".into(), to: VERSION.into(), at, starts: 1, failed_checkins: failed };
+        let window = confirm_within_secs();
+        // Inside the confirm window: wait, whatever happens.
+        assert_eq!(unconfirmed(&p(1000, 50), 1000 + window, false), Unconfirmed::Wait);
+        // The coordinator answers: the old, permanent undo.
+        assert_eq!(unconfirmed(&p(0, 0), window + 1, true), Unconfirmed::Undo);
+        // Nothing answers: asleep since the update (no tries) isn't enough...
+        assert_eq!(unconfirmed(&p(0, 0), window * 100, false), Unconfirmed::Wait);
+        assert_eq!(unconfirmed(&p(0, unreachable_fails() - 1), window + 1, false), Unconfirmed::Wait);
+        // ...enough failed check-ins are.
+        assert_eq!(unconfirmed(&p(0, unreachable_fails()), window + 1, false), Unconfirmed::UndoRetry);
+        // Another version's pending update isn't this one's business.
+        let other = Pending { to: "0.0.1".into(), ..p(0, 99) };
+        assert_eq!(unconfirmed(&other, window * 100, true), Unconfirmed::Wait);
+
+        // Skipped until the retry time; an undo for good stays skipped.
+        let mut s = Status {
+            undone: Some(Done { from: "9.9.9".into(), to: "1.0.0".into(), at: 100, retry_after: Some(200) }),
+            ..Default::default()
+        };
+        assert_eq!(skipped(&s, 199).as_deref(), Some("9.9.9"));
+        assert_eq!(skipped(&s, 200), None);
+        s.undone.as_mut().unwrap().retry_after = None;
+        assert_eq!(skipped(&s, 1_000_000).as_deref(), Some("9.9.9"));
+
+        // The retried version checks in: the undo is forgotten.
+        let d = tempfile::tempdir().unwrap();
+        Status::change(d.path(), |s| {
+            s.pending = Some(Pending { from: "1.0.0".into(), to: VERSION.into(), at: 0, starts: 1, failed_checkins: 0 });
+            s.undone = Some(Done { from: VERSION.into(), to: "1.0.0".into(), at: 0, retry_after: Some(10) });
+        });
+        after_checkin(d.path(), None, 100);
+        let st = Status::load(d.path());
+        assert_eq!((st.pending, st.undone), (None, None));
+        assert!(!describe(d.path(), &Mode::Auto, "https://c.example", 100).iter().any(|l| l.contains("undone")));
+    }
+
+    #[test]
+    fn failed_checkins_count_only_for_this_version() {
+        let d = tempfile::tempdir().unwrap();
+        checkin_failed(d.path());
+        assert_eq!(Status::load(d.path()), Status::default(), "nothing pending: nothing written");
+        Status::change(d.path(), |s| {
+            s.pending = Some(Pending { from: "1.0.0".into(), to: VERSION.into(), at: 0, starts: 1, failed_checkins: 0 })
+        });
+        checkin_failed(d.path());
+        checkin_failed(d.path());
+        assert_eq!(Status::load(d.path()).pending.unwrap().failed_checkins, 2);
+        Status::change(d.path(), |s| s.pending.as_mut().unwrap().to = "0.0.1".into());
+        checkin_failed(d.path());
+        assert_eq!(Status::load(d.path()).pending.unwrap().failed_checkins, 2);
+    }
+
+    #[test]
+    fn an_unreachable_undo_says_so_and_when_it_tries_again() {
+        let d = tempfile::tempdir().unwrap();
+        Status::change(d.path(), |s| {
+            s.checked_at = Some(1000);
+            s.latest = Some("99.0.0".into());
+            s.undone = Some(Done { from: "99.0.0".into(), to: VERSION.into(), at: 1000, retry_after: Some(1000 + 3 * 3600) });
+        });
+        let lines = describe(d.path(), &Mode::Auto, "https://c.example", 1060);
+        assert!(lines[0].contains("99.0.0 couldn't reach the coordinator after updating and was undone · trying it again in 2 h"), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("! version 99.0.0 was undone just now: after updating it couldn't reach the coordinator")), "{lines:?}");
     }
 
     #[test]

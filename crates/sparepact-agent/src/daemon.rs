@@ -162,7 +162,7 @@ pub async fn run(state: &State, opts: RunOptions) -> Result<()> {
             limits: Some(LimitsNow { up_kbps: rate.up_kbps, down_kbps: rate.down_kbps }),
             transfers,
         };
-        let sent = if crate::update::lab_break("checkin") {
+        let sent = if crate::update::lab_break("checkin") || crate::update::lab_break("offline") {
             Err(anyhow::anyhow!("lab: this version doesn't check in on purpose"))
         } else {
             coord.send::<_, CheckinResponse>("POST", "/v0/checkin", Some(&req)).await
@@ -267,6 +267,7 @@ pub async fn run(state: &State, opts: RunOptions) -> Result<()> {
             }
             Err(e) => {
                 warn!("check-in failed: {e:#}");
+                crate::update::checkin_failed(&state.dir);
                 crate::transfers::put_back(&state.dir, req.transfers);
                 opts.checkin_secs.unwrap_or(60).min(60)
             }
