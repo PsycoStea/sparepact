@@ -509,6 +509,7 @@ pub fn restart() -> Result<()> {
 /// At the start of `run`: counts starts of a new version, and puts the old
 /// one back after too many.
 pub fn on_start(dir: &Path) -> Result<()> {
+    STARTED.get_or_init(std::time::Instant::now);
     if std::env::var_os("SPAREPACT_RESTARTED").is_some() {
         std::thread::sleep(Duration::from_secs(3));
     }
@@ -604,8 +605,18 @@ pub enum Unconfirmed {
     UndoRetry,
 }
 
-pub fn unconfirmed(p: &Pending, now: i64, coordinator_up: bool) -> Unconfirmed {
-    if p.to != VERSION || now - p.at <= confirm_within_secs() {
+/// When this process started. The confirm window counts time awake in this
+/// process: `Instant` stops while the computer sleeps (Linux, macOS), so a
+/// laptop that slept since the update isn't judged the moment it wakes.
+static STARTED: OnceLock<std::time::Instant> = OnceLock::new();
+
+fn awake_secs() -> i64 {
+    STARTED.get_or_init(std::time::Instant::now).elapsed().as_secs() as i64
+}
+
+/// `awake`: seconds this process (the new version) has been running awake.
+pub fn unconfirmed(p: &Pending, awake: i64, coordinator_up: bool) -> Unconfirmed {
+    if p.to != VERSION || awake <= confirm_within_secs() {
         Unconfirmed::Wait
     } else if coordinator_up {
         Unconfirmed::Undo
@@ -898,9 +909,9 @@ pub async fn run_loop(dir: PathBuf, tx: tokio::sync::mpsc::Sender<crate::service
         let base = state.config.coordinator.clone();
         if let Some(p) = Status::load(&dir).pending
             && p.to == VERSION
-            && now_secs() - p.at > confirm_within_secs()
+            && awake_secs() > confirm_within_secs()
         {
-            let undone = match unconfirmed(&p, now_secs(), coordinator_up(&base).await) {
+            let undone = match unconfirmed(&p, awake_secs(), coordinator_up(&base).await) {
                 Unconfirmed::Wait => None,
                 Unconfirmed::Undo => Some(undo_update(&dir, "it couldn't check in", None)),
                 Unconfirmed::UndoRetry => {
@@ -1125,19 +1136,21 @@ mod tests {
 
     #[test]
     fn a_new_version_nothing_answers_is_undone_after_enough_tries_and_retried_later() {
-        let p = |at, failed| Pending { from: "1.0.0".into(), to: VERSION.into(), at, starts: 1, failed_checkins: failed };
+        let p = |failed| Pending { from: "1.0.0".into(), to: VERSION.into(), at: 0, starts: 1, failed_checkins: failed };
         let window = confirm_within_secs();
-        // Inside the confirm window: wait, whatever happens.
-        assert_eq!(unconfirmed(&p(1000, 50), 1000 + window, false), Unconfirmed::Wait);
+        // Awake in this process for less than the window (however long ago
+        // the swap was, e.g. a laptop that slept since): wait.
+        assert_eq!(unconfirmed(&p(50), window, true), Unconfirmed::Wait);
+        assert_eq!(unconfirmed(&p(50), window, false), Unconfirmed::Wait);
         // The coordinator answers: the old, permanent undo.
-        assert_eq!(unconfirmed(&p(0, 0), window + 1, true), Unconfirmed::Undo);
-        // Nothing answers: asleep since the update (no tries) isn't enough...
-        assert_eq!(unconfirmed(&p(0, 0), window * 100, false), Unconfirmed::Wait);
-        assert_eq!(unconfirmed(&p(0, unreachable_fails() - 1), window + 1, false), Unconfirmed::Wait);
+        assert_eq!(unconfirmed(&p(0), window + 1, true), Unconfirmed::Undo);
+        // Nothing answers: time alone isn't enough...
+        assert_eq!(unconfirmed(&p(0), window * 100, false), Unconfirmed::Wait);
+        assert_eq!(unconfirmed(&p(unreachable_fails() - 1), window + 1, false), Unconfirmed::Wait);
         // ...enough failed check-ins are.
-        assert_eq!(unconfirmed(&p(0, unreachable_fails()), window + 1, false), Unconfirmed::UndoRetry);
+        assert_eq!(unconfirmed(&p(unreachable_fails()), window + 1, false), Unconfirmed::UndoRetry);
         // Another version's pending update isn't this one's business.
-        let other = Pending { to: "0.0.1".into(), ..p(0, 99) };
+        let other = Pending { to: "0.0.1".into(), ..p(99) };
         assert_eq!(unconfirmed(&other, window * 100, true), Unconfirmed::Wait);
 
         // Skipped until the retry time; an undo for good stays skipped.
