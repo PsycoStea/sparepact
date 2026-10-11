@@ -222,12 +222,13 @@ pub fn service_lock(dir: &Path, wait: std::time::Duration) -> Result<Lock> {
                 std::thread::sleep(std::time::Duration::from_millis(500));
             }
             Err(fs4::TryLockError::WouldBlock) => {
+                // Windows won't let another process read a locked file.
                 let holder = fs::read_to_string(&path).unwrap_or_default();
-                bail!(
-                    "another Sparepact service is already running on {} (process {}): stop it first",
-                    dir.display(),
-                    holder.trim()
-                )
+                let holder = match holder.trim() {
+                    "" => String::new(),
+                    pid => format!(" (process {pid})"),
+                };
+                bail!("another Sparepact service is already running on {}{holder}: stop it first", dir.display())
             }
             Err(fs4::TryLockError::Error(e)) => return Err(e.into()),
         }
