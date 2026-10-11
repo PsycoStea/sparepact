@@ -485,10 +485,25 @@ fn undo_swap(exe: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Set to `1` by the Windows service (`sparepact-service`) for the agent it
+/// starts. Part of what the service relies on and can't change without a new
+/// installer (docs/research/windows-installer.md, "What must stay stable").
+pub const SUPERVISED_ENV: &str = "SPAREPACT_SUPERVISED";
+/// Exit code asking the service to start the agent again at once (an update
+/// or an undo). Any other exit, 0 included, makes it wait first. Also part of
+/// the stable contract.
+pub const EXIT_RESTART: i32 = 75;
+
+/// Started by the Windows service, which restarts this program itself.
+pub fn supervised() -> bool {
+    std::env::var_os(SUPERVISED_ENV).is_some_and(|v| v == "1")
+}
+
 /// Restarts into the binary now at the running binary's path, with the same
 /// arguments. Unix replaces this process (same PID: the service manager
-/// doesn't notice); Windows starts the new one and exits, since a scheduled
-/// task doesn't restart a program that exits.
+/// doesn't notice). Windows under the service exits with `EXIT_RESTART`;
+/// otherwise it starts the new one and exits, since a scheduled task doesn't
+/// restart a program that exits.
 pub fn restart() -> Result<()> {
     let exe = exe().context("can't tell where this program is")?;
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -500,6 +515,12 @@ pub fn restart() -> Result<()> {
     }
     #[cfg(windows)]
     {
+        // A second agent started here would race the service's own restart
+        // for service.lock.
+        if supervised() {
+            info!("exiting for the service to start the new version");
+            std::process::exit(EXIT_RESTART)
+        }
         // The new process waits for this one to let go of the app's port.
         std::process::Command::new(&exe).args(&args).env("SPAREPACT_RESTARTED", "1").spawn().context("restarting")?;
         std::process::exit(0)
@@ -802,10 +823,12 @@ pub fn install(dir: &Path, staged: Staged) -> Result<()> {
 /// first check-in stayed down until started by hand 3 more times (lab
 /// 2026-10-10). So this version stays on as a watcher (`update-watch`, run
 /// from `.prev.exe`) that starts the new one and puts itself back if the new
-/// one stops first; this process exits, letting go of the app's port.
+/// one stops first; this process exits, letting go of the app's port. Under
+/// the Windows service there's no watcher: the service starts the new version
+/// and `on_start` undoes it after `MAX_STARTS`, as on Linux.
 fn restart_into(dir: &Path, to: &str) -> Result<()> {
     #[cfg(windows)]
-    {
+    if !supervised() {
         let exe = exe().context("can't tell where this program is")?;
         let args: Vec<_> = std::env::args_os().skip(1).collect();
         let watcher = std::process::Command::new(prev_path(&exe))

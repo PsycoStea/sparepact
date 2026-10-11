@@ -13,6 +13,7 @@ pub mod daemon;
 pub mod donate;
 pub mod limits;
 pub mod locations;
+pub mod logfile;
 pub mod moves;
 pub mod netstore;
 pub mod pieces;

@@ -99,6 +99,10 @@ enum Cmd {
         /// Don't serve the app's page (a headless box).
         #[arg(long)]
         no_app: bool,
+        /// Log to agent.log in the state folder (kept to 10 MB, one old
+        /// file) instead of stderr.
+        #[arg(long)]
+        log_file: bool,
     },
     /// Open the app (the Sparepact page) in the browser.
     App {
@@ -360,16 +364,27 @@ async fn main() -> Result<()> {
 }
 
 async fn real_main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info,iroh=warn,noq=warn")),
-        )
-        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
-        .init();
     // Before anything can rename the running binary (update.rs).
     sparepact_agent::update::remember_exe();
     let cli = Cli::parse();
     let dir = cli.state.clone().unwrap_or_else(State::default_dir);
+    let filter = || EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info,iroh=warn,noq=warn"));
+    if matches!(cli.cmd, Cmd::Run { log_file: true, .. }) {
+        let log = sparepact_agent::logfile::LogFile::open(&dir.join("agent.log"), sparepact_agent::logfile::MAX_BYTES)
+            .with_context(|| format!("opening {}", dir.join("agent.log").display()))?;
+        tracing_subscriber::fmt().with_env_filter(filter()).with_ansi(false).with_writer(std::sync::Mutex::new(log)).init();
+        // Nothing reads stderr under the Windows service: panics go to the log too.
+        let default = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            tracing::error!("panic: {info}");
+            default(info);
+        }));
+    } else {
+        tracing_subscriber::fmt()
+            .with_env_filter(filter())
+            .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
+            .init();
+    }
     limits::start(dir.clone());
 
     match cli.cmd {
@@ -456,7 +471,7 @@ async fn real_main() -> Result<()> {
                 }
             }
         }
-        Cmd::Run { checkin_secs, no_backups, no_app } => {
+        Cmd::Run { checkin_secs, no_backups, no_app, log_file: _ } => {
             sparepact_agent::service::run(
                 dir.clone(),
                 sparepact_agent::service::ServiceOptions { checkin_secs, backups: !no_backups, app: !no_app },
