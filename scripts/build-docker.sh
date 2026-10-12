@@ -17,7 +17,11 @@ local="localhost/sparepact-agent:$version"
 for f in "$amd64" "$arm64"; do [[ -f "$f" ]] || { echo "no agent at $f" >&2; exit 1; }; done
 command -v podman >/dev/null || { echo "podman not found: sudo apt install podman" >&2; exit 1; }
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
-export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}"
+# crun asks systemd for the container's cgroup over the user bus; a desktop
+# session's own bus (the build machine's VNC one) can't answer, so always use it.
+if [[ -S "$XDG_RUNTIME_DIR/bus" ]]; then
+  export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+fi
 export REGISTRY_AUTH_FILE="${REGISTRY_AUTH_FILE:-$HOME/.config/containers/auth.json}"
 
 repo="$(cd "$(dirname "$0")/.." && pwd)"
