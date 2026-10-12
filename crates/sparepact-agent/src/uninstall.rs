@@ -42,13 +42,18 @@ pub fn run(state: &Path) -> Result<()> {
     println!("stopped and removed the service, the program ({}) and its logs", bin.display());
 
     if Path::new(APP).exists() || receipt {
-        println!("removing the app shortcut needs an administrator password:");
-        let app = !Path::new(APP).exists() || Command::new("sudo").args(["rm", "-rf", APP]).status().is_ok_and(|s| s.success());
-        let pkg = !receipt || Command::new("sudo").args(["pkgutil", "--forget", PKG_ID]).status().is_ok_and(|s| s.success());
-        if app && pkg {
+        // macOS's own administrator window, not `sudo`: it takes any admin's
+        // name and password, so it works from a standard account too (sudo
+        // only takes this account's password, and only if it's an admin).
+        println!("removing the app shortcut needs an administrator: macOS asks for an admin's name and password");
+        let script = format!(
+            "do shell script \"/bin/rm -rf '{APP}'; /usr/sbin/pkgutil --forget {PKG_ID} >/dev/null 2>&1; exit 0\" with administrator privileges"
+        );
+        let ok = Command::new("osascript").args(["-e", &script]).status().is_ok_and(|s| s.success());
+        if ok && !Path::new(APP).exists() {
             println!("removed {APP}");
         } else {
-            println!("not removed; to do it later: sudo rm -rf {APP} && sudo pkgutil --forget {PKG_ID}");
+            println!("not removed; an administrator can do it later in Terminal: sudo rm -rf {APP} && sudo pkgutil --forget {PKG_ID}");
         }
     }
     println!();
