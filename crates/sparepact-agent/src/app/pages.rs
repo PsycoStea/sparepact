@@ -1131,7 +1131,59 @@ pub async fn devices(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
         if auto { "Just tell me instead" } else { "Install them automatically" },
     )
     .unwrap();
+    write!(
+        h,
+        r#"<h2>Log</h2><div class="card">What Sparepact on this device has been doing, for when something looks wrong: <a href="/log">show the log</a>.</div>"#
+    )
+    .unwrap();
     page(&me, &state, "Devices", "/devices", &h)
+}
+
+/// How much of `agent.log` the log page shows.
+const LOG_LINES: usize = 200;
+
+/// `GET /log`: the end of this device's `agent.log` (`run --log-file`).
+pub async fn log(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
+    let Some(state) = load(&ctx) else { return see_other("/setup") };
+    let path = ctx.dir.join("agent.log");
+    let mut h = String::from("<h1>Log</h1>");
+    match log_tail(&path, LOG_LINES) {
+        Ok(lines) => {
+            write!(
+                h,
+                r#"<p class="muted">The last {} lines of <code>{}</code>, newest at the bottom. Reload for newer ones.</p><div class="card"><pre class="log">{}</pre></div>"#,
+                lines.len(),
+                esc(&path.display().to_string()),
+                esc(&lines.join("\n"))
+            )
+            .unwrap();
+        }
+        Err(_) => write!(
+            h,
+            r#"<div class="card">This device keeps no <code>{}</code>: its service sends the log somewhere else (<code>docker logs</code> for Docker, <code>journalctl</code> for a systemd service).</div>"#,
+            esc(&path.display().to_string())
+        )
+        .unwrap(),
+    }
+    page(&me, &state, "Log", "/devices", &h)
+}
+
+/// The last `n` lines of a log, reading only its end (the file can be 10 MB).
+fn log_tail(path: &Path, n: usize) -> std::io::Result<Vec<String>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path)?;
+    let len = f.metadata()?.len();
+    let start = len.saturating_sub(64 * 1024);
+    f.seek(SeekFrom::Start(start))?;
+    let mut buf = Vec::new();
+    f.read_to_end(&mut buf)?;
+    let text = String::from_utf8_lossy(&buf);
+    let mut lines: Vec<&str> = text.lines().collect();
+    // Started mid-file: the first line is probably cut.
+    if start > 0 && !lines.is_empty() {
+        lines.remove(0);
+    }
+    Ok(lines[lines.len().saturating_sub(n)..].iter().map(|l| l.to_string()).collect())
 }
 
 pub async fn link_code(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<CsrfOnly>) -> Response {

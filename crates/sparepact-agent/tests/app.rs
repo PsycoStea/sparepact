@@ -234,3 +234,25 @@ async fn speed_limits_and_rules_with_the_floor() {
     req(&app, "POST", "/speed/rule/remove", HOST, Some(&cookie), &[("csrf", &csrf), ("n", "1")]).await;
     assert!(State::load(&dir).unwrap().config.limits.rules.is_empty());
 }
+
+#[tokio::test]
+async fn the_log_page_shows_the_end_of_agent_log() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("state");
+    set_up(&dir, false);
+    let (app, secret, _rx) = app(&dir);
+    let cookie = login(&app, &secret).await;
+    // An old tab (no session) is told how to open the app, not shown the page.
+    let r = req(&app, "GET", "/log", HOST, None, &[]).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    assert!(r.body.contains("Open Sparepact") || r.body.contains("new link"), "{}", r.body);
+
+    assert!(r_body(&app, &cookie, "/log").await.contains("keeps no"));
+    let lines: Vec<String> = (0..300).map(|i| format!("line {i:03} <b>")).collect();
+    std::fs::write(dir.join("agent.log"), lines.join("\n") + "\n").unwrap();
+    let body = r_body(&app, &cookie, "/log").await;
+    assert!(body.contains("line 299 &lt;b&gt;") && body.contains("line 100 "), "the last 200 lines");
+    assert!(!body.contains("line 099 ") && !body.contains("line 299 <b>"), "older lines left out, text escaped");
+    // The Devices page links to it, even with the coordinator unreachable.
+    assert!(r_body(&app, &cookie, "/devices").await.contains(r#"href="/log""#));
+}
