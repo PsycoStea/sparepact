@@ -60,7 +60,7 @@ pub async fn run(state: &State, opts: RunOptions) -> Result<()> {
         // Idle rather than exit, so a service manager doesn't restart it in a loop.
         info!(left_at = at, "this device has left the network; nothing to do (the service can be disabled)");
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
+            _ = crate::shutdown_signal() => {}
             _ = stopped(&opts.stop) => {}
         }
         return Ok(());
@@ -276,7 +276,7 @@ pub async fn run(state: &State, opts: RunOptions) -> Result<()> {
             _ = tokio::time::sleep(Duration::from_secs(wait)) => {}
             // Leaving: a move batch finished, so check in for the next one now.
             _ = batch_done.notified() => {}
-            _ = tokio::signal::ctrl_c() => {
+            _ = crate::shutdown_signal() => {
                 info!("shutting down");
                 break;
             }

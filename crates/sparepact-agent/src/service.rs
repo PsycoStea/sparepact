@@ -81,7 +81,7 @@ pub async fn run(dir: PathBuf, opts: ServiceOptions) -> Result<()> {
         if !setup::is_set_up(&dir) {
             info!(state = %dir.display(), "not set up yet: open the app (`sparepact-agent app`) to set this device up");
             tokio::select! {
-                _ = tokio::signal::ctrl_c() => return Ok(()),
+                _ = crate::shutdown_signal() => return Ok(()),
                 req = rx.recv() => match req {
                     Some(Request::Apply(_, reply)) => {
                         let _ = reply.send(Err(anyhow::anyhow!("this device isn't set up yet")));

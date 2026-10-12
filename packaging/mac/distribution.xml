@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="2">
+  <title>Sparepact</title>
+  <options customize="never" require-scripts="true" hostArchitectures="arm64"/>
+  <domains enable_anywhere="false" enable_currentUserHome="false" enable_localSystem="true"/>
+  <allowed-os-versions><os-version min="11.0"/></allowed-os-versions>
+  <conclusion file="conclusion.html" mime-type="text/html"/>
+  <choices-outline><line choice="default"><line choice="org.sparepact.pkg"/></line></choices-outline>
+  <choice id="default"/>
+  <choice id="org.sparepact.pkg" visible="false"><pkg-ref id="org.sparepact.pkg"/></choice>
+  <pkg-ref id="org.sparepact.pkg" version="@VERSION@" onConclusion="none">sparepact-component.pkg</pkg-ref>
+</installer-gui-script>

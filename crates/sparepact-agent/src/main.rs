@@ -18,7 +18,7 @@
 
 use std::{
     path::{Path, PathBuf},
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, bail};
@@ -109,6 +109,10 @@ enum Cmd {
         /// Only print the address.
         #[arg(long)]
         print: bool,
+        /// Wait up to this many seconds for the service's page (it was just
+        /// started, e.g. by an installer).
+        #[arg(long, default_value_t = 0)]
+        wait: u64,
     },
     /// Back up now: every folder added with `folder add`, or just `folder`.
     Backup { folder: Option<PathBuf> },
@@ -209,6 +213,11 @@ enum Cmd {
         #[arg(long, default_value_t = DEFAULT_RETENTION_SECS / 86_400)]
         keep_days: i64,
     },
+    /// Remove Sparepact from this Mac (installed with the .pkg): stops the
+    /// service and removes it, the program and the app shortcut. Your
+    /// settings, keys and donated pieces stay in the state folder; to leave
+    /// the network properly first, use `leave`.
+    Uninstall,
     /// Internal (Windows updates): run by the previous version to start the
     /// new one, and put itself back if the new one stops before checking in.
     #[command(hide = true)]
@@ -478,8 +487,14 @@ async fn real_main() -> Result<()> {
             )
             .await?;
         }
-        Cmd::App { print } => {
-            let url = sparepact_agent::app::url(&dir).map_err(|e| {
+        Cmd::App { print, wait } => {
+            let until = Instant::now() + Duration::from_secs(wait);
+            let mut url = sparepact_agent::app::url(&dir);
+            while url.is_err() && Instant::now() < until {
+                std::thread::sleep(Duration::from_secs(1));
+                url = sparepact_agent::app::url(&dir);
+            }
+            let url = url.map_err(|e| {
                 // Installed from the .deb: its service is per user and enabled once.
                 if std::path::Path::new("/usr/lib/systemd/system/sparepact-agent@.service").exists() {
                     let user = std::env::var("USER").unwrap_or_else(|_| "<your user name>".into());
@@ -694,6 +709,7 @@ async fn real_main() -> Result<()> {
                 println!("{line}");
             }
         }
+        Cmd::Uninstall => sparepact_agent::uninstall::run(&dir)?,
         Cmd::UpdateWatch { exe, to, args } => sparepact_agent::update::watch(&dir, &exe, &to, &args)?,
         Cmd::RecoveryKit => {
             let state = State::load(&dir)?;

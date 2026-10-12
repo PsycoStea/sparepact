@@ -97,6 +97,9 @@ pub fn package() -> Option<String> {
     std::env::var("SPAREPACT_PACKAGE").ok().filter(|p| !p.is_empty())
 }
 
+/// The Docker image (Docker Hub), as `release.sh --docker` pushes it.
+pub const DOCKER_IMAGE: &str = "psycostea/sparepact-agent";
+
 /// The `.deb` file for `version` on this computer, as `release.sh` names it.
 pub fn deb_name(version: &str) -> String {
     let arch = match std::env::consts::ARCH {
@@ -312,6 +315,7 @@ pub fn describe(dir: &Path, cfg: &Mode, base: &str, now: i64) -> Vec<String> {
                     let deb = deb_name(l);
                     format!("get it from {base}/download/{deb} and install it with `sudo apt install ./{deb}`")
                 }
+                (_, Some("docker")) => format!("`docker pull {DOCKER_IMAGE}:latest`, then recreate the container (same /data volume)"),
                 _ => format!("get it from {base}/download"),
             };
             out.push(format!("version {VERSION} · {l} is available: {what}"));
@@ -1245,5 +1249,20 @@ mod tests {
         );
         Status::change(d.path(), |s| s.latest = None);
         assert!(describe(d.path(), &Mode::Auto, "https://c.example", 1060)[0].contains("updates are announced only"));
+    }
+
+    #[test]
+    fn a_docker_install_names_the_image() {
+        let d = tempfile::tempdir().unwrap();
+        Status::change(d.path(), |s| {
+            s.checked_at = Some(1000);
+            s.latest = Some("99.0.0".into());
+            s.package = Some("docker".into());
+        });
+        let lines = describe(d.path(), &Mode::Auto, "https://c.example", 1060);
+        assert!(
+            lines[0].contains("99.0.0 is available: `docker pull psycostea/sparepact-agent:latest`, then recreate the container (same /data volume)"),
+            "{lines:?}"
+        );
     }
 }

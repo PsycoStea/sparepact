@@ -1,0 +1,101 @@
+#!/bin/sh
+# Sparepact.pkg postinstall (docs/research/mac-pkg-and-docker.md). Runs as
+# root after /Applications/Sparepact.app is in place: sets Sparepact up for
+# the person signed in at the screen, as a LaunchAgent in their account, with
+# the agent in a folder they own so it can update itself.
+set -u
+LABEL=org.sparepact.agent
+SEED=/Applications/Sparepact.app/Contents/Resources/sparepact-agent
+
+user=$(stat -f %Su /dev/console)
+case "$user" in
+  "" | root | loginwindow | _mbsetupuser)
+    echo "Sparepact: nobody is signed in at the screen; sign in to your account and run the installer again." >&2
+    exit 1 ;;
+esac
+uid=$(id -u "$user") || exit 1
+home=$(dscl . -read "/Users/$user" NFSHomeDirectory | sed 's/^NFSHomeDirectory: //')
+[ -d "$home" ] || { echo "Sparepact: no home folder for $user" >&2; exit 1; }
+as_user() { sudo -u "$user" "$@"; }
+
+support="$home/Library/Application Support/Sparepact"
+bin="$support/bin/sparepact-agent"
+plist="$home/Library/LaunchAgents/$LABEL.plist"
+logs="$home/Library/Logs/Sparepact"
+
+# 1 + 4. An earlier install (this package or set up by hand): keep its
+# state folder, then stop it.
+state=""
+if [ -f "$plist" ]; then
+  i=0 prev=""
+  while arg=$(/usr/libexec/PlistBuddy -c "Print :ProgramArguments:$i" "$plist" 2>/dev/null); do
+    [ "$prev" = "--state" ] && state="$arg"
+    prev="$arg" i=$((i + 1))
+  done
+  launchctl bootout "gui/$uid/$LABEL" 2>/dev/null
+  # The agent's service.lock waits for an exiting one; give it a moment too.
+  sleep 2
+fi
+
+# 3. The agent, owned by the user. A newer one (it updated itself since this
+# package was built) is kept.
+version() { as_user "$1" --version 2>/dev/null | awk '{print $2}'; }
+newer() {
+  awk -v a="$1" -v b="$2" 'BEGIN { split(a, x, "."); split(b, y, ".");
+    for (i = 1; i <= 3; i++) { if (x[i] + 0 > y[i] + 0) exit 0; if (x[i] + 0 < y[i] + 0) exit 1 } exit 1 }'
+}
+as_user mkdir -p "$support/bin" "$logs" "$home/Library/LaunchAgents" || exit 1
+seed_version=$("$SEED" --version | awk '{print $2}')
+have=""
+[ -x "$bin" ] && have=$(version "$bin")
+if [ -n "$have" ] && newer "$have" "$seed_version"; then
+  echo "Sparepact: keeping the agent already here ($have, newer than $seed_version)"
+else
+  # Beside the old file, then renamed: macOS kills a program whose file
+  # changes under it.
+  as_user cp "$SEED" "$bin.new" && as_user chmod 755 "$bin.new" && as_user mv -f "$bin.new" "$bin" || exit 1
+fi
+
+# 5. The LaunchAgent: at login, kept running, log in <state>/agent.log.
+xml() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
+state_args=""
+[ -n "$state" ] && state_args="    <string>--state</string>
+    <string>$(xml "$state")</string>
+"
+as_user sh -c 'cat > "$1.new" && mv -f "$1.new" "$1"' sh "$plist" <<PLIST || exit 1
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$LABEL</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>$(xml "$bin")</string>
+${state_args}    <string>run</string>
+    <string>--log-file</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ProcessType</key><string>Background</string>
+  <key>LowPriorityIO</key><true/>
+  <key>Nice</key><integer>10</integer>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <key>StandardOutPath</key><string>$(xml "$logs")/launchd.log</string>
+  <key>StandardErrorPath</key><string>$(xml "$logs")/launchd.log</string>
+</dict>
+</plist>
+PLIST
+
+# A page file left from an earlier run would make `app --wait` open a dead
+# address. (Everything in the user's folders is done as the user: nothing
+# they own is run or followed as root.)
+as_user rm -f "${state:-$home/Library/Application Support/sparepact}/app.json"
+
+# 6 + 7. Start it in the user's session and open the app there.
+launchctl bootstrap "gui/$uid" "$plist" || exit 1
+if [ -n "$state" ]; then
+  launchctl asuser "$uid" sudo -u "$user" "$bin" --state "$state" app --wait 60
+else
+  launchctl asuser "$uid" sudo -u "$user" "$bin" app --wait 60
+fi
+exit 0

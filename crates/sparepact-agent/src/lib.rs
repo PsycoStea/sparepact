@@ -23,11 +23,41 @@ pub mod setup;
 pub mod standing;
 pub mod state;
 pub mod transfers;
+pub mod uninstall;
 pub mod update;
 
 use anyhow::{Result, anyhow, bail};
 use iroh::{Endpoint, EndpointAddr, PublicKey, RelayUrl, SecretKey, TransportAddr, endpoint::presets};
 use sparepact_protocol::{DialInfo, auth::DeviceKey};
+
+/// Resolves once the service should stop: Ctrl-C, or SIGTERM on Unix
+/// (`docker stop`, systemd, launchd). As a container's PID 1 the agent gets
+/// no default action for SIGTERM, so without this `docker stop` waits 10 s
+/// and kills it. Listened for once, from the first call, so a signal that
+/// arrives while the caller is busy (a check-in) isn't missed.
+pub async fn shutdown_signal() {
+    static STOP: std::sync::OnceLock<tokio::sync::watch::Receiver<bool>> = std::sync::OnceLock::new();
+    let mut rx = STOP
+        .get_or_init(|| {
+            let (tx, rx) = tokio::sync::watch::channel(false);
+            tokio::spawn(async move {
+                #[cfg(unix)]
+                if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {}
+                        _ = term.recv() => {}
+                    }
+                    let _ = tx.send(true);
+                    return;
+                }
+                let _ = tokio::signal::ctrl_c().await;
+                let _ = tx.send(true);
+            });
+            rx
+        })
+        .clone();
+    let _ = rx.wait_for(|stop| *stop).await;
+}
 
 /// The iroh endpoint for a device: its iroh identity *is* its device key, so
 /// the device ID the coordinator knows is also how other devices dial it.
