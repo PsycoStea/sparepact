@@ -30,7 +30,9 @@ chmod 755 "$app/Resources/sparepact-agent" "$app/MacOS/Sparepact"
 # Not relocatable: otherwise Installer puts it wherever another
 # Sparepact.app was found, and postinstall wouldn't find the agent.
 pkgbuild --analyze --root "$root" "$work/component.plist" >&2
-/usr/libexec/PlistBuddy -c "Set :0:BundleIsRelocatable false" "$work/component.plist"
+# (Newer pkgbuild leaves the key out; add it either way.)
+/usr/libexec/PlistBuddy -c "Delete :0:BundleIsRelocatable" "$work/component.plist" 2>/dev/null || true
+/usr/libexec/PlistBuddy -c "Add :0:BundleIsRelocatable bool false" "$work/component.plist"
 pkgbuild --root "$root" --component-plist "$work/component.plist" --scripts "$repo/packaging/mac/scripts" \
   --identifier org.sparepact.pkg --version "$version" --install-location /Applications --ownership recommended \
   "$work/sparepact-component.pkg" >&2
