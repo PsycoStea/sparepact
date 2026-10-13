@@ -252,6 +252,7 @@ async fn the_log_page_shows_the_end_of_agent_log() {
     std::fs::write(dir.join("agent.log"), lines.join("\n") + "\n").unwrap();
     let body = r_body(&app, &cookie, "/log").await;
     assert!(body.contains("line 299 &lt;b&gt;") && body.contains("line 100 "), "the last 200 lines");
+    assert!(body.contains("(last written just now)"), "says how fresh it is");
     assert!(!body.contains("line 099 ") && !body.contains("line 299 <b>"), "older lines left out, text escaped");
     // The Devices page links to it, even with the coordinator unreachable.
     assert!(r_body(&app, &cookie, "/devices").await.contains(r#"href="/log""#));

@@ -1149,11 +1149,19 @@ pub async fn log(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
     let mut h = String::from("<h1>Log</h1>");
     match log_tail(&path, LOG_LINES) {
         Ok(lines) => {
+            // A log nothing writes to any more (the service logs elsewhere now)
+            // shouldn't pass for a current one.
+            let written = std::fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or("at an unknown time".to_string(), |d| ago(now(), d.as_secs() as i64));
             write!(
                 h,
-                r#"<p class="muted">The last {} lines of <code>{}</code>, newest at the bottom. Reload for newer ones.</p><div class="card"><pre class="log">{}</pre></div>"#,
+                r#"<p class="muted">The last {} lines of <code>{}</code> (last written {}), newest at the bottom. Reload for newer ones.</p><div class="card"><pre class="log">{}</pre></div>"#,
                 lines.len(),
                 esc(&path.display().to_string()),
+                esc(&written),
                 esc(&lines.join("\n"))
             )
             .unwrap();
