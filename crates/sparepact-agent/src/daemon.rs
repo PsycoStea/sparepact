@@ -230,7 +230,7 @@ pub async fn run(state: &State, opts: RunOptions) -> Result<()> {
                     }
                 }
                 if !r.moves.is_empty() {
-                    info!(pieces = r.moves.len(), "leaving: moving pieces to their new holders");
+                    info!(pieces = r.moves.len(), "moving pieces to their new holders");
                     crate::moves::start(
                         ep.clone(),
                         coord.clone(),

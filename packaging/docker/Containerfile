@@ -14,6 +14,8 @@ COPY --chown=65532:65532 data/ /data/
 # Managed install: never replaces its own binary; the update notice names
 # the image instead (update.rs).
 ENV SPAREPACT_PACKAGE=docker
+# `docker exec <container> sparepact-agent …` uses /data without --state.
+ENV SPAREPACT_STATE=/data
 VOLUME /data
 ENTRYPOINT ["/usr/local/bin/sparepact-agent", "--state", "/data"]
 CMD ["run"]

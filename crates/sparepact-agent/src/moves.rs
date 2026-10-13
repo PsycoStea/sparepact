@@ -1,7 +1,8 @@
-//! Leaving properly (docs/research/leave-and-peer-repair.md): a leaving
-//! device copies each piece the coordinator hands it, as it is, to the
-//! piece's new holder, and commits the move with the holder's receipt. The
-//! coordinator then has this device delete its copy at a later check-in.
+//! Moving pieces: for leaving properly (docs/research/leave-and-peer-repair.md)
+//! or spreading a block out (spread-across-homes.md), a device copies each
+//! piece the coordinator hands it, as it is, to the piece's new holder, and
+//! commits the move with the holder's receipt. The coordinator then has this
+//! device delete its copy at a later check-in.
 
 use std::{
     collections::HashSet,

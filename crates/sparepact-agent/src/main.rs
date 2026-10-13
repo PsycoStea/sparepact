@@ -46,7 +46,7 @@ use tracing_subscriber::EnvFilter;
 #[derive(Parser)]
 #[command(version = sparepact_agent::update::VERSION, about = "Sparepact background service and backup tool")]
 struct Cli {
-    /// State folder for this device.
+    /// State folder for this device (else `SPAREPACT_STATE`, else the default).
     #[arg(long, global = true)]
     state: Option<PathBuf>,
     #[command(subcommand)]
@@ -376,7 +376,13 @@ async fn real_main() -> Result<()> {
     // Before anything can rename the running binary (update.rs).
     sparepact_agent::update::remember_exe();
     let cli = Cli::parse();
-    let dir = cli.state.clone().unwrap_or_else(State::default_dir);
+    // The Docker image sets SPAREPACT_STATE=/data, so `docker exec` commands
+    // find the container's state without `--state`.
+    let dir = cli
+        .state
+        .clone()
+        .or_else(|| std::env::var_os("SPAREPACT_STATE").filter(|v| !v.is_empty()).map(PathBuf::from))
+        .unwrap_or_else(State::default_dir);
     let filter = || EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info,iroh=warn,noq=warn"));
     if matches!(cli.cmd, Cmd::Run { log_file: true, .. }) {
         let log = sparepact_agent::logfile::LogFile::open(&dir.join("agent.log"), sparepact_agent::logfile::MAX_BYTES)
