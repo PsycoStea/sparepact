@@ -27,7 +27,10 @@ pub mod uninstall;
 pub mod update;
 
 use anyhow::{Result, anyhow, bail};
-use iroh::{Endpoint, EndpointAddr, PublicKey, RelayUrl, SecretKey, TransportAddr, endpoint::presets};
+use iroh::{
+    Endpoint, EndpointAddr, PublicKey, RelayUrl, SecretKey, TransportAddr,
+    endpoint::{QuicTransportConfig, VarInt, presets},
+};
 use sparepact_protocol::{DialInfo, auth::DeviceKey};
 
 /// Resolves once the service should stop: Ctrl-C, or SIGTERM on Unix
@@ -59,10 +62,41 @@ pub async fn shutdown_signal() {
     let _ = rx.wait_for(|stop| *stop).await;
 }
 
+/// QUIC flow-control windows (star-numbers.md, Campaign 5b). iroh's default
+/// lets 1.25 MB per stream be in flight, which caps one piece transfer at
+/// about 60 Mbps over a 165 ms round trip; 8 MiB lets a whole piece (up to
+/// ~6.7 MB) travel without waiting. The receiving side sets a stream's
+/// window, so donors need this for backups and owners for restores. A
+/// donor's download limit still holds on average (it reads slower, and
+/// QUIC only grants more window as it reads), with bigger bursts.
+/// Lab knob `SPAREPACT_LAB_WINDOW_MB` (0 = iroh's default).
+pub fn transport_config() -> Option<QuicTransportConfig> {
+    let mb: u64 = std::env::var("SPAREPACT_LAB_WINDOW_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
+    if mb == 0 {
+        return None;
+    }
+    let stream = mb.min(64) * 1024 * 1024;
+    Some(
+        QuicTransportConfig::builder()
+            .stream_receive_window(VarInt::from_u64(stream).ok()?)
+            .receive_window(VarInt::from_u64(8 * stream).ok()?)
+            .send_window(8 * stream)
+            .build(),
+    )
+}
+
+fn builder() -> iroh::endpoint::Builder {
+    let b = Endpoint::builder(presets::N0);
+    match transport_config() {
+        Some(c) => b.transport_config(c),
+        None => b,
+    }
+}
+
 /// The iroh endpoint for a device: its iroh identity *is* its device key, so
 /// the device ID the coordinator knows is also how other devices dial it.
 pub async fn device_endpoint(key: &DeviceKey, alpns: Vec<Vec<u8>>) -> Result<Endpoint> {
-    let ep = Endpoint::builder(presets::N0)
+    let ep = builder()
         .secret_key(SecretKey::from_bytes(&key.to_bytes()))
         .alpns(alpns)
         .bind()
@@ -79,7 +113,7 @@ pub async fn device_endpoint(key: &DeviceKey, alpns: Vec<Vec<u8>>) -> Result<End
 /// restore) that only dial out. Avoids running two endpoints with the
 /// device's key at once while the daemon is up.
 pub async fn ephemeral_endpoint() -> Result<Endpoint> {
-    let ep = Endpoint::builder(presets::N0).bind().await.map_err(|e| anyhow!("starting iroh endpoint: {e:#}"))?;
+    let ep = builder().bind().await.map_err(|e| anyhow!("starting iroh endpoint: {e:#}"))?;
     ep.online().await;
     Ok(ep)
 }

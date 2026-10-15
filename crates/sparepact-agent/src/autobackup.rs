@@ -61,7 +61,12 @@ pub fn options(f: &FolderConfig) -> BackupOptions {
     BackupOptions {
         skip: f.skip.clone(),
         builtin_skips: f.builtin_skips,
-        checkpoint_bytes: CHECKPOINT_BYTES,
+        // Lab knob `SPAREPACT_LAB_CHECKPOINT_MB`: checkpoint more often, to
+        // test that no checkpoint refers to a block still uploading.
+        checkpoint_bytes: std::env::var("SPAREPACT_LAB_CHECKPOINT_MB")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map_or(CHECKPOINT_BYTES, |mb| mb.max(1) * 1_000_000),
         checkpoint_secs: CHECKPOINT_SECS,
         ..Default::default()
     }
@@ -139,7 +144,8 @@ pub fn repo_on(state: &State, ep: iroh::Endpoint, lane: Lane) -> Result<Repo<Net
     let rt = tokio::runtime::Handle::current();
     let cache = BlockCache::open(state.dir.join("cache"), TREE_CACHE_BYTES)?;
     let store = NetworkStore::new(rt.clone(), coord.clone(), ep, state.tmp_dir(), Some(cache))?.with_lane(lane);
-    Ok(Repo::new(store, CoordIndex::new(rt, coord)))
+    let uploads = store.uploads();
+    Ok(Repo::new(store, CoordIndex::new(rt, coord).with_uploads(uploads)))
 }
 
 pub struct RunResult {
@@ -163,6 +169,10 @@ pub async fn run_folder(state: &State, f: &FolderConfig) -> Result<RunResult> {
     let (repo, result) = tokio::task::spawn_blocking(move || {
         let _lock = lock;
         let r = backup(&repo, &key, &folder, &opts, now());
+        // Blocks may still be uploading (an early return saves no snapshot,
+        // so nothing else waited): finish them before reporting.
+        let drained = repo.store().wait_uploads();
+        let r = r.and_then(|ok| drained.map(|()| ok));
         (repo, r)
     })
     .await?;

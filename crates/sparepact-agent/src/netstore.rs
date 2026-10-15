@@ -17,11 +17,20 @@
 //!
 //! Pieces uploaded for a block whose commit then fails stay on their donors
 //! until the donors reconcile with the coordinator (after its orphan window).
+//!
+//! Speed (star-numbers.md, Campaign 5b): a connection to a donor is kept for
+//! the whole run and shared by every block that goes there, instead of a new
+//! one per block (each new connection starts slow); and a backup encodes the
+//! next block while up to [`pipeline_depth`] blocks upload in the background.
+//! Snapshot refs are only saved once every block before them is committed
+//! ([`CoordIndex::with_uploads`]), and a backup waits for its uploads before
+//! it reports ([`Uploads::wait`]).
 
 use std::{
     collections::HashMap,
     fs::{self, File},
     io::{BufReader, BufWriter, Write},
+    ops::Deref,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -44,7 +53,7 @@ use sparepact_protocol::{
     PieceLocation, PieceTarget, Placement, PlacementRequest, RepairCommitRequest, RepairJob, RepairPlacementRequest,
     SnapshotList, SnapshotRecord,
 };
-use tokio::runtime::Handle;
+use tokio::{runtime::Handle, sync::Semaphore, task::JoinHandle};
 
 use crate::{
     cache::BlockCache,
@@ -136,7 +145,73 @@ impl Speeds {
     }
 }
 
+/// Lab knob `SPAREPACT_LAB_CONN_REUSE=0`: a new connection per block, as
+/// before Campaign 5b, to measure what reuse changes.
+fn conn_reuse() -> bool {
+    std::env::var("SPAREPACT_LAB_CONN_REUSE").map_or(true, |v| v != "0")
+}
+
+/// Blocks a backup may have uploading at once while it encodes the next
+/// (lab knob `SPAREPACT_LAB_PIPELINE`; 1 = one block at a time, as before
+/// Campaign 5b).
+pub fn pipeline_depth() -> usize {
+    std::env::var("SPAREPACT_LAB_PIPELINE").ok().and_then(|v| v.parse().ok()).unwrap_or(3).clamp(1, 8)
+}
+
+/// Block uploads running in the background during a backup.
+pub struct Uploads {
+    rt: Handle,
+    slots: Arc<Semaphore>,
+    tasks: Mutex<Vec<JoinHandle<()>>>,
+    /// The first upload that failed; the backup stops at the next block, and
+    /// no snapshot ref is saved after it.
+    failed: Mutex<Option<String>>,
+}
+
+impl Uploads {
+    fn new(rt: Handle) -> Self {
+        Self {
+            rt,
+            slots: Arc::new(Semaphore::new(pipeline_depth())),
+            tasks: Mutex::default(),
+            failed: Mutex::default(),
+        }
+    }
+
+    fn check(&self) -> Result<()> {
+        match self.failed.lock().unwrap().as_ref() {
+            Some(e) => Err(anyhow!("{e}")),
+            None => Ok(()),
+        }
+    }
+
+    /// Waits for every upload started so far; an error if any failed. Call
+    /// from a blocking thread, like the store's other methods.
+    pub fn wait(&self) -> Result<()> {
+        let tasks = std::mem::take(&mut *self.tasks.lock().unwrap());
+        self.rt.block_on(async {
+            for t in tasks {
+                let _ = t.await;
+            }
+        });
+        self.check()
+    }
+}
+
+/// The store; its state is shared with the uploads it runs in the background.
 pub struct NetworkStore {
+    inner: Arc<Inner>,
+}
+
+impl Deref for NetworkStore {
+    type Target = Inner;
+
+    fn deref(&self) -> &Inner {
+        &self.inner
+    }
+}
+
+pub struct Inner {
     rt: Handle,
     coord: Arc<Coordinator>,
     endpoint: Endpoint,
@@ -149,6 +224,12 @@ pub struct NetworkStore {
     /// This device's ID and piece store, when it also donates: pieces of a
     /// block it holds itself are read from disk (a device can't dial itself).
     local: Option<(String, Arc<PieceStore>)>,
+    /// One open connection per donor, shared by every block that goes there
+    /// (one dial at a time per donor, so blocks uploading together don't
+    /// open duplicates).
+    conns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<Option<Connection>>>>>,
+    reuse: bool,
+    uploads: Arc<Uploads>,
 }
 
 impl NetworkStore {
@@ -160,12 +241,31 @@ impl NetworkStore {
         cache: Option<BlockCache>,
     ) -> Result<Self> {
         fs::create_dir_all(&tmp)?;
-        Ok(Self { rt, coord, endpoint, tmp, cache, stats: Mutex::default(), lane: Lane::Own, local: None })
+        let uploads = Arc::new(Uploads::new(rt.clone()));
+        Ok(Self {
+            inner: Arc::new(Inner {
+                rt,
+                coord,
+                endpoint,
+                tmp,
+                cache,
+                stats: Mutex::default(),
+                lane: Lane::Own,
+                local: None,
+                conns: Mutex::default(),
+                reuse: conn_reuse(),
+                uploads,
+            }),
+        })
+    }
+
+    fn configure(&mut self) -> &mut Inner {
+        Arc::get_mut(&mut self.inner).expect("configured before use")
     }
 
     /// Restores the user started run at full speed (bandwidth-limits.md decision 2).
     pub fn with_lane(mut self, lane: Lane) -> Self {
-        self.lane = lane;
+        self.configure().lane = lane;
         self
     }
 
@@ -173,10 +273,22 @@ impl NetworkStore {
     /// the network (lab test 3, 2026-10-06: a repairer holding some of the
     /// block's pieces tried to dial itself and couldn't fetch enough).
     pub fn with_local(mut self, device_id: String, store: Arc<PieceStore>) -> Self {
-        self.local = Some((device_id, store));
+        self.configure().local = Some((device_id, store));
         self
     }
 
+    /// The background uploads, for the snapshot index to wait on.
+    pub fn uploads(&self) -> Arc<Uploads> {
+        self.uploads.clone()
+    }
+
+    /// Waits for the backup's block uploads; an error if any failed.
+    pub fn wait_uploads(&self) -> Result<()> {
+        self.uploads.wait()
+    }
+}
+
+impl Inner {
     /// Copies a held piece into `dest`; returns its length.
     async fn copy_local(&self, block_id: &str, index: u8, dest: &Path) -> Result<u64> {
         let (_, store) = self.local.as_ref().ok_or_else(|| anyhow!("no local pieces"))?;
@@ -194,6 +306,67 @@ impl NetworkStore {
         Ok(dir)
     }
 
+    async fn dial(&self, id: &str, dial: &DialInfo) -> Result<Connection> {
+        // One retry after a short pause: a donor that just restarted (or
+        // whose program was just replaced on Windows) has been seen to
+        // time out once and then answer normally.
+        let attempt = || async {
+            self.endpoint
+                .connect(endpoint_addr(id, dial)?, PIECE_ALPN)
+                .await
+                .map_err(|e| anyhow!("can't reach device {}: {e:#}", &id[..8]))
+        };
+        match attempt().await {
+            Ok(c) => Ok(c),
+            Err(_) => {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                attempt().await
+            }
+        }
+    }
+
+    /// The open connection to a donor, or a new one.
+    async fn connection(&self, id: &str, dial: &DialInfo) -> Result<Connection> {
+        if !self.reuse {
+            return self.dial(id, dial).await;
+        }
+        let slot = self.conns.lock().unwrap().entry(id.to_string()).or_default().clone();
+        let mut held = slot.lock().await;
+        if let Some(c) = held.as_ref()
+            && c.close_reason().is_none()
+        {
+            return Ok(c.clone());
+        }
+        let c = self.dial(id, dial).await?;
+        *held = Some(c.clone());
+        Ok(c)
+    }
+
+    /// A new connection in place of one a transfer just failed on (unless
+    /// another task has replaced it already).
+    async fn reconnect(&self, id: &str, dial: &DialInfo, failed: &Connection) -> Result<Connection> {
+        if !self.reuse {
+            return Ok(failed.clone());
+        }
+        let slot = self.conns.lock().unwrap().entry(id.to_string()).or_default().clone();
+        let mut held = slot.lock().await;
+        if let Some(c) = held.as_ref()
+            && c.stable_id() != failed.stable_id()
+            && c.close_reason().is_none()
+        {
+            return Ok(c.clone());
+        }
+        let c = self.dial(id, dial).await?;
+        *held = Some(c.clone());
+        Ok(c)
+    }
+
+    /// Drops the held connections (a long-lived store, e.g. repair duty,
+    /// shouldn't keep one to every donor it ever used).
+    pub fn clear_connections(&self) {
+        self.conns.lock().unwrap().clear();
+    }
+
     async fn connect_all<'a>(
         &self,
         devices: impl Iterator<Item = (&'a str, &'a DialInfo)>,
@@ -202,25 +375,7 @@ impl NetworkStore {
         for (id, dial) in devices {
             unique.entry(id).or_insert(dial);
         }
-        let futs = unique.into_iter().map(|(id, dial)| async move {
-            // One retry after a short pause: a donor that just restarted (or
-            // whose program was just replaced on Windows) has been seen to
-            // time out once and then answer normally.
-            let attempt = || async {
-                self.endpoint
-                    .connect(endpoint_addr(id, dial)?, PIECE_ALPN)
-                    .await
-                    .map_err(|e| anyhow!("can't reach device {}: {e:#}", &id[..8]))
-            };
-            let conn = match attempt().await {
-                Ok(c) => Ok(c),
-                Err(_) => {
-                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                    attempt().await
-                }
-            };
-            (id.to_string(), conn)
-        });
+        let futs = unique.into_iter().map(|(id, dial)| async move { (id.to_string(), self.connection(id, dial).await) });
         join_all(futs).await.into_iter().collect()
     }
 
@@ -292,7 +447,11 @@ impl NetworkStore {
                 // Uploads are this device's own work, whatever the store is for.
                 let (receipt, transfer) = match store_piece(conn, &header, &path, Lane::Own).await {
                     Ok(r) => r,
-                    Err(_) => store_piece(conn, &header, &path, Lane::Own).await?, // one retry
+                    // One retry, on a new connection if this one went bad.
+                    Err(_) => {
+                        let conn = self.reconnect(&t.device_id, &t.dial, conn).await?;
+                        store_piece(&conn, &header, &path, Lane::Own).await?
+                    }
                 };
                 self.stats.lock().unwrap().speeds.add(&transfer);
                 Ok::<_, anyhow::Error>(CommittedPiece {
@@ -314,6 +473,7 @@ impl NetworkStore {
         let dir = self.scratch()?;
         let result = self.repair_in(job, &dir).await;
         let _ = fs::remove_dir_all(&dir);
+        self.clear_connections();
         result.with_context(|| format!("repairing block {}", &job.block_id[..8.min(job.block_id.len())]))
     }
 
@@ -562,21 +722,57 @@ impl BlockSink for NetSink<'_> {
         for sink in sinks {
             sink.into_inner().map_err(|e| e.into_error())?.sync_all()?;
         }
-        self.store.rt.block_on(self.store.upload(&info, &self.dir, self.kind))?;
-        if self.kind == WireKind::Tree
-            && let Some(cache) = &self.store.cache
-        {
-            let data: Vec<PathBuf> = (0..DATA_SHARDS).map(|i| self.dir.join(format!("p{i:02}.piece"))).collect();
-            cache.put(&hex::encode(info.block_id), &data);
+        let store = &self.store.inner;
+        if pipeline_depth() <= 1 {
+            store.rt.block_on(store.upload(&info, &self.dir, self.kind))?;
+            store.cache_tree(&info, &self.dir, self.kind);
+            return Ok(info);
         }
+        // Stop at the first failed upload, and wait for a free slot *before*
+        // asking for placement: its tickets expire (TICKET_SECS).
+        let uploads = store.uploads.clone();
+        uploads.check()?;
+        let permit = store.rt.block_on(uploads.slots.clone().acquire_owned())?;
+        uploads.check()?;
+        let (inner, dir, kind, block) = (store.clone(), std::mem::take(&mut self.dir), self.kind, info.clone());
+        let failed = uploads.clone();
+        let task = store.rt.spawn(async move {
+            let _permit = permit;
+            let r = inner.upload(&block, &dir, kind).await;
+            if r.is_ok() {
+                inner.cache_tree(&block, &dir, kind);
+            }
+            let _ = fs::remove_dir_all(&dir);
+            if let Err(e) = r {
+                failed.failed.lock().unwrap().get_or_insert_with(|| format!("{e:#}"));
+            }
+        });
+        let mut tasks = uploads.tasks.lock().unwrap();
+        tasks.retain(|t| !t.is_finished());
+        tasks.push(task);
         Ok(info)
     }
 }
 
+impl Inner {
+    /// Keeps an uploaded tree block's data pieces in the local cache.
+    fn cache_tree(&self, info: &BlockInfo, dir: &Path, kind: WireKind) {
+        if kind == WireKind::Tree
+            && let Some(cache) = &self.cache
+        {
+            let data: Vec<PathBuf> = (0..DATA_SHARDS).map(|i| dir.join(format!("p{i:02}.piece"))).collect();
+            cache.put(&hex::encode(info.block_id), &data);
+        }
+    }
+}
+
 impl Drop for NetSink<'_> {
-    /// Uploaded or abandoned, the local copies of the pieces go.
+    /// Uploaded or abandoned, the local copies of the pieces go (a block
+    /// handed to a background upload takes its folder with it).
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.dir);
+        if !self.dir.as_os_str().is_empty() {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
     }
 }
 
@@ -584,11 +780,19 @@ impl Drop for NetSink<'_> {
 pub struct CoordIndex {
     rt: Handle,
     coord: Arc<Coordinator>,
+    uploads: Option<Arc<Uploads>>,
 }
 
 impl CoordIndex {
     pub fn new(rt: Handle, coord: Arc<Coordinator>) -> Self {
-        Self { rt, coord }
+        Self { rt, coord, uploads: None }
+    }
+
+    /// A snapshot ref (checkpoints included) is saved only once every block
+    /// uploading before it is committed, so no ref points at a missing block.
+    pub fn with_uploads(mut self, uploads: Arc<Uploads>) -> Self {
+        self.uploads = Some(uploads);
+        self
     }
 }
 
@@ -613,6 +817,9 @@ impl SnapshotIndex for CoordIndex {
     }
 
     fn save(&self, r: &SnapshotRef) -> Result<()> {
+        if let Some(u) = &self.uploads {
+            u.wait().context("not saving the snapshot: a block upload failed")?;
+        }
         let rec = SnapshotRecord {
             id: r.id.clone(),
             created: r.created,
