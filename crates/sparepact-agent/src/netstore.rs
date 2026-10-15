@@ -403,13 +403,22 @@ impl Inner {
             .store_on(&block_id, &placement.targets, &hashes, info.piece_len, dir)
             .await
             .with_context(|| format!("uploading block {}", &block_id[..8]))?;
-        self.coord
-            .send_empty(
-                "POST",
-                &format!("/v0/blocks/{block_id}"),
-                Some(&CommitBlockRequest { kind, piece_len: info.piece_len, pieces }),
-            )
-            .await?;
+        let (path, commit) = (format!("/v0/blocks/{block_id}"), CommitBlockRequest { kind, piece_len: info.piece_len, pieces });
+        if let Err(e) = self.coord.send_empty("POST", &path, Some(&commit)).await {
+            // A server error (e.g. a database deadlock between two commits)
+            // rolls the commit back, and a lost reply may hide one that went
+            // through: try once more; "already committed" means it did.
+            let refused = e.downcast_ref::<crate::coord::Refused>().map(|r| r.status);
+            if refused.is_some_and(|s| s < 500) {
+                return Err(e);
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            if let Err(e2) = self.coord.send_empty("POST", &path, Some(&commit)).await
+                && e2.downcast_ref::<crate::coord::Refused>().is_none_or(|r| r.status != 409)
+            {
+                return Err(e2);
+            }
+        }
         let mut s = self.stats.lock().unwrap();
         s.blocks_stored += 1;
         s.pieces_up += TOTAL_SHARDS;
