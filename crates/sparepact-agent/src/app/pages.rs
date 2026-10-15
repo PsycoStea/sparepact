@@ -944,7 +944,7 @@ pub async fn speed(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
     if donating {
         write!(
             h,
-            r#"<p class="muted">Limits slow down other people's restores and backups that need this computer, so while it donates they can't go below 2 Mbps{}. Serving speed is being measured and will count toward stars.</p>"#,
+            r#"<p class="muted">Limits slow down other people's restores and backups that need this computer, so while it donates they can't go below 2 Mbps{}. Serving speed is shown so you can see how you help others restore. It affects which devices get new pieces, not your stars.</p>"#,
             if state.config.can_backup { "; other people's transfers go first and your backups use the rest" } else { "" }
         )
         .unwrap();
