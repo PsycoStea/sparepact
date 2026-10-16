@@ -176,7 +176,7 @@ impl Restorer<'_> {
         let mut placed = match placed {
             Ok(p) => p,
             Err(why) => {
-                self.stats.failed.push(format!("{}: {what} {:?} not restored: {why}", dir.display(), e.name));
+                self.stats.failed.push(format!("{}: {what} not restored: {why}", shown(dir, &e.name)));
                 return None;
             }
         };
@@ -189,13 +189,13 @@ impl Restorer<'_> {
                 Some(p) => placed = p,
                 None => {
                     let inside = if is_dir { "; nothing inside it was restored" } else { "" };
-                    self.stats.failed.push(format!("{}: {what} not restored: {err}{inside}", dir.join(&e.name).display()));
+                    self.stats.failed.push(format!("{}: {what} not restored: {err}{inside}", shown(dir, &e.name)));
                     return None;
                 }
             }
         }
         if let Some(why) = placed.reason() {
-            self.stats.renamed.push(format!("{}: restored as {:?} ({why})", dir.join(&e.name).display(), placed.name));
+            self.stats.renamed.push(format!("{}: restored as {:?} ({why})", shown(dir, &e.name), placed.name));
         }
         Some(dir.join(&placed.name))
     }
@@ -242,6 +242,14 @@ impl Restorer<'_> {
         }
         Ok(())
     }
+}
+
+/// A snapshot name in its restore folder, for messages. Not `dir.join`: on
+/// Windows `a:b` would read as a drive and replace `dir`. Control characters
+/// are shown escaped.
+fn shown(dir: &Path, name: &str) -> String {
+    let name: String = name.chars().map(|c| if c.is_control() { c.escape_default().to_string() } else { c.to_string() }).collect();
+    format!("{}{}{name}", dir.display(), std::path::MAIN_SEPARATOR)
 }
 
 /// Creates a folder, or an empty file of the entry's size. Never overwrites:
@@ -355,5 +363,33 @@ impl Write for Dispatcher<'_> {
 
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(mtime_secs: i64) -> Entry {
+        Entry {
+            name: "f".into(),
+            kind: Kind::File,
+            mtime_secs,
+            mtime_nanos: 5,
+            mode: None,
+            size: 0,
+            hash: String::new(),
+            extents: Vec::new(),
+            subtree: None,
+        }
+    }
+
+    #[test]
+    fn dates_this_os_cant_hold_are_errors_not_panics() {
+        // 1589-08-03: before 1601, where Windows' clock starts.
+        let old = modified(&entry(-11_999_999_999));
+        assert_eq!(old.is_err(), cfg!(windows), "{old:?}");
+        assert_eq!(modified(&entry(-315_619_200)).unwrap(), UNIX_EPOCH - Duration::new(315_619_200, 5));
+        assert_eq!(modified(&entry(1_700_000_000)).unwrap(), UNIX_EPOCH + Duration::new(1_700_000_000, 5));
     }
 }

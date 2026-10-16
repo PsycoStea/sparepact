@@ -301,6 +301,9 @@ mod tests {
         }
     }
 
+    // Unix rules: on Windows `\` and `a:` are path syntax, and Windows rules
+    // always rename them first.
+    #[cfg(unix)]
     #[test]
     fn unix_keeps_backslash_and_colon() {
         assert_eq!(names(PLAIN, &[], &[(r"a\b", false), ("a:b", false), ("aux.txt", false)]), [r"a\b", "a:b", "aux.txt"]);
@@ -364,6 +367,9 @@ mod tests {
         assert_eq!(p[1].as_ref().unwrap().reason(), None);
     }
 
+    // Unix rules: on Windows `\` and `a:` are path syntax, and Windows rules
+    // always rename them first.
+    #[cfg(unix)]
     #[test]
     fn retry_tries_the_safe_name_once() {
         let mut f = Folder::new(PLAIN, []);

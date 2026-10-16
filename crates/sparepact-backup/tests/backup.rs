@@ -223,18 +223,21 @@ fn small_duplicates_are_stored_twice_large_ones_once() {
 #[test]
 fn prune_keeps_recent_snapshots_and_removes_old_data() {
     let e = env();
-    let (r1, _, _) = backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
+    // One clock reading: on a slow machine, seconds between calls would push
+    // the day-15 prune past the expiry it checks.
+    let t0 = t0();
+    let (r1, _, _) = backup(&e.repo, &e.key, &e.src, &opts(), t0).unwrap();
     fs::remove_file(e.src.join("photos/big.bin")).unwrap();
-    backup(&e.repo, &e.key, &e.src, &opts(), t0() + DAY).unwrap();
+    backup(&e.repo, &e.key, &e.src, &opts(), t0 + DAY).unwrap();
     let blocks_before = e.repo.store().list_blocks().unwrap().len();
 
-    let p = prune(&e.repo, &e.key, DEFAULT_RETENTION_SECS, t0() + 7 * DAY).unwrap();
+    let p = prune(&e.repo, &e.key, DEFAULT_RETENTION_SECS, t0 + 7 * DAY).unwrap();
     assert_eq!((p.snapshots_removed, p.blocks_removed), (0, 0));
 
     // The first snapshot was replaced on day 1, so it expires after day 15.
-    let p = prune(&e.repo, &e.key, DEFAULT_RETENTION_SECS, t0() + 15 * DAY).unwrap();
+    let p = prune(&e.repo, &e.key, DEFAULT_RETENTION_SECS, t0 + 15 * DAY).unwrap();
     assert_eq!(p.snapshots_removed, 0);
-    let p = prune(&e.repo, &e.key, DEFAULT_RETENTION_SECS, t0() + 16 * DAY).unwrap();
+    let p = prune(&e.repo, &e.key, DEFAULT_RETENTION_SECS, t0 + 16 * DAY).unwrap();
     assert_eq!(p.snapshots_removed, 1);
     // big.bin shares its first block with docs/ and its last with small/; the
     // 3 blocks in between hold nothing else and are freed.
@@ -242,7 +245,7 @@ fn prune_keeps_recent_snapshots_and_removes_old_data() {
     assert_eq!(e.repo.store().list_blocks().unwrap().len(), blocks_before - p.blocks_removed);
     assert!(e.repo.find(&r1.id).is_err());
 
-    let p = prune(&e.repo, &e.key, DEFAULT_RETENTION_SECS, t0() + 365 * DAY).unwrap();
+    let p = prune(&e.repo, &e.key, DEFAULT_RETENTION_SECS, t0 + 365 * DAY).unwrap();
     assert_eq!(p.snapshots_kept, 1);
     restore_latest(&e, &e.out);
     assert_eq!(tree(&e.src), tree(&e.out));
@@ -534,13 +537,19 @@ fn an_interrupted_backup_resumes_from_its_checkpoint() {
 // tests give the restore another disk's name rules; the real Windows and
 // macOS runs are in the lab.
 
+#[cfg(unix)]
 use sparepact_backup::{names::Rules, restore::restore_with};
 
+#[cfg(unix)]
 const ONTO_WINDOWS: Rules = Rules { windows: true, fold_case: true, fold_unicode: false };
+#[cfg(unix)]
 const ONTO_MAC: Rules = Rules { windows: false, fold_case: true, fold_unicode: true };
+#[cfg(unix)]
 const NFC: &str = "caf\u{e9}.txt";
+#[cfg(unix)]
 const NFD: &str = "cafe\u{301}.txt";
 
+#[cfg(unix)]
 /// Names Linux can create and other disks can't all hold.
 fn awkward(e: &Env) {
     for (i, name) in [r"a\b", "a:b", "aux.txt", "x.", "File", "file", NFC, NFD, "plain.txt"].iter().enumerate() {
@@ -555,10 +564,12 @@ fn awkward(e: &Env) {
         .unwrap();
 }
 
+#[cfg(unix)]
 fn content(dir: &Path, name: &str) -> String {
     String::from_utf8(fs::read(dir.join(name)).unwrap()).unwrap()
 }
 
+#[cfg(unix)]
 #[test]
 fn awkward_names_restore_unchanged_on_linux() {
     let e = env();
@@ -571,6 +582,7 @@ fn awkward_names_restore_unchanged_on_linux() {
     assert_eq!(t, UNIX_EPOCH - Duration::from_secs(315_619_200));
 }
 
+#[cfg(unix)]
 #[test]
 fn awkward_names_as_if_onto_windows() {
     let e = env();
@@ -597,6 +609,7 @@ fn awkward_names_as_if_onto_windows() {
     assert!(rs.renamed.iter().any(|r| r.ends_with("file: restored as \"file (2)\" (another file or folder has the same name on this disk)")));
 }
 
+#[cfg(unix)]
 #[test]
 fn unicode_forms_as_if_onto_a_mac() {
     let e = env();
@@ -679,4 +692,31 @@ fn a_folder_that_cant_be_created_skips_only_what_is_inside_it() {
     assert_eq!(rs.failed.len(), 1, "{:#?}", rs.failed);
     assert!(rs.failed[0].contains("/x/y: folder not restored") && rs.failed[0].contains("nothing inside it"), "{}", rs.failed[0]);
     assert_eq!(rs.files, 105);
+}
+
+#[test]
+fn folder_times_come_back() {
+    let e = env();
+    touch(&e.src.join("x/y/z/deep.txt"), 1_500_000_000);
+    for (dir, secs) in [("x/y/z", 1_400_000_000), ("x", 1_300_000_000), ("emptydir", 1_200_000_000)] {
+        set_dir_time(&e.src.join(dir), secs);
+    }
+    let (_, h, _) = backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
+    let rs = restore(&e.repo, &e.key, &h, &e.out, None).unwrap();
+    assert!(rs.warnings.is_empty(), "{:?}", rs.warnings);
+    for (dir, secs) in [("x/y/z", 1_400_000_000), ("x", 1_300_000_000), ("emptydir", 1_200_000_000)] {
+        let t = fs::metadata(e.out.join(dir)).unwrap().modified().unwrap();
+        assert_eq!(t, UNIX_EPOCH + Duration::from_secs(secs), "{dir}");
+    }
+}
+
+fn set_dir_time(dir: &Path, secs: u64) {
+    let t = UNIX_EPOCH + Duration::from_secs(secs);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        File::options().access_mode(0x100).custom_flags(0x0200_0000).open(dir).unwrap().set_modified(t).unwrap();
+    }
+    #[cfg(not(windows))]
+    File::open(dir).unwrap().set_modified(t).unwrap();
 }
