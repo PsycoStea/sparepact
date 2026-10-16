@@ -676,6 +676,9 @@ async fn real_main() -> Result<()> {
                 t.elapsed().as_secs_f64()
             );
             println!("  verified {} of {} files", s.verified, s.files);
+            if s.unchanged > 0 {
+                println!("  {} already there with the same content, left as they are", s.unchanged);
+            }
             for r in &s.renamed {
                 println!("  renamed {r}");
             }

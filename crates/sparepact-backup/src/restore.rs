@@ -9,7 +9,8 @@
 //!
 //! Each folder's names are worked out before anything in it is created
 //! ([`names`]): names the target can't hold are renamed, and nothing already
-//! in the restore folder is overwritten. One entry that can't be created is
+//! in the restore folder is overwritten (a file there with the backup's
+//! content is left as it is). One entry that can't be created is
 //! skipped and listed in `failed`; the rest of the restore carries on.
 
 use std::{
@@ -40,6 +41,10 @@ pub struct RestoreStats {
     pub bytes: u64,
     /// Files whose restored content matched the hash recorded at backup time.
     pub verified: u64,
+    /// Files already in the restore folder with the backup's content, left as
+    /// they are (also counted in `files` and `verified`). A restore run again
+    /// into the same folder only fills in what's missing or different.
+    pub unchanged: u64,
     /// Files that didn't verify, and files and folders that couldn't be
     /// created, with the reason. Any of these makes the restore a failure.
     pub failed: Vec<String>,
@@ -105,6 +110,10 @@ pub fn restore_with<S: BlockStore, I: SnapshotIndex>(
                     bail!("{inc:?}: {part} is a file, not a folder");
                 }
                 let mut names = Folder::read(rules, &dir)?;
+                if already_there(&names, &dir, &e) {
+                    r.unchanged(&e);
+                    break;
+                }
                 let placed = names.plan(&[(e.name.as_str(), e.kind == Kind::Dir)]).remove(0);
                 let Some(path) = r.create(&mut names, &dir, &e, placed) else { break };
                 match e.kind {
@@ -150,9 +159,16 @@ impl Restorer<'_> {
     fn visit_dir(&mut self, reader: &mut TreeReader, r: &NodeRef, dir: &Path) -> Result<()> {
         let node: Node = reader.read(r)?;
         let mut names = Folder::read(self.rules, dir).with_context(|| format!("reading {}", dir.display()))?;
-        let wanted: Vec<_> = node.entries.iter().map(|e| (e.name.as_str(), e.kind == Kind::Dir)).collect();
-        let plan = names.plan(&wanted);
-        for (e, placed) in node.entries.into_iter().zip(plan) {
+        let same: Vec<bool> = node.entries.iter().map(|e| already_there(&names, dir, e)).collect();
+        let wanted: Vec<_> =
+            node.entries.iter().zip(&same).filter(|(_, s)| !**s).map(|(e, _)| (e.name.as_str(), e.kind == Kind::Dir)).collect();
+        let mut plan = names.plan(&wanted).into_iter();
+        for (e, same) in node.entries.into_iter().zip(same) {
+            if same {
+                self.unchanged(&e);
+                continue;
+            }
+            let placed = plan.next().expect("a place for every entry");
             let Some(path) = self.create(&mut names, dir, &e, placed) else { continue };
             match e.kind {
                 Kind::File => self.add_file(path, e)?,
@@ -165,6 +181,13 @@ impl Restorer<'_> {
             }
         }
         Ok(())
+    }
+
+    fn unchanged(&mut self, e: &Entry) {
+        self.stats.files += 1;
+        self.stats.verified += 1;
+        self.stats.unchanged += 1;
+        self.stats.bytes += e.size;
     }
 
     /// Creates one entry (an empty file of its size, or a folder) under its
@@ -242,6 +265,17 @@ impl Restorer<'_> {
         }
         Ok(())
     }
+}
+
+/// A file of the snapshot is already in the restore folder with its content,
+/// under its own name or as an earlier restore's `name (2)`.
+fn already_there(names: &Folder, dir: &Path, e: &Entry) -> bool {
+    e.kind == Kind::File
+        && names.existing_files(&e.name).into_iter().any(|name| {
+            let path = dir.join(name);
+            fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() == e.size)
+                && hash_file(&path).is_ok_and(|h| h.to_hex().as_str() == e.hash)
+        })
 }
 
 /// A snapshot name in its restore folder, for messages. Not `dir.join`: on

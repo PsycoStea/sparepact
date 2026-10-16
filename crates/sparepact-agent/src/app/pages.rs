@@ -755,6 +755,9 @@ pub async fn restore_start(AxState(ctx): AxState<Ctx>, me: Me, UrlPath(id): UrlP
                     format!("restored {} files ({}) and {} folders to {}", s.files, size(s.bytes), s.dirs, dest.display()),
                     format!("verified {} of {} files", s.verified, s.files),
                 ];
+                if s.unchanged > 0 {
+                    lines.push(format!("{} already there with the same content, left as they are", s.unchanged));
+                }
                 lines.extend(speeds.summary().into_iter().map(|l| format!("speed: {l}")));
                 lines.extend(s.renamed.iter().map(|r| format!("renamed {r}")));
                 lines.extend(s.warnings.iter().map(|w| format!("warning: {w}")));

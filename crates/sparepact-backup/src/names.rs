@@ -11,7 +11,10 @@
 //!   elsewhere;
 //! - two names that are one name on this disk, or a name already in the
 //!   restore folder, are both kept: the one from the backup becomes
-//!   `name (2).ext` (what the conflict prompt does when there's no one to ask);
+//!   `name (2).ext` (what the conflict prompt does when there's no one to ask)
+//!   unless the file there already holds the backup's content
+//!   (or an earlier restore's `name (2).ext` does: [`Folder::existing_files`]),
+//!   then the restore leaves it as it is;
 //! - a folder already in the restore folder is merged into.
 
 use std::{
@@ -107,9 +110,10 @@ fn reserved(stem: &str) -> bool {
 }
 
 /// What's already in a restore folder.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Taken {
-    File,
+    /// A file, under its name on the disk.
+    File(String),
     Dir,
     /// Given to an entry of this restore.
     Claimed,
@@ -152,7 +156,7 @@ impl Folder {
     pub fn new<'a>(rules: Rules, existing: impl IntoIterator<Item = (&'a str, bool)>) -> Folder {
         let mut f = Folder { rules, taken: HashMap::new() };
         for (name, is_dir) in existing {
-            f.taken.insert(rules.key(name), if is_dir { Taken::Dir } else { Taken::File });
+            f.taken.insert(rules.key(name), if is_dir { Taken::Dir } else { Taken::File(name.to_owned()) });
         }
         f
     }
@@ -189,6 +193,21 @@ impl Folder {
             }
         }
         out.into_iter().map(|p| p.expect("every entry placed")).collect()
+    }
+
+    /// The files already in the folder that an earlier restore of the
+    /// snapshot file `name` would have made: its own name on this disk, then
+    /// `name (2)`, `name (3)`... while they exist. The restore leaves the file
+    /// as it is when one of them holds the backup's content.
+    pub fn existing_files(&self, name: &str) -> Vec<&str> {
+        let Ok(fitted) = self.fit(name) else { return Vec::new() };
+        let file = |n: &str| match self.taken.get(&self.rules.key(n)) {
+            Some(Taken::File(n)) => Some(n.as_str()),
+            _ => None,
+        };
+        let mut out: Vec<&str> = file(&fitted).into_iter().collect();
+        out.extend((2..).map_while(|n| file(&numbered(&fitted, n, false))));
+        out
     }
 
     /// A second name for an entry whose create under `failed` didn't work:
@@ -343,6 +362,16 @@ mod tests {
         assert_eq!(names(PLAIN, &[("photos", true)], &[("photos", false)]), ["photos (2)"]);
         // Case-folding disk: `Photos` from the backup goes into `photos`.
         assert_eq!(names(WINDOWS, &existing, &[("Photos", true)]), ["Photos (merge)"]);
+    }
+
+    #[test]
+    fn existing_files_are_found_under_their_disk_name() {
+        let f = Folder::new(WINDOWS, [("report.PDF", false), ("photos", true), ("a_b", false), ("report (2).pdf", false), ("report (4).pdf", false)]);
+        assert_eq!(f.existing_files("Report.pdf"), ["report.PDF", "report (2).pdf"], "stops at the first missing number");
+        assert_eq!(f.existing_files("a:b"), ["a_b"], "the name this disk takes for it");
+        assert!(f.existing_files("photos").is_empty(), "a folder");
+        assert!(f.existing_files("new.txt").is_empty());
+        assert!(Folder::new(PLAIN, [("report.PDF", false)]).existing_files("Report.pdf").is_empty());
     }
 
     #[test]

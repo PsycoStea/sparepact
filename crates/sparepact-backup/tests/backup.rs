@@ -642,11 +642,37 @@ fn files_already_in_the_restore_folder_are_kept() {
     assert_eq!(rs.renamed.len(), 1, "{:?}", rs.renamed);
     assert_eq!(rs.verified, rs.files);
 
-    // The single-item loop follows the same rule.
+    // The single-item loop follows the same rule: `a (2).txt` holds the
+    // backup's content now, so nothing new is made.
     let rs = restore(&e.repo, &e.key, &h, &e.out, Some("docs/a.txt")).unwrap();
     assert_eq!(fs::read(e.out.join("docs/a.txt")).unwrap(), b"mine");
-    assert!(e.out.join("docs/a (3).txt").exists());
-    assert_eq!(rs.renamed.len(), 1);
+    assert!(!e.out.join("docs/a (3).txt").exists());
+    assert_eq!((rs.unchanged, rs.renamed.len()), (1, 0));
+}
+
+#[test]
+fn restoring_again_into_the_same_folder_only_fills_in_what_differs() {
+    let e = env();
+    let (_, h, _) = backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
+    let first = restore(&e.repo, &e.key, &h, &e.out, None).unwrap();
+    assert_eq!(first.unchanged, 0);
+    // Then one file is lost and one changed.
+    fs::remove_file(e.out.join("x/y/z/deep.txt")).unwrap();
+    fs::write(e.out.join("docs/a.txt"), b"edited since").unwrap();
+    let again = restore(&e.repo, &e.key, &h, &e.out, None).unwrap();
+    assert!(again.failed.is_empty(), "{:?}", again.failed);
+    assert_eq!((again.files, again.verified, again.unchanged), (106, 106, 104));
+    assert_eq!(fs::read(e.out.join("x/y/z/deep.txt")).unwrap(), b"deep");
+    assert_eq!(fs::read(e.out.join("docs/a.txt")).unwrap(), b"edited since");
+    assert_eq!(fs::read(e.out.join("docs/a (2).txt")).unwrap(), fs::read(e.src.join("docs/a.txt")).unwrap());
+    assert_eq!(again.renamed.len(), 1, "{:?}", again.renamed);
+    // A third run finds everything there, the edited file's copy included.
+    let third = restore(&e.repo, &e.key, &h, &e.out, None).unwrap();
+    assert_eq!((third.unchanged, third.renamed.len()), (106, 0), "{:?}", third.renamed);
+    assert!(!e.out.join("docs/a (3).txt").exists());
+    // The single-item loop too.
+    let one = restore(&e.repo, &e.key, &h, &e.out, Some("x/y/z/deep.txt")).unwrap();
+    assert_eq!((one.files, one.unchanged), (1, 1));
 }
 
 #[cfg(unix)]
