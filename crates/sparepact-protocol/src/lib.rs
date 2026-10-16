@@ -361,6 +361,11 @@ pub struct CheckinResponse {
     /// (docs/research/own-relays.md). Older coordinators send none.
     #[serde(default)]
     pub relays: Vec<String>,
+    /// The token our relays want (iroh-relay `access.shared_token`), sent by
+    /// every endpoint of the device in its relay map for `relays`. Older
+    /// coordinators, and ones whose relays are open, send none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_token: Option<String>,
 }
 
 /// A storage check (DESIGN.md §5): prove this device still holds a piece by
@@ -881,6 +886,8 @@ mod tests {
         let r: CheckinResponse = serde_json::from_str(old).unwrap();
         assert!(r.challenges.is_empty() && r.repairs.is_empty() && !r.reconcile && r.moves.is_empty());
         assert!(r.pending.is_empty() && r.standing.is_none() && r.relays.is_empty());
+        assert!(r.relay_token.is_none());
+        assert!(!serde_json::to_string(&r).unwrap().contains("relay_token"), "none isn't sent");
         let a: ChallengeAnswer = serde_json::from_str(r#"{"proof":null,"error":"gone"}"#).unwrap();
         assert!(!a.unavailable);
     }

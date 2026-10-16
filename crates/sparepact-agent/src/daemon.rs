@@ -179,7 +179,7 @@ pub async fn run(state: &State, opts: RunOptions) -> Result<()> {
                     }
                 }
                 info!(used = store.used(), free = store.free(), deleted = acks.len(), ip = %r.observed_ip, "checked in");
-                crate::relays::apply(&ep, &state.dir, &r.relays).await;
+                crate::relays::apply(&ep, &state.dir, &r.relays, r.relay_token.as_deref()).await;
                 // Confirms a just-installed version; below the network's
                 // minimum, checks for an update.
                 crate::update::after_checkin(&state.dir, r.min_agent_version.as_deref(), r.server_time);

@@ -5,6 +5,12 @@
 //! folder, so one-off commands (backup, restore) and the next start use it
 //! too. A device that has never checked in uses iroh's relays only.
 //!
+//! Our relays admit only clients presenting the token the coordinator hands
+//! out with the list (iroh-relay `access.shared_token`), so every endpoint
+//! the device makes carries it, the one-off ones with their throwaway keys
+//! too. A new token is put on the running endpoint at once; connections
+//! already up keep going (the relay checks when a client connects).
+//!
 //! iroh makes the nearest relay in the map the device's home relay, so a
 //! device near one of ours homes there; n0's stay as the fallback. Lab knob
 //! `SPAREPACT_LAB_RELAYS_ONLY=1` leaves n0's out, so a test can force traffic
@@ -14,18 +20,51 @@
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 
 use iroh::{
     Endpoint, RelayConfig, RelayMap, RelayUrl,
     endpoint::{RelayMode, default_relay_mode},
 };
+use serde::{Deserialize, Serialize};
 
 const FILE: &str = "relays.json";
 
+/// What `relays.json` holds: our relays and the token they want. Agents
+/// before 0.2.10 saved a bare list, which is still read.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Saved {
+    relays: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    token: Option<String>,
+}
+
+/// Never shows the token: it's a credential for our relays.
+impl std::fmt::Debug for Saved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Saved").field("relays", &self.relays).field("token", &self.token.as_ref().map(|_| "set")).finish()
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum OnDisk {
+    List(Vec<String>),
+    Saved(Saved),
+}
+
+/// The saved list for this device; nothing if there's none or it can't be read.
+fn read(dir: &Path) -> Saved {
+    match fs::read(dir.join(FILE)).ok().and_then(|b| serde_json::from_slice::<OnDisk>(&b).ok()) {
+        Some(OnDisk::List(relays)) => Saved { relays, token: None },
+        Some(OnDisk::Saved(s)) => s,
+        None => Saved::default(),
+    }
+}
+
 /// The list last saved, and the folder it came from.
-static SAVED: Mutex<Option<(PathBuf, Vec<String>)>> = Mutex::new(None);
+static SAVED: Mutex<Option<(PathBuf, Saved)>> = Mutex::new(None);
 
 fn relays_only() -> bool {
     std::env::var("SPAREPACT_LAB_RELAYS_ONLY").is_ok_and(|v| v == "1")
@@ -55,20 +94,29 @@ pub fn load(dir: &Path) {
     if saved.as_ref().is_some_and(|(d, _)| d == dir) {
         return;
     }
-    let list = fs::read(dir.join(FILE)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    *saved = Some((dir.to_path_buf(), list));
+    *saved = Some((dir.to_path_buf(), read(dir)));
 }
 
-fn saved() -> Vec<RelayUrl> {
-    SAVED.lock().unwrap().as_ref().map(|(_, l)| parse(l)).unwrap_or_default()
+fn saved() -> Saved {
+    SAVED.lock().unwrap().as_ref().map(|(_, s)| s.clone()).unwrap_or_default()
 }
 
 /// The relay map for a new endpoint: iroh's relays plus ours.
 pub fn mode() -> RelayMode {
-    mode_for(&saved(), relays_only())
+    let s = saved();
+    mode_for(&parse(&s.relays), s.token.as_deref(), relays_only())
 }
 
-fn mode_for(ours: &[RelayUrl], only_ours: bool) -> RelayMode {
+/// How to reach one of our relays: with the token, when there is one.
+fn config(u: &RelayUrl, token: Option<&str>) -> Arc<RelayConfig> {
+    let c = RelayConfig::from(u.clone());
+    Arc::new(match token {
+        Some(t) => c.with_auth_token(t),
+        None => c,
+    })
+}
+
+fn mode_for(ours: &[RelayUrl], token: Option<&str>, only_ours: bool) -> RelayMode {
     if ours.is_empty() {
         if only_ours {
             tracing::warn!("SPAREPACT_LAB_RELAYS_ONLY is set but there's no relay list yet: using iroh's relays");
@@ -77,26 +125,27 @@ fn mode_for(ours: &[RelayUrl], only_ours: bool) -> RelayMode {
     }
     let map = if only_ours { RelayMap::empty() } else { default_relay_mode().relay_map() };
     for u in ours {
-        map.insert(u.clone(), RelayConfig::from(u.clone()).into());
+        map.insert(u.clone(), config(u, token));
     }
     RelayMode::Custom(map)
 }
 
-fn save(dir: &Path, list: &[String]) -> std::io::Result<()> {
+fn save(dir: &Path, s: &Saved) -> std::io::Result<()> {
     let tmp = dir.join(format!("{FILE}.{}.tmp", std::process::id()));
-    fs::write(&tmp, serde_json::to_vec(list)?)?;
+    fs::write(&tmp, serde_json::to_vec(s)?)?;
     fs::rename(&tmp, dir.join(FILE)).inspect_err(|_| {
         let _ = fs::remove_file(&tmp);
     })
 }
 
-/// What to add to and remove from a running endpoint when the list goes
-/// from `before` to `list`. Under the lab knob iroh's relays go too: an
-/// endpoint started before the first list (no `relays.json` yet) has them,
-/// and would otherwise stay homed on one.
-fn plan(before: &[String], list: &[String], only_ours: bool) -> (Vec<RelayUrl>, Vec<RelayUrl>) {
-    let (old, new) = (parse(before), parse(list));
-    let add: Vec<RelayUrl> = new.iter().filter(|u| !old.contains(u)).cloned().collect();
+/// What to add to (or put again, with a new token) and remove from a running
+/// endpoint when the saved list goes from `before` to `now`. Under the lab
+/// knob iroh's relays go too: an endpoint started before the first list (no
+/// `relays.json` yet) has them, and would otherwise stay homed on one.
+fn plan(before: &Saved, now: &Saved, only_ours: bool) -> (Vec<RelayUrl>, Vec<RelayUrl>) {
+    let (old, new) = (parse(&before.relays), parse(&now.relays));
+    let new_token = before.token != now.token;
+    let add: Vec<RelayUrl> = new.iter().filter(|u| new_token || !old.contains(u)).cloned().collect();
     let mut remove: Vec<RelayUrl> = old.iter().filter(|u| !new.contains(u)).cloned().collect();
     if only_ours && !new.is_empty() {
         remove.extend(default_relay_mode().relay_map().urls::<Vec<RelayUrl>>().into_iter().filter(|u| !new.contains(u)));
@@ -104,33 +153,38 @@ fn plan(before: &[String], list: &[String], only_ours: bool) -> (Vec<RelayUrl>, 
     (add, remove)
 }
 
-/// A check-in's list: added to and removed from the running endpoint, and
-/// saved. Nothing happens when it hasn't changed, except the first time in
-/// a process under the lab knob (iroh's relays are dropped then).
-pub async fn apply(ep: &Endpoint, dir: &Path, list: &[String]) {
+/// A check-in's list and token: put on the running endpoint and saved.
+/// Nothing happens when neither changed, except the first time in a process
+/// under the lab knob (iroh's relays are dropped then).
+pub async fn apply(ep: &Endpoint, dir: &Path, list: &[String], token: Option<&str>) {
     static KNOB_APPLIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let only_ours = relays_only();
+    let now = Saved { relays: list.to_vec(), token: token.map(str::to_string) };
     let before = {
         let mut guard = SAVED.lock().unwrap();
         let before = match guard.as_ref() {
-            Some((d, l)) if d == dir => l.clone(),
-            _ => fs::read(dir.join(FILE)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default(),
+            Some((d, s)) if d == dir => s.clone(),
+            _ => read(dir),
         };
         let knob_first = only_ours && !list.is_empty() && !KNOB_APPLIED.load(std::sync::atomic::Ordering::Relaxed);
-        if before == list && !knob_first {
+        if before == now && !knob_first {
             *guard = Some((dir.to_path_buf(), before));
             return;
         }
-        *guard = Some((dir.to_path_buf(), list.to_vec()));
+        *guard = Some((dir.to_path_buf(), now.clone()));
         before
     };
-    if let Err(e) = save(dir, list) {
+    if let Err(e) = save(dir, &now) {
         tracing::warn!("couldn't save the relay list: {e}");
     }
-    let (add, remove) = plan(&before, list, only_ours);
+    let (add, remove) = plan(&before, &now, only_ours);
     for u in add {
-        ep.insert_relay(u.clone(), RelayConfig::from(u.clone()).into()).await;
-        tracing::info!("relay added: {u}");
+        let replaced = ep.insert_relay(u.clone(), config(&u, token)).await.is_some();
+        if replaced {
+            tracing::info!("relay token changed: {u}");
+        } else {
+            tracing::info!("relay added: {u}");
+        }
     }
     for u in remove {
         if ep.remove_relay(&u).await.is_some() {
@@ -168,28 +222,33 @@ mod tests {
     fn ours_are_added_to_irohs_unless_only_ours() {
         let n0 = urls(&default_relay_mode());
         assert!(!n0.is_empty());
-        assert_eq!(urls(&mode_for(&[], false)), n0, "no list yet: iroh's relays");
-        assert_eq!(urls(&mode_for(&[], true)), n0, "knob without a list: still iroh's");
+        assert_eq!(urls(&mode_for(&[], None, false)), n0, "no list yet: iroh's relays");
+        assert_eq!(urls(&mode_for(&[], None, true)), n0, "knob without a list: still iroh's");
         let ours = parse(&["https://relay-za.example.com".into()]);
-        let both = urls(&mode_for(&ours, false));
+        let both = urls(&mode_for(&ours, None, false));
         assert_eq!(both.len(), n0.len() + 1);
         assert!(both.iter().any(|u| u.contains("relay-za")));
         assert!(n0.iter().all(|u| both.contains(u)));
-        let only = urls(&mode_for(&ours, true));
+        let only = urls(&mode_for(&ours, None, true));
         assert_eq!(only.len(), 1);
         assert!(only[0].contains("relay-za"));
     }
 
+    fn saved_list(relays: &[&str], token: Option<&str>) -> Saved {
+        Saved { relays: relays.iter().map(|s| s.to_string()).collect(), token: token.map(str::to_string) }
+    }
+
     #[test]
     fn changes_to_the_list_and_the_lab_knob() {
-        let za = vec!["https://relay-za.example.com".to_string()];
+        let za = saved_list(&["https://relay-za.example.com"], None);
+        let none = Saved::default();
         let n0 = urls(&default_relay_mode());
         let names = |v: Vec<RelayUrl>| v.iter().map(|u| u.to_string()).collect::<Vec<_>>();
         // First list: ours added, nothing removed.
-        let (add, remove) = plan(&[], &za, false);
+        let (add, remove) = plan(&none, &za, false);
         assert_eq!((add.len(), remove.len()), (1, 0));
         // Dropped from the list: removed.
-        let (add, remove) = plan(&za, &[], false);
+        let (add, remove) = plan(&za, &none, false);
         assert_eq!((add.len(), names(remove).len()), (0, 1));
         // Under the knob, iroh's relays go as well, even if the list didn't change
         // (an endpoint started before relays.json existed).
@@ -199,15 +258,49 @@ mod tests {
         removed.sort();
         assert_eq!(removed, n0);
         // The knob with no list keeps iroh's.
-        assert_eq!(plan(&[], &[], true), (vec![], vec![]));
+        assert_eq!(plan(&none, &none, true), (vec![], vec![]));
+    }
+
+    #[test]
+    fn a_new_token_puts_every_relay_of_ours_again() {
+        let two = ["https://relay-za.example.com", "https://relay-ct.example.com"];
+        let (add, remove) = plan(&saved_list(&two, None), &saved_list(&two, Some("t1")), false);
+        assert_eq!((add.len(), remove.len()), (2, 0), "token given: both put again with it");
+        let (add, _) = plan(&saved_list(&two, Some("t1")), &saved_list(&two, Some("t2")), false);
+        assert_eq!(add.len(), 2, "rotated");
+        let (add, remove) = plan(&saved_list(&two, Some("t2")), &saved_list(&two[..1], Some("t2")), false);
+        assert_eq!((add.len(), remove.len()), (0, 1), "same token: only the change");
+    }
+
+    #[test]
+    fn our_relays_carry_the_token_and_irohs_dont() {
+        let ours = parse(&["https://relay-za.example.com".into()]);
+        let map = mode_for(&ours, Some("secret-token"), false).relay_map();
+        for u in map.urls::<Vec<RelayUrl>>() {
+            let token = map.get(&u).unwrap().auth_token.clone();
+            if u == ours[0] {
+                assert_eq!(token.as_deref(), Some("secret-token"));
+            } else {
+                assert_eq!(token, None, "{u} is iroh's");
+            }
+        }
+        let map = mode_for(&ours, None, false).relay_map();
+        assert_eq!(map.get(&ours[0]).unwrap().auth_token, None, "open relays: no token");
     }
 
     #[test]
     fn the_list_is_saved_and_read_back() {
         let tmp = tempfile::tempdir().unwrap();
-        save(tmp.path(), &["https://relay-za.example.com".into()]).unwrap();
+        save(tmp.path(), &saved_list(&["https://relay-za.example.com"], Some("secret-token"))).unwrap();
         *SAVED.lock().unwrap() = None;
         load(tmp.path());
-        assert_eq!(saved().len(), 1);
+        let s = saved();
+        assert_eq!((s.relays.len(), s.token.as_deref()), (1, Some("secret-token")));
+        assert!(!format!("{s:?}").contains("secret-token"), "Debug hides the token");
+        // What agents before 0.2.10 wrote: a bare list, no token.
+        fs::write(tmp.path().join(FILE), br#"["https://relay-za.example.com"]"#).unwrap();
+        assert_eq!(read(tmp.path()), saved_list(&["https://relay-za.example.com"], None));
+        fs::write(tmp.path().join(FILE), b"not json").unwrap();
+        assert_eq!(read(tmp.path()), Saved::default());
     }
 }
