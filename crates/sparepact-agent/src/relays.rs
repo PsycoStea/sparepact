@@ -90,16 +90,34 @@ fn save(dir: &Path, list: &[String]) -> std::io::Result<()> {
     })
 }
 
+/// What to add to and remove from a running endpoint when the list goes
+/// from `before` to `list`. Under the lab knob iroh's relays go too: an
+/// endpoint started before the first list (no `relays.json` yet) has them,
+/// and would otherwise stay homed on one.
+fn plan(before: &[String], list: &[String], only_ours: bool) -> (Vec<RelayUrl>, Vec<RelayUrl>) {
+    let (old, new) = (parse(before), parse(list));
+    let add: Vec<RelayUrl> = new.iter().filter(|u| !old.contains(u)).cloned().collect();
+    let mut remove: Vec<RelayUrl> = old.iter().filter(|u| !new.contains(u)).cloned().collect();
+    if only_ours && !new.is_empty() {
+        remove.extend(default_relay_mode().relay_map().urls::<Vec<RelayUrl>>().into_iter().filter(|u| !new.contains(u)));
+    }
+    (add, remove)
+}
+
 /// A check-in's list: added to and removed from the running endpoint, and
-/// saved. Nothing happens when it hasn't changed.
+/// saved. Nothing happens when it hasn't changed, except the first time in
+/// a process under the lab knob (iroh's relays are dropped then).
 pub async fn apply(ep: &Endpoint, dir: &Path, list: &[String]) {
+    static KNOB_APPLIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let only_ours = relays_only();
     let before = {
         let mut guard = SAVED.lock().unwrap();
         let before = match guard.as_ref() {
             Some((d, l)) if d == dir => l.clone(),
             _ => fs::read(dir.join(FILE)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default(),
         };
-        if before == list {
+        let knob_first = only_ours && !list.is_empty() && !KNOB_APPLIED.load(std::sync::atomic::Ordering::Relaxed);
+        if before == list && !knob_first {
             *guard = Some((dir.to_path_buf(), before));
             return;
         }
@@ -109,14 +127,18 @@ pub async fn apply(ep: &Endpoint, dir: &Path, list: &[String]) {
     if let Err(e) = save(dir, list) {
         tracing::warn!("couldn't save the relay list: {e}");
     }
-    let (old, new) = (parse(&before), parse(list));
-    for u in new.iter().filter(|u| !old.contains(u)) {
+    let (add, remove) = plan(&before, list, only_ours);
+    for u in add {
         ep.insert_relay(u.clone(), RelayConfig::from(u.clone()).into()).await;
         tracing::info!("relay added: {u}");
     }
-    for u in old.iter().filter(|u| !new.contains(u)) {
-        ep.remove_relay(u).await;
-        tracing::info!("relay removed: {u}");
+    for u in remove {
+        if ep.remove_relay(&u).await.is_some() {
+            tracing::info!("relay removed: {u}");
+        }
+    }
+    if only_ours && !list.is_empty() {
+        KNOB_APPLIED.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -156,6 +178,28 @@ mod tests {
         let only = urls(&mode_for(&ours, true));
         assert_eq!(only.len(), 1);
         assert!(only[0].contains("relay-za"));
+    }
+
+    #[test]
+    fn changes_to_the_list_and_the_lab_knob() {
+        let za = vec!["https://relay-za.example.com".to_string()];
+        let n0 = urls(&default_relay_mode());
+        let names = |v: Vec<RelayUrl>| v.iter().map(|u| u.to_string()).collect::<Vec<_>>();
+        // First list: ours added, nothing removed.
+        let (add, remove) = plan(&[], &za, false);
+        assert_eq!((add.len(), remove.len()), (1, 0));
+        // Dropped from the list: removed.
+        let (add, remove) = plan(&za, &[], false);
+        assert_eq!((add.len(), names(remove).len()), (0, 1));
+        // Under the knob, iroh's relays go as well, even if the list didn't change
+        // (an endpoint started before relays.json existed).
+        let (add, remove) = plan(&za, &za, true);
+        assert!(add.is_empty());
+        let mut removed = names(remove);
+        removed.sort();
+        assert_eq!(removed, n0);
+        // The knob with no list keeps iroh's.
+        assert_eq!(plan(&[], &[], true), (vec![], vec![]));
     }
 
     #[test]
