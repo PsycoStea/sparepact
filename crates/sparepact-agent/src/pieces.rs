@@ -146,6 +146,13 @@ impl Flight {
             busy_ms,
             limited: lane != Lane::Free && limits::limited(dir),
         };
+        crate::transfers::note_kind(
+            conn,
+            match dir {
+                Dir::Up => sparepact_protocol::transfer_kind::STORE,
+                Dir::Down => sparepact_protocol::transfer_kind::FETCH,
+            },
+        );
         crate::transfers::record(&t);
         t
     }

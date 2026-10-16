@@ -118,6 +118,7 @@ impl State {
         let config = serde_json::from_slice(
             &fs::read(&path).with_context(|| format!("no Sparepact device in {} (run init or join)", dir.display()))?,
         )?;
+        crate::relays::load(dir);
         Ok(Self { dir: dir.to_path_buf(), config })
     }
 

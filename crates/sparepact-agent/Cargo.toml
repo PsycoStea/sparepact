@@ -20,7 +20,8 @@ clap = { version = "4", features = ["derive"] }
 dirs = "6"
 futures = "0.3"
 hex = "0.4"
-iroh = "1.2"
+# unstable-net-report: the router type (docs/research/router-types.md).
+iroh = { version = "1.2", features = ["unstable-net-report"] }
 # HTTPS with the operating system's trust store; the ring provider is installed in coord.rs.
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
 # Same TLS backend iroh already uses; installed once as the process default.

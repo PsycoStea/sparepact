@@ -161,6 +161,7 @@ pub async fn run(state: &State, opts: RunOptions) -> Result<()> {
             peer_repair: duty,
             limits: Some(LimitsNow { up_kbps: rate.up_kbps, down_kbps: rate.down_kbps }),
             transfers,
+            net: crate::net_info(&ep),
         };
         let sent = if crate::update::lab_break("checkin") || crate::update::lab_break("offline") {
             Err(anyhow::anyhow!("lab: this version doesn't check in on purpose"))
@@ -178,6 +179,7 @@ pub async fn run(state: &State, opts: RunOptions) -> Result<()> {
                     }
                 }
                 info!(used = store.used(), free = store.free(), deleted = acks.len(), ip = %r.observed_ip, "checked in");
+                crate::relays::apply(&ep, &state.dir, &r.relays).await;
                 // Confirms a just-installed version; below the network's
                 // minimum, checks for an update.
                 crate::update::after_checkin(&state.dir, r.min_agent_version.as_deref(), r.server_time);

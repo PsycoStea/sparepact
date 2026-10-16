@@ -316,13 +316,15 @@ impl Inner {
                 .await
                 .map_err(|e| anyhow!("can't reach device {}: {e:#}", &id[..8]))
         };
-        match attempt().await {
-            Ok(c) => Ok(c),
+        let c = match attempt().await {
+            Ok(c) => c,
             Err(_) => {
                 tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                attempt().await
+                attempt().await?
             }
-        }
+        };
+        crate::transfers::watch(&c);
+        Ok(c)
     }
 
     /// The open connection to a donor, or a new one.

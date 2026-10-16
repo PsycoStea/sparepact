@@ -325,3 +325,33 @@ async fn without_the_coordinators_key_nothing_is_served() {
         hs[2].piece_len
     );
 }
+
+/// A connection the owner opened is counted once when it closes, as direct
+/// (two endpoints in one process reach each other directly), under the kind
+/// of its first transfer (docs/research/router-types.md).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_is_counted_once_as_direct_when_it_closes() {
+    let t = tempfile::tempdir().unwrap();
+    let d = donor(t.path(), 10_000_000).await;
+    let (_, hs) = pieces(t.path());
+    let (ep, conn) = owner_conn(&d).await;
+    sparepact_agent::transfers::watch(&conn);
+    store_piece(&conn, &d.ticketed(&hs[0]), &t.path().join("p00.piece"), Lane::Own).await.unwrap();
+    store_piece(&conn, &d.ticketed(&hs[1]), &t.path().join("p01.piece"), Lane::Own).await.unwrap();
+    conn.close(0u32.into(), b"done");
+    ep.close().await;
+    // The watcher sees the connection close and reports it.
+    let state = tempfile::tempdir().unwrap();
+    let mut conns = Vec::new();
+    for _ in 0..50 {
+        conns = sparepact_agent::transfers::take(state.path()).into_iter().filter(|r| r.conns > 0).collect();
+        if !conns.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(conns.len(), 1, "{conns:?}");
+    let r = &conns[0];
+    assert_eq!((r.kind.as_str(), r.conns, r.conns_direct), ("store", 1, 1), "{r:?}");
+    assert_eq!(r.device_id, d.id);
+}

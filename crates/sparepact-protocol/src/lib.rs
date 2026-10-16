@@ -231,6 +231,18 @@ pub struct TransferReport {
     /// Older agents send 0.
     #[serde(default)]
     pub busy_ms: u64,
+    /// Connections to the device that closed in this hour, counted under the
+    /// kind of the first transfer on each (docs/research/router-types.md).
+    /// Older agents send 0.
+    #[serde(default)]
+    pub conns: u32,
+    /// Of `conns`, how many ever had a direct path selected.
+    #[serde(default)]
+    pub conns_direct: u32,
+    /// Summed over `conns_direct`: time from the connection opening to its
+    /// first direct path.
+    #[serde(default)]
+    pub direct_after_ms: u64,
 }
 
 pub mod transfer_kind {
@@ -246,6 +258,34 @@ pub const MAX_TRANSFER_REPORTS: usize = 200;
 pub struct DialInfo {
     pub relay_url: Option<String>,
     pub direct_addrs: Vec<String>,
+}
+
+/// What a device knows about its own connection to the internet, from
+/// iroh's net report (docs/research/router-types.md). The coordinator turns
+/// it into a router type. `None` fields: not known (yet).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NetInfo {
+    /// UDP works (IPv4 or IPv6).
+    #[serde(default)]
+    pub udp: Option<bool>,
+    /// The router gives a different public port per destination (IPv4 or
+    /// IPv6): a hard NAT.
+    #[serde(default)]
+    pub mapping_varies: Option<bool>,
+    /// The public address and port seen by the relays (IPv4).
+    #[serde(default)]
+    pub global_v4: Option<String>,
+    /// The router opened a port for this device (UPnP / NAT-PMP / PCP), or
+    /// one was forwarded: a public direct address other than the one the
+    /// relays see.
+    #[serde(default)]
+    pub portmapped: Option<bool>,
+    /// A local address is itself public (no NAT).
+    #[serde(default)]
+    pub public_ip: Option<bool>,
+    /// A captive portal intercepts HTTP.
+    #[serde(default)]
+    pub captive_portal: Option<bool>,
 }
 
 /// One piece of one block.
@@ -278,6 +318,9 @@ pub struct CheckinRequest {
     /// Measured piece transfers since the last check-in.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub transfers: Vec<TransferReport>,
+    /// The device's connection to the internet (older agents: none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net: Option<NetInfo>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -314,6 +357,10 @@ pub struct CheckinResponse {
     /// packaging.md). Older agents update now; not enforced yet.
     #[serde(default)]
     pub min_agent_version: Option<String>,
+    /// Relays run for Sparepact, used next to iroh's own
+    /// (docs/research/own-relays.md). Older coordinators send none.
+    #[serde(default)]
+    pub relays: Vec<String>,
 }
 
 /// A storage check (DESIGN.md §5): prove this device still holds a piece by
@@ -811,6 +858,10 @@ mod tests {
         let old = r#"{"offered_bytes":1,"free_bytes":1,"dial":{"relay_url":null,"direct_addrs":[]},"deleted":[],"client_version":"0.1.0"}"#;
         let r: CheckinRequest = serde_json::from_str(old).unwrap();
         assert!(!r.peer_repair);
+        assert!(r.net.is_none());
+        let t = r#"{"device_id":"d","kind":"fetch","hour":1,"transfers":1,"bytes":1,"ms":1,"relayed":0,"concurrent":1}"#;
+        let t: TransferReport = serde_json::from_str(t).unwrap();
+        assert_eq!((t.busy_ms, t.conns, t.conns_direct, t.direct_after_ms), (0, 0, 0, 0));
         let job = r#"{"id":"j","block_id":"b","missing":[1],"lease_expires":5}"#;
         assert!(!serde_json::from_str::<RepairJob>(job).unwrap().peer);
     }
@@ -820,7 +871,7 @@ mod tests {
         let old = r#"{"server_time":1,"observed_ip":"10.0.0.1","delete_pieces":[],"next_checkin_secs":300}"#;
         let r: CheckinResponse = serde_json::from_str(old).unwrap();
         assert!(r.challenges.is_empty() && r.repairs.is_empty() && !r.reconcile && r.moves.is_empty());
-        assert!(r.pending.is_empty() && r.standing.is_none());
+        assert!(r.pending.is_empty() && r.standing.is_none() && r.relays.is_empty());
         let a: ChallengeAnswer = serde_json::from_str(r#"{"proof":null,"error":"gone"}"#).unwrap();
         assert!(!a.unavailable);
     }

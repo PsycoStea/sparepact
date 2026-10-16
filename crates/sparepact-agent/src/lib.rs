@@ -18,6 +18,7 @@ pub mod moves;
 pub mod netstore;
 pub mod pieces;
 pub mod recovery;
+pub mod relays;
 pub mod service;
 pub mod setup;
 pub mod standing;
@@ -31,7 +32,7 @@ use iroh::{
     Endpoint, EndpointAddr, PublicKey, RelayUrl, SecretKey, TransportAddr,
     endpoint::{QuicTransportConfig, VarInt, presets},
 };
-use sparepact_protocol::{DialInfo, auth::DeviceKey};
+use sparepact_protocol::{DialInfo, NetInfo, auth::DeviceKey};
 
 /// Resolves once the service should stop: Ctrl-C, or SIGTERM on Unix
 /// (`docker stop`, systemd, launchd). As a container's PID 1 the agent gets
@@ -86,7 +87,7 @@ pub fn transport_config() -> Option<QuicTransportConfig> {
 }
 
 fn builder() -> iroh::endpoint::Builder {
-    let b = Endpoint::builder(presets::N0);
+    let b = Endpoint::builder(presets::N0).relay_mode(relays::mode());
     match transport_config() {
         Some(c) => b.transport_config(c),
         None => b,
@@ -123,6 +124,79 @@ pub fn dial_info(ep: &Endpoint) -> DialInfo {
     DialInfo {
         relay_url: addr.relay_urls().next().map(|u| u.to_string()),
         direct_addrs: addr.ip_addrs().map(|a| a.to_string()).collect(),
+    }
+}
+
+/// What iroh knows about this device's connection to the internet
+/// (docs/research/router-types.md). `None` until iroh's first net report.
+pub fn net_info(ep: &Endpoint) -> Option<NetInfo> {
+    use iroh::Watcher as _;
+    let report = ep.net_report().get()?;
+    let addrs: Vec<std::net::SocketAddr> = ep.addr().ip_addrs().copied().collect();
+    Some(net_info_from(
+        report.udp_v4 || report.udp_v6,
+        report.mapping_varies_by_dest(),
+        report.global_v4.map(std::net::SocketAddr::V4),
+        report.global_v6.map(std::net::SocketAddr::V6),
+        report.captive_portal,
+        &addrs,
+        &ep.bound_sockets(),
+    ))
+}
+
+/// Public as in reachable from the internet: not private, loopback,
+/// link-local, carrier-grade NAT (100.64/10) or unique-local (fc00::/7).
+fn is_public(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v) => {
+            let o = v.octets();
+            !(v.is_private()
+                || v.is_loopback()
+                || v.is_link_local()
+                || v.is_unspecified()
+                || v.is_broadcast()
+                || v.is_documentation()
+                || (o[0] == 100 && (o[1] & 0xc0) == 64))
+        }
+        std::net::IpAddr::V6(v) => {
+            let s = v.segments();
+            !(v.is_loopback() || v.is_unspecified() || (s[0] & 0xfe00) == 0xfc00 || (s[0] & 0xffc0) == 0xfe80)
+        }
+    }
+}
+
+fn net_info_from(
+    udp: bool,
+    mapping_varies: Option<bool>,
+    global_v4: Option<std::net::SocketAddr>,
+    global_v6: Option<std::net::SocketAddr>,
+    captive_portal: Option<bool>,
+    addrs: &[std::net::SocketAddr],
+    bound: &[std::net::SocketAddr],
+) -> NetInfo {
+    let globals: Vec<std::net::SocketAddr> = global_v4.into_iter().chain(global_v6).collect();
+    let bound_ports: Vec<u16> = bound.iter().map(|a| a.port()).filter(|p| *p != 0).collect();
+    // A public address no relay saw: the router mapped a port for us. iroh
+    // also guesses "public IP + our own port" behind a hard NAT; that's not
+    // a mapping.
+    let portmapped = addrs.iter().any(|a| {
+        is_public(a.ip())
+            && !globals.contains(a)
+            && !(globals.iter().any(|g| g.ip() == a.ip()) && bound_ports.contains(&a.port()))
+            && !bound.iter().any(|b| b.ip() == a.ip())
+    });
+    // Only known when the socket is bound to a specific address; iroh
+    // usually binds 0.0.0.0 / [::], and then a public interface address
+    // looks the same as a NAT that keeps the port.
+    let public_ip = (!bound.iter().all(|b| b.ip().is_unspecified()))
+        .then(|| bound.iter().any(|b| is_public(b.ip()) && globals.iter().any(|g| g.ip() == b.ip())));
+    NetInfo {
+        udp: Some(udp),
+        mapping_varies,
+        global_v4: global_v4.map(|a| a.to_string()),
+        portmapped: Some(portmapped),
+        public_ip,
+        captive_portal,
     }
 }
 
@@ -169,5 +243,82 @@ pub async fn pinned_coordinator_key(state: &state::State, coord: &coord::Coordin
             }
         },
         (None, None) => None,
+    }
+}
+
+#[cfg(test)]
+mod net_tests {
+    use super::*;
+
+    fn a(s: &str) -> std::net::SocketAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn a_home_router_without_a_mapping() {
+        let n = net_info_from(
+            true,
+            Some(false),
+            Some(a("1.1.1.1:41000")),
+            None,
+            Some(false),
+            &[a("10.0.0.2:52000"), a("1.1.1.1:41000")],
+            &[a("0.0.0.0:52000")],
+        );
+        assert_eq!((n.udp, n.mapping_varies, n.portmapped, n.public_ip), (Some(true), Some(false), Some(false), None));
+        assert_eq!(n.global_v4.as_deref(), Some("1.1.1.1:41000"));
+    }
+
+    #[test]
+    fn a_port_the_router_opened_counts_as_mapped() {
+        let n = net_info_from(
+            true,
+            Some(true),
+            Some(a("8.8.8.8:30000")),
+            None,
+            None,
+            &[a("192.168.1.5:52000"), a("8.8.8.8:30000"), a("8.8.8.8:61234")],
+            &[a("0.0.0.0:52000")],
+        );
+        assert_eq!(n.portmapped, Some(true));
+    }
+
+    #[test]
+    fn irohs_hard_nat_guess_is_not_a_mapping() {
+        // Public IP + our own fixed port, added by iroh behind a hard NAT.
+        let n = net_info_from(
+            true,
+            Some(true),
+            Some(a("8.8.8.8:30000")),
+            None,
+            None,
+            &[a("192.168.1.5:7000"), a("8.8.8.8:30000"), a("8.8.8.8:7000")],
+            &[a("0.0.0.0:7000")],
+        );
+        assert_eq!(n.portmapped, Some(false));
+    }
+
+    #[test]
+    fn a_server_with_its_own_public_address() {
+        let n = net_info_from(
+            true,
+            Some(false),
+            Some(a("34.35.98.110:52000")),
+            None,
+            None,
+            &[a("34.35.98.110:52000")],
+            &[a("34.35.98.110:52000")],
+        );
+        assert_eq!((n.portmapped, n.public_ip), (Some(false), Some(true)));
+    }
+
+    #[test]
+    fn cgnat_and_private_addresses_are_not_public() {
+        for ip in ["100.64.1.1", "100.127.255.1", "10.0.0.1", "192.168.0.1", "172.16.0.1", "169.254.1.1", "fd00::1", "fe80::1", "::1"] {
+            assert!(!is_public(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["100.128.0.1", "8.8.8.8", "2001:4860::1"] {
+            assert!(is_public(ip.parse().unwrap()), "{ip}");
+        }
     }
 }

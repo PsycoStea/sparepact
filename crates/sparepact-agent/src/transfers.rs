@@ -7,15 +7,24 @@
 //! The service sends what it measured itself. A one-off command (a backup
 //! or restore run by hand) leaves its measurements in `transfers.jsonl` for
 //! the service's next check-in.
+//!
+//! Connections are counted too (docs/research/router-types.md): did each
+//! one this device opened ever go direct, and how long that took. A
+//! connection can last hours and carry fetches and stores, so it's counted
+//! once, when it closes, in that hour, under the kind of its first transfer.
+//! One that carried no transfer isn't counted.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     fs::{self, OpenOptions},
     io::Write,
     path::Path,
     sync::Mutex,
+    time::Instant,
 };
 
+use futures::StreamExt;
+use iroh::endpoint::{Connection, PathEvent};
 use sparepact_protocol::{MAX_TRANSFER_REPORTS, TransferReport, transfer_kind};
 
 use crate::{limits::Dir, pieces::Transfer};
@@ -50,6 +59,9 @@ fn add(map: &mut BTreeMap<Key, TransferReport>, r: TransferReport) {
             s.relayed += r.relayed;
             s.concurrent += r.concurrent;
             s.busy_ms += r.busy_ms;
+            s.conns += r.conns;
+            s.conns_direct += r.conns_direct;
+            s.direct_after_ms += r.direct_after_ms;
         }
         None => {
             map.insert(key, r);
@@ -78,8 +90,120 @@ pub fn record(t: &Transfer) {
             relayed: u32::from(t.relayed),
             concurrent: t.concurrent as u64,
             busy_ms: t.busy_ms,
+            conns: 0,
+            conns_direct: 0,
+            direct_after_ms: 0,
         },
     );
+}
+
+/// A connection this device opened, until it closes.
+struct Watched {
+    device: String,
+    kind: Option<&'static str>,
+    started: Instant,
+    direct_after_ms: Option<u64>,
+}
+
+/// Open connections by `Connection::stable_id`.
+static CONNS: Mutex<Option<HashMap<usize, Watched>>> = Mutex::new(None);
+
+fn with_conns<R>(f: impl FnOnce(&mut HashMap<usize, Watched>) -> R) -> R {
+    f(CONNS.lock().unwrap().get_or_insert_with(HashMap::new))
+}
+
+fn direct_now(conn: &Connection) -> bool {
+    conn.paths().iter().any(|p| p.is_selected() && !p.is_relay())
+}
+
+fn mark_direct(id: usize) {
+    with_conns(|c| {
+        if let Some(w) = c.get_mut(&id)
+            && w.direct_after_ms.is_none()
+        {
+            w.direct_after_ms = Some(w.started.elapsed().as_millis() as u64);
+        }
+    });
+}
+
+/// Counts a connection this device just opened: whether it goes direct,
+/// until it closes. Needs a tokio runtime.
+pub fn watch(conn: &Connection) {
+    let id = conn.stable_id();
+    with_conns(|c| {
+        c.insert(
+            id,
+            Watched {
+                device: hex::encode(conn.remote_id().as_bytes()),
+                kind: None,
+                started: Instant::now(),
+                direct_after_ms: direct_now(conn).then_some(0),
+            },
+        )
+    });
+    // The event stream doesn't keep the connection open, and ends when it closes.
+    let mut events = conn.path_events();
+    let weak = conn.weak_handle();
+    tokio::spawn(async move {
+        while let Some(ev) = events.next().await {
+            match ev {
+                PathEvent::Selected { remote_addr, .. } if remote_addr.is_ip() => mark_direct(id),
+                PathEvent::Lagged { .. } => {
+                    if weak.upgrade().is_some_and(|c| direct_now(&c)) {
+                        mark_direct(id);
+                    }
+                }
+                _ => {}
+            }
+        }
+        finish(id);
+    });
+}
+
+/// The first transfer on a connection decides its kind.
+pub fn note_kind(conn: &Connection, kind: &'static str) {
+    with_conns(|c| {
+        if let Some(w) = c.get_mut(&conn.stable_id())
+            && w.kind.is_none()
+        {
+            w.kind = Some(kind);
+        }
+    });
+}
+
+fn report_conn(w: Watched) {
+    let Some(kind) = w.kind else { return };
+    add(
+        &mut PENDING.lock().unwrap(),
+        TransferReport {
+            device_id: w.device,
+            kind: kind.into(),
+            hour: now() / 3600,
+            transfers: 0,
+            bytes: 0,
+            ms: 0,
+            relayed: 0,
+            concurrent: 0,
+            busy_ms: 0,
+            conns: 1,
+            conns_direct: u32::from(w.direct_after_ms.is_some()),
+            direct_after_ms: w.direct_after_ms.unwrap_or(0),
+        },
+    );
+}
+
+fn finish(id: usize) {
+    if let Some(w) = with_conns(|c| c.remove(&id)) {
+        report_conn(w);
+    }
+}
+
+/// A one-off command is ending: its connections close with it.
+fn finish_all() {
+    let all: Vec<Watched> = with_conns(|c| c.drain().map(|(_, w)| w).collect());
+    for w in all {
+        report_conn(w);
+    }
 }
 
 fn take_pending() -> Vec<TransferReport> {
@@ -100,6 +224,7 @@ fn append(dir: &Path, reports: &[TransferReport]) -> std::io::Result<()> {
 
 /// A one-off command leaves what it measured for the service.
 pub fn save(dir: &Path) {
+    finish_all();
     if dir.join("config.json").exists() {
         let _ = append(dir, &take_pending());
     }

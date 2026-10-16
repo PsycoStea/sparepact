@@ -106,6 +106,7 @@ async fn move_one(ep: &Endpoint, coord: &Coordinator, store: &PieceStore, job: &
                 .map_err(|e| anyhow!("can't reach {}: {e:#}", &job.target.device_id[..8]))?
         }
     };
+    crate::transfers::watch(&conn);
     let header = StoreHeader {
         block_id: job.block_id.clone(),
         index: job.index,
