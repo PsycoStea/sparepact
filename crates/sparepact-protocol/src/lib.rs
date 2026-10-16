@@ -528,6 +528,15 @@ pub struct PlacementRequest {
     /// store tickets, so donors only accept exactly these pieces.
     #[serde(default)]
     pub piece_hashes: Vec<String>,
+    /// Re-place only these indices of a placement already made for this
+    /// block (pieces that couldn't be sent), keeping the others where they
+    /// are. Empty: place all 16 (docs/research/unreachable-donor.md).
+    /// Older coordinators ignore it and place all 16.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replace: Vec<u8>,
+    /// Devices to leave out: ones this backup run couldn't reach.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -883,5 +892,27 @@ mod tests {
         assert!(r.invite.is_none() && r.recovery_code.is_none());
         let r = r#"{"recovery_code":"a","new_recovery_code":"b","device":{"name":"n","platform":"linux","can_backup":true,"can_donate":false}}"#;
         assert!(!serde_json::from_str::<RecoverRequest>(r).unwrap().keep_devices);
+        let p = r#"{"block_id":"b","kind":"data","piece_len":1}"#;
+        let p: PlacementRequest = serde_json::from_str(p).unwrap();
+        assert!(p.piece_hashes.is_empty() && p.replace.is_empty() && p.exclude.is_empty());
+    }
+
+    /// A full placement still serializes as before (no empty new fields), and
+    /// a re-placement round-trips.
+    #[test]
+    fn placement_request_replace_and_exclude() {
+        let full = PlacementRequest {
+            block_id: "b".into(),
+            kind: BlockKind::Data,
+            piece_len: 1,
+            piece_hashes: vec![],
+            replace: vec![],
+            exclude: vec![],
+        };
+        let json = serde_json::to_string(&full).unwrap();
+        assert!(!json.contains("replace") && !json.contains("exclude"));
+        let again = PlacementRequest { replace: vec![3, 7], exclude: vec!["d".into()], ..full };
+        let back: PlacementRequest = serde_json::from_str(&serde_json::to_string(&again).unwrap()).unwrap();
+        assert_eq!(back, again);
     }
 }

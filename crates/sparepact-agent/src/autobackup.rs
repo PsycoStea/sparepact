@@ -288,6 +288,12 @@ async fn tick(dir: &Path, standing: &SharedStanding) -> Result<()> {
                         packed_bytes = r.stats.packed_bytes, excluded = r.stats.excluded, checkpoints = r.stats.checkpoints,
                         "automatic backup done"
                     );
+                    if r.net.pieces_replaced > 0 {
+                        info!(
+                            folder = %f.path.display(),
+                            "{} piece(s) sent to another donor: theirs couldn't be reached", r.net.pieces_replaced
+                        );
+                    }
                     for line in r.net.speeds.summary() {
                         info!(folder = %f.path.display(), "speed: {line}");
                     }

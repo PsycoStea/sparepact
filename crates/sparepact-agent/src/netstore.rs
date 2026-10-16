@@ -27,7 +27,7 @@
 //! it reports ([`Uploads::wait`]).
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     fs::{self, File},
     io::{BufReader, BufWriter, Write},
     ops::Deref,
@@ -54,6 +54,7 @@ use sparepact_protocol::{
     SnapshotList, SnapshotRecord,
 };
 use tokio::{runtime::Handle, sync::Semaphore, task::JoinHandle};
+use tracing::warn;
 
 use crate::{
     cache::BlockCache,
@@ -73,6 +74,8 @@ pub struct NetStats {
     pub bytes_down: u64,
     /// Tree blocks served from the local cache instead of the network.
     pub cache_hits: usize,
+    /// Pieces sent to another donor because theirs couldn't be reached.
+    pub pieces_replaced: usize,
     pub speeds: Speeds,
 }
 
@@ -158,6 +161,10 @@ pub fn pipeline_depth() -> usize {
     std::env::var("SPAREPACT_LAB_PIPELINE").ok().and_then(|v| v.parse().ok()).unwrap_or(3).clamp(1, 8)
 }
 
+/// How many times a block's unsent pieces are re-placed before the block
+/// fails (docs/research/unreachable-donor.md).
+const REPLACE_ROUNDS: usize = 2;
+
 /// Block uploads running in the background during a backup.
 pub struct Uploads {
     rt: Handle,
@@ -230,6 +237,10 @@ pub struct Inner {
     conns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<Option<Connection>>>>>,
     reuse: bool,
     uploads: Arc<Uploads>,
+    /// Donors this store couldn't send a piece to: left out of every later
+    /// placement (a store lives for one folder's backup run, so a sleeping
+    /// laptop costs one timeout, not one per block).
+    unreachable: Mutex<BTreeSet<String>>,
 }
 
 impl NetworkStore {
@@ -255,6 +266,7 @@ impl NetworkStore {
                 conns: Mutex::default(),
                 reuse: conn_reuse(),
                 uploads,
+                unreachable: Mutex::default(),
             }),
         })
     }
@@ -383,26 +395,22 @@ impl Inner {
 
     async fn upload(&self, info: &BlockInfo, dir: &Path, kind: WireKind) -> Result<()> {
         let block_id = hex::encode(info.block_id);
-        let placement: Placement = self
-            .coord
-            .send(
-                "POST",
-                "/v0/placements",
-                Some(&PlacementRequest {
-                    block_id: block_id.clone(),
-                    kind,
-                    piece_len: info.piece_len,
-                    piece_hashes: info.piece_hashes.iter().map(|h| h.to_hex().to_string()).collect(),
-                }),
-            )
-            .await?;
+        let mut request = PlacementRequest {
+            block_id: block_id.clone(),
+            kind,
+            piece_len: info.piece_len,
+            piece_hashes: info.piece_hashes.iter().map(|h| h.to_hex().to_string()).collect(),
+            replace: Vec::new(),
+            exclude: self.unreachable_ids(),
+        };
+        let placement: Placement = self.coord.send("POST", "/v0/placements", Some(&request)).await?;
         if placement.targets.len() != TOTAL_SHARDS {
             bail!("placement returned {} targets", placement.targets.len());
         }
         let hashes: HashMap<u8, String> =
             (0..TOTAL_SHARDS).map(|i| (i as u8, info.piece_hashes[i].to_hex().to_string())).collect();
         let pieces = self
-            .store_on(&block_id, &placement.targets, &hashes, info.piece_len, dir)
+            .store_replacing(&mut request, placement.targets, &hashes, dir)
             .await
             .with_context(|| format!("uploading block {}", &block_id[..8]))?;
         let (path, commit) = (format!("/v0/blocks/{block_id}"), CommitBlockRequest { kind, piece_len: info.piece_len, pieces });
@@ -428,6 +436,82 @@ impl Inner {
         Ok(())
     }
 
+    fn unreachable_ids(&self) -> Vec<String> {
+        self.unreachable.lock().unwrap().iter().cloned().collect()
+    }
+
+    /// Sends a block's pieces to `targets`; a piece that can't be sent is
+    /// re-placed on another donor (`request` with `replace`, its device
+    /// added to the run's `exclude`) up to [`REPLACE_ROUNDS`] times. Returns
+    /// all 16 with receipts, in index order.
+    async fn store_replacing(
+        &self,
+        request: &mut PlacementRequest,
+        mut targets: Vec<PieceTarget>,
+        hashes: &HashMap<u8, String>,
+        dir: &Path,
+    ) -> Result<Vec<CommittedPiece>> {
+        let mut stored = Vec::with_capacity(TOTAL_SHARDS);
+        for round in 0.. {
+            let results = self.send_each(&request.block_id, &targets, hashes, request.piece_len, dir).await;
+            let mut failed = Vec::new();
+            for (t, r) in targets.iter().zip(results) {
+                match r {
+                    Ok(p) => stored.push(p),
+                    Err(e) => failed.push((t.index, t.device_id.clone(), e)),
+                }
+            }
+            let Some((_, _, first)) = failed.first() else {
+                break;
+            };
+            // Nothing got through: more likely this device's own network
+            // than every donor at once, and excluding them all would only
+            // fail the next blocks too.
+            if round == REPLACE_ROUNDS || failed.len() == targets.len() {
+                bail!("{first:#}");
+            }
+            let replace: Vec<u8> = failed.iter().map(|(i, _, _)| *i).collect();
+            {
+                let mut gone = self.unreachable.lock().unwrap();
+                for (index, device, e) in &failed {
+                    warn!(piece = index, device = &device[..8.min(device.len())], "{e:#}; sending it to another donor");
+                    gone.insert(device.clone());
+                }
+            }
+            request.replace = replace.clone();
+            request.exclude = self.unreachable_ids();
+            let placement: Placement = match self.coord.send("POST", "/v0/placements", Some(&*request)).await {
+                Ok(p) => p,
+                Err(e) => bail!("{first:#} (and no other donor for it: {e:#})"),
+            };
+            // An older coordinator ignores `replace` and places all 16 anew,
+            // possibly on an excluded device: the pieces already sent no
+            // longer match its placement, so the block fails as before.
+            if !replacement_fits(&placement.targets, &replace, &request.exclude) {
+                bail!("{first:#} (the coordinator couldn't place it elsewhere)");
+            }
+            self.stats.lock().unwrap().pieces_replaced += replace.len();
+            targets = placement.targets;
+        }
+        stored.sort_by_key(|p| p.index);
+        Ok(stored)
+    }
+
+    /// Like [`Self::store_on`], but waits for every piece and returns each
+    /// one's result, in `targets` order.
+    async fn send_each(
+        &self,
+        block_id: &str,
+        targets: &[PieceTarget],
+        hashes: &HashMap<u8, String>,
+        piece_len: u64,
+        dir: &Path,
+    ) -> Vec<Result<CommittedPiece>> {
+        let conns = self.connect_all(targets.iter().map(|t| (t.device_id.as_str(), &t.dial))).await;
+        join_all(targets.iter().map(|t| self.send_piece(block_id, t, conns.get(&t.device_id), hashes, piece_len, dir)))
+            .await
+    }
+
     /// Sends the piece files `dir/pNN.piece` to their placement targets in
     /// parallel (one retry each) and returns them with the donors' receipts.
     async fn store_on(
@@ -439,41 +523,47 @@ impl Inner {
         dir: &Path,
     ) -> Result<Vec<CommittedPiece>> {
         let conns = self.connect_all(targets.iter().map(|t| (t.device_id.as_str(), &t.dial))).await;
-        let uploads = targets.iter().map(|t| {
-            let conn = conns.get(&t.device_id);
-            let header = StoreHeader {
-                block_id: block_id.to_string(),
-                index: t.index,
-                piece_hash: hashes.get(&t.index).cloned().unwrap_or_default(),
-                piece_len,
-                ticket: t.ticket.clone(),
-            };
-            let path = dir.join(format!("p{:02}.piece", t.index));
-            async move {
-                let conn = match conn {
-                    Some(Ok(c)) => c,
-                    Some(Err(e)) => bail!("piece {}: {e:#}", t.index),
-                    None => bail!("piece {}: no connection", t.index),
-                };
-                // Uploads are this device's own work, whatever the store is for.
-                let (receipt, transfer) = match store_piece(conn, &header, &path, Lane::Own).await {
-                    Ok(r) => r,
-                    // One retry, on a new connection if this one went bad.
-                    Err(_) => {
-                        let conn = self.reconnect(&t.device_id, &t.dial, conn).await?;
-                        store_piece(&conn, &header, &path, Lane::Own).await?
-                    }
-                };
-                self.stats.lock().unwrap().speeds.add(&transfer);
-                Ok::<_, anyhow::Error>(CommittedPiece {
-                    index: t.index,
-                    device_id: t.device_id.clone(),
-                    piece_hash: header.piece_hash,
-                    receipt,
-                })
+        try_join_all(targets.iter().map(|t| self.send_piece(block_id, t, conns.get(&t.device_id), hashes, piece_len, dir)))
+            .await
+    }
+
+    /// Sends one piece file `dir/pNN.piece` to its target (one retry).
+    async fn send_piece(
+        &self,
+        block_id: &str,
+        t: &PieceTarget,
+        conn: Option<&Result<Connection>>,
+        hashes: &HashMap<u8, String>,
+        piece_len: u64,
+        dir: &Path,
+    ) -> Result<CommittedPiece> {
+        let header = StoreHeader {
+            block_id: block_id.to_string(),
+            index: t.index,
+            piece_hash: hashes.get(&t.index).cloned().unwrap_or_default(),
+            piece_len,
+            ticket: t.ticket.clone(),
+        };
+        let path = dir.join(format!("p{:02}.piece", t.index));
+        let conn = match conn {
+            Some(Ok(c)) => c,
+            Some(Err(e)) => bail!("piece {}: {e:#}", t.index),
+            None => bail!("piece {}: no connection", t.index),
+        };
+        // Uploads are this device's own work, whatever the store is for.
+        let (receipt, transfer) = match store_piece(conn, &header, &path, Lane::Own).await {
+            Ok(r) => r,
+            // One retry, on a new connection if this one went bad.
+            Err(_) => {
+                let conn = self
+                    .reconnect(&t.device_id, &t.dial, conn)
+                    .await
+                    .with_context(|| format!("piece {}", t.index))?;
+                store_piece(&conn, &header, &path, Lane::Own).await.with_context(|| format!("piece {}", t.index))?
             }
-        });
-        try_join_all(uploads).await
+        };
+        self.stats.lock().unwrap().speeds.add(&transfer);
+        Ok(CommittedPiece { index: t.index, device_id: t.device_id.clone(), piece_hash: header.piece_hash, receipt })
     }
 
     /// Owner repair (docs/research/repair.md §4): fetches any 10 of the
@@ -625,6 +715,16 @@ impl Inner {
         self.stats.lock().unwrap().blocks_fetched += 1;
         Ok((ok, loc.kind))
     }
+}
+
+/// A re-placement reply targets exactly the indices asked for and none of
+/// the excluded devices (an older coordinator returns all 16, anywhere).
+fn replacement_fits(targets: &[PieceTarget], replace: &[u8], exclude: &[String]) -> bool {
+    let mut got: Vec<u8> = targets.iter().map(|t| t.index).collect();
+    got.sort_unstable();
+    let mut want = replace.to_vec();
+    want.sort_unstable();
+    got == want && !targets.iter().any(|t| exclude.contains(&t.device_id))
 }
 
 fn wire_kind(k: BlockKind) -> WireKind {
@@ -847,5 +947,33 @@ impl SnapshotIndex for CoordIndex {
 
     fn delete(&self, r: &SnapshotRef) -> Result<()> {
         self.rt.block_on(self.coord.send_empty::<()>("DELETE", &format!("/v0/snapshots/{}", r.id), None))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn target(index: u8, device: &str) -> PieceTarget {
+        PieceTarget {
+            index,
+            device_id: device.into(),
+            dial: DialInfo { relay_url: None, direct_addrs: vec![] },
+            ticket: None,
+        }
+    }
+
+    #[test]
+    fn a_replacement_must_cover_the_asked_indices_and_skip_excluded_devices() {
+        let gone = vec!["sleepy".to_string()];
+        assert!(replacement_fits(&[target(7, "b"), target(3, "a")], &[3, 7], &gone));
+        // A missing or an extra index.
+        assert!(!replacement_fits(&[target(3, "a")], &[3, 7], &gone));
+        assert!(!replacement_fits(&[target(3, "a"), target(7, "b"), target(9, "c")], &[3, 7], &gone));
+        // Placed on the device that just failed.
+        assert!(!replacement_fits(&[target(3, "a"), target(7, "sleepy")], &[3, 7], &gone));
+        // An older coordinator ignores `replace` and returns all 16.
+        let all: Vec<_> = (0..16).map(|i| target(i, "x")).collect();
+        assert!(!replacement_fits(&all, &[3, 7], &gone));
     }
 }

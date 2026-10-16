@@ -996,6 +996,9 @@ fn print_net(s: &sparepact_agent::netstore::NetStats) {
         mb(s.bytes_down),
         s.cache_hits
     );
+    if s.pieces_replaced > 0 {
+        println!("  {} piece(s) sent to another donor: theirs couldn't be reached", s.pieces_replaced);
+    }
     for line in s.speeds.summary() {
         println!("  speed: {line}");
     }
