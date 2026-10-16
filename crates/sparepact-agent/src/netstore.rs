@@ -339,10 +339,26 @@ impl Inner {
         Ok(c)
     }
 
-    /// The open connection to a donor, or a new one.
-    async fn connection(&self, id: &str, dial: &DialInfo) -> Result<Connection> {
+    /// The open connection to a donor, or a new one. With `remember` (a
+    /// backup's uploads), a donor that couldn't be dialed goes on the run's
+    /// unreachable list, and every later dial to it in this run fails at
+    /// once: blocks uploading together that were placed on it before it was
+    /// found out would otherwise each wait out the dial timeout in turn
+    /// (lab 2026-10-16: ~60 s per block).
+    async fn connection(&self, id: &str, dial: &DialInfo, remember: bool) -> Result<Connection> {
+        let known_gone = || remember && self.unreachable.lock().unwrap().contains(id);
+        let gone = || anyhow!("can't reach device {}: it didn't answer earlier in this backup", &id[..8.min(id.len())]);
+        if known_gone() {
+            return Err(gone());
+        }
+        let dialed = |r: Result<Connection>| {
+            if remember && r.is_err() {
+                self.unreachable.lock().unwrap().insert(id.to_string());
+            }
+            r
+        };
         if !self.reuse {
-            return self.dial(id, dial).await;
+            return dialed(self.dial(id, dial).await);
         }
         let slot = self.conns.lock().unwrap().entry(id.to_string()).or_default().clone();
         let mut held = slot.lock().await;
@@ -351,7 +367,11 @@ impl Inner {
         {
             return Ok(c.clone());
         }
-        let c = self.dial(id, dial).await?;
+        // Found out while this one waited for the slot.
+        if known_gone() {
+            return Err(gone());
+        }
+        let c = dialed(self.dial(id, dial).await)?;
         *held = Some(c.clone());
         Ok(c)
     }
@@ -384,12 +404,13 @@ impl Inner {
     async fn connect_all<'a>(
         &self,
         devices: impl Iterator<Item = (&'a str, &'a DialInfo)>,
+        remember: bool,
     ) -> HashMap<String, Result<Connection>> {
         let mut unique: HashMap<&str, &DialInfo> = HashMap::new();
         for (id, dial) in devices {
             unique.entry(id).or_insert(dial);
         }
-        let futs = unique.into_iter().map(|(id, dial)| async move { (id.to_string(), self.connection(id, dial).await) });
+        let futs = unique.into_iter().map(|(id, dial)| async move { (id.to_string(), self.connection(id, dial, remember).await) });
         join_all(futs).await.into_iter().collect()
     }
 
@@ -507,7 +528,7 @@ impl Inner {
         piece_len: u64,
         dir: &Path,
     ) -> Vec<Result<CommittedPiece>> {
-        let conns = self.connect_all(targets.iter().map(|t| (t.device_id.as_str(), &t.dial))).await;
+        let conns = self.connect_all(targets.iter().map(|t| (t.device_id.as_str(), &t.dial)), true).await;
         join_all(targets.iter().map(|t| self.send_piece(block_id, t, conns.get(&t.device_id), hashes, piece_len, dir)))
             .await
     }
@@ -522,7 +543,7 @@ impl Inner {
         piece_len: u64,
         dir: &Path,
     ) -> Result<Vec<CommittedPiece>> {
-        let conns = self.connect_all(targets.iter().map(|t| (t.device_id.as_str(), &t.dial))).await;
+        let conns = self.connect_all(targets.iter().map(|t| (t.device_id.as_str(), &t.dial)), false).await;
         try_join_all(targets.iter().map(|t| self.send_piece(block_id, t, conns.get(&t.device_id), hashes, piece_len, dir)))
             .await
     }
@@ -657,7 +678,7 @@ impl Inner {
                 .filter(|p| !conns.contains_key(&p.device_id) && Some(p.device_id.as_str()) != me)
                 .map(|p| (p.device_id.as_str(), &p.dial))
                 .collect();
-            conns.extend(self.connect_all(missing.into_iter()).await);
+            conns.extend(self.connect_all(missing.into_iter(), false).await);
             let fetches = batch.iter().map(|p| {
                 let conn = conns.get(&p.device_id);
                 let dest = dir.join(format!("p{:02}.piece", p.index));
