@@ -8,8 +8,10 @@
 //! Our relays admit only clients presenting the token the coordinator hands
 //! out with the list (iroh-relay `access.shared_token`), so every endpoint
 //! the device makes carries it, the one-off ones with their throwaway keys
-//! too. A new token is put on the running endpoint at once; connections
-//! already up keep going (the relay checks when a client connects).
+//! too. A new list or token is put on the service's endpoint and on the
+//! long-lived ones it [`track`]s (the app's) at once; connections already
+//! up keep going (the relay checks when a client connects). Endpoints made
+//! per run (scheduled backups) are made from the current list each time.
 //!
 //! iroh makes the nearest relay in the map the device's home relay, so a
 //! device near one of ours homes there; n0's stay as the fallback. Lab knob
@@ -65,6 +67,15 @@ fn read(dir: &Path) -> Saved {
 
 /// The list last saved, and the folder it came from.
 static SAVED: Mutex<Option<(PathBuf, Saved)>> = Mutex::new(None);
+
+/// Long-lived endpoints besides the service's (the app's, made once and
+/// kept): [`apply`] puts a new list or token on them too.
+static TRACKED: Mutex<Vec<Endpoint>> = Mutex::new(Vec::new());
+
+/// Keeps `ep` up to date with the coordinator's relays from now on.
+pub fn track(ep: &Endpoint) {
+    TRACKED.lock().unwrap().push(ep.clone());
+}
 
 fn relays_only() -> bool {
     std::env::var("SPAREPACT_LAB_RELAYS_ONLY").is_ok_and(|v| v == "1")
@@ -178,17 +189,30 @@ pub async fn apply(ep: &Endpoint, dir: &Path, list: &[String], token: Option<&st
         tracing::warn!("couldn't save the relay list: {e}");
     }
     let (add, remove) = plan(&before, &now, only_ours);
-    for u in add {
-        let replaced = ep.insert_relay(u.clone(), config(&u, token)).await.is_some();
+    let others: Vec<Endpoint> = {
+        let mut tracked = TRACKED.lock().unwrap();
+        tracked.retain(|e| !e.is_closed());
+        tracked.clone()
+    };
+    for u in &add {
+        let replaced = ep.insert_relay(u.clone(), config(u, token)).await.is_some();
         if replaced {
             tracing::info!("relay token changed: {u}");
         } else {
             tracing::info!("relay added: {u}");
         }
     }
-    for u in remove {
-        if ep.remove_relay(&u).await.is_some() {
+    for u in &remove {
+        if ep.remove_relay(u).await.is_some() {
             tracing::info!("relay removed: {u}");
+        }
+    }
+    for other in &others {
+        for u in &add {
+            other.insert_relay(u.clone(), config(u, token)).await;
+        }
+        for u in &remove {
+            other.remove_relay(u).await;
         }
     }
     if only_ours && !list.is_empty() {
@@ -199,6 +223,9 @@ pub async fn apply(ep: &Endpoint, dir: &Path, list: &[String], token: Option<&st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Tests that touch the saved list and tracked endpoints take turns.
+    static GLOBALS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     fn urls(m: &RelayMode) -> Vec<String> {
         let mut v: Vec<String> = m.relay_map().urls::<Vec<RelayUrl>>().iter().map(|u| u.to_string()).collect();
@@ -290,6 +317,7 @@ mod tests {
 
     #[test]
     fn the_list_is_saved_and_read_back() {
+        let _g = GLOBALS.blocking_lock();
         let tmp = tempfile::tempdir().unwrap();
         save(tmp.path(), &saved_list(&["https://relay-za.example.com"], Some("secret-token"))).unwrap();
         *SAVED.lock().unwrap() = None;
@@ -302,5 +330,47 @@ mod tests {
         assert_eq!(read(tmp.path()), saved_list(&["https://relay-za.example.com"], None));
         fs::write(tmp.path().join(FILE), b"not json").unwrap();
         assert_eq!(read(tmp.path()), Saved::default());
+    }
+
+    /// What `ep` would send to `url` now: put a probe in and read back what
+    /// it replaced.
+    async fn token_on(ep: &Endpoint, url: &RelayUrl) -> Option<String> {
+        ep.insert_relay(url.clone(), config(url, Some("probe"))).await.and_then(|c| c.auth_token.clone())
+    }
+
+    #[tokio::test]
+    async fn a_token_reaches_endpoints_made_before_it() {
+        let _g = GLOBALS.lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        *SAVED.lock().unwrap() = None;
+        TRACKED.lock().unwrap().clear();
+        let za = vec!["https://relay-za.example.com".to_string()];
+        let url: RelayUrl = za[0].parse().unwrap();
+
+        // The service's endpoint gets the list (relays still open); the app
+        // makes its endpoint then, and keeps it.
+        let service = crate::builder().bind().await.unwrap();
+        apply(&service, tmp.path(), &za, None).await;
+        let app = crate::builder().bind().await.unwrap();
+        track(&app);
+        assert_eq!(token_on(&app, &url).await, None);
+
+        // The token arrives: both carry it.
+        apply(&service, tmp.path(), &za, Some("tok-1")).await;
+        assert_eq!(token_on(&service, &url).await.as_deref(), Some("tok-1"));
+        assert_eq!(token_on(&app, &url).await.as_deref(), Some("tok-1"));
+        let per_run = crate::builder().bind().await.unwrap();
+        assert_eq!(token_on(&per_run, &url).await.as_deref(), Some("tok-1"), "made from the saved list");
+
+        // Closed endpoints are let go.
+        app.close().await;
+        apply(&service, tmp.path(), &za, Some("tok-2")).await;
+        assert!(TRACKED.lock().unwrap().is_empty());
+        assert_eq!(token_on(&service, &url).await.as_deref(), Some("tok-2"));
+
+        for ep in [service, per_run] {
+            ep.close().await;
+        }
+        *SAVED.lock().unwrap() = None;
     }
 }

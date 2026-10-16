@@ -506,7 +506,16 @@ async fn with_repo<T: Send + 'static>(
     state: &State,
     f: impl FnOnce(&sparepact_backup::Repo<crate::netstore::NetworkStore, crate::netstore::CoordIndex>, &sparepact_core::MasterKey) -> Result<T> + Send + 'static,
 ) -> Result<T> {
-    let ep = ctx.endpoint.get_or_try_init(crate::ephemeral_endpoint).await?.clone();
+    let ep = ctx
+        .endpoint
+        .get_or_try_init(|| async {
+            let ep = crate::ephemeral_endpoint().await?;
+            // Kept for the app's life: new relays and tokens must reach it.
+            crate::relays::track(&ep);
+            anyhow::Ok(ep)
+        })
+        .await?
+        .clone();
     // Browsing and restores the user started: full speed (bandwidth-limits.md decision 2).
     let repo = autobackup::repo_on(state, ep, crate::limits::Lane::Free)?;
     let key = state.master_key()?;
