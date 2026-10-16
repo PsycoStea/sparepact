@@ -3,7 +3,9 @@
 //!
 //! Storing a block: encode it into 16 piece files in a temp folder, ask the
 //! coordinator where they go, upload all 16 in parallel (one retry each),
-//! then commit with the donors' receipts. Fetching: ask where the pieces
+//! then commit with the donors' receipts. Pieces a donor couldn't take are
+//! re-placed on other donors, and that donor is left out for the rest of
+//! the run (docs/research/unreachable-donor.md). Fetching: ask where the pieces
 //! are, fetch the 10 data pieces into temp files (no Reed-Solomon work
 //! needed), add parity pieces only for those that fail, check each against
 //! its recorded fingerprint, then decode.
@@ -485,10 +487,11 @@ impl Inner {
             let Some((_, _, first)) = failed.first() else {
                 break;
             };
-            // Nothing got through: more likely this device's own network
-            // than every donor at once, and excluding them all would only
-            // fail the next blocks too.
-            if round == REPLACE_ROUNDS || failed.len() == targets.len() {
+            // Nothing of the block got through: more likely this device's
+            // own network than every donor at once, and excluding them all
+            // would only fail the next blocks too. (A re-placement round
+            // that fails whole is a second sleeping donor: go on.)
+            if round == REPLACE_ROUNDS || stored.is_empty() {
                 bail!("{first:#}");
             }
             let replace: Vec<u8> = failed.iter().map(|(i, _, _)| *i).collect();

@@ -98,6 +98,7 @@ A device can only see and change its own account's blocks, snapshots and devices
 1. The owner encodes the block into 16 pieces (`sparepact-core`).
 2. `POST /v0/placements` with the block ID, kind (`data` / `tree`) and piece length. The response gives 16 targets: device ID and dial info per piece index.
 3. The owner sends each piece to its target over iroh. The donor stores it and replies with a signed receipt.
+   - **A target that can't be reached** (since 0.2.9, research/unreachable-donor.md): `POST /v0/placements` again with `replace` (the indices that couldn't be sent) and `exclude` (devices this run couldn't reach). Only those indices get new targets and tickets; the others keep theirs, and count against the placement limits. 409 if the block has no current placement or is already committed, 400 for duplicate or out-of-range indices or all 16, 503 if no eligible donor is left. `exclude` (at most 256 devices) also works on a block's first placement. Older coordinators ignore both fields and place all 16 anew; the agent then fails the block as before.
 4. `POST /v0/blocks/{id}` with all 16 `{index, device_id, piece_hash, receipt}`. The coordinator checks every receipt against its donor's key and that the donor is the one placement chose.
 
 ### Restoring a block
