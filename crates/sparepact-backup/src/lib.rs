@@ -13,6 +13,7 @@
 
 pub mod backup;
 mod fsmeta;
+pub mod names;
 pub mod prune;
 pub mod repo;
 pub mod restore;

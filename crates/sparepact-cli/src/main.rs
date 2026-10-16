@@ -183,6 +183,9 @@ fn main() -> Result<()> {
                 s.block_decodes
             );
             println!("  verified {} of {} files", s.verified, s.files);
+            for r in &s.renamed {
+                println!("  renamed {r}");
+            }
             for w in &s.warnings {
                 println!("  warning: {w}");
             }
@@ -190,7 +193,7 @@ fn main() -> Result<()> {
                 println!("  FAILED {f}");
             }
             if !s.failed.is_empty() {
-                bail!("{} file(s) failed verification", s.failed.len());
+                bail!("{} file(s) or folder(s) not restored or not verified", s.failed.len());
             }
         }
         Cmd::Prune { repo, key, keep_days } => {

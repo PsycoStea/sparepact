@@ -6,13 +6,18 @@
 //! permissions back and is re-hashed against the snapshot. Batches end at
 //! block boundaries where possible, so a block is rarely rebuilt twice, and
 //! memory stays bounded however many files the snapshot holds.
+//!
+//! Each folder's names are worked out before anything in it is created
+//! ([`names`]): names the target can't hold are renamed, and nothing already
+//! in the restore folder is overwritten. One entry that can't be created is
+//! skipped and listed in `failed`; the rest of the restore carries on.
 
 use std::{
     collections::{BTreeMap, HashMap},
     fs::{self, File, OpenOptions},
     io::{self, Seek, SeekFrom, Write},
-    path::{Component, Path, PathBuf},
-    time::{Duration, UNIX_EPOCH},
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, bail};
@@ -20,6 +25,7 @@ use sparepact_core::MasterKey;
 
 use crate::{
     backup::hash_file,
+    names::{Folder, Placed, Rules},
     repo::{Repo, SnapshotIndex},
     store::{BlockStore, parse_block_id},
     tree::{Entry, Kind, Node, NodeRef, SnapshotHeader, TreeReader},
@@ -34,8 +40,11 @@ pub struct RestoreStats {
     pub bytes: u64,
     /// Files whose restored content matched the hash recorded at backup time.
     pub verified: u64,
-    /// Files that didn't verify, with the reason.
+    /// Files that didn't verify, and files and folders that couldn't be
+    /// created, with the reason. Any of these makes the restore a failure.
     pub failed: Vec<String>,
+    /// Files and folders restored under another name, and why. Not a failure.
+    pub renamed: Vec<String>,
     /// Non-fatal problems, e.g. a folder's timestamp couldn't be set.
     pub warnings: Vec<String>,
     /// Data blocks rebuilt (a block may be rebuilt once per batch that needs it).
@@ -51,11 +60,27 @@ pub fn restore<S: BlockStore, I: SnapshotIndex>(
     target: &Path,
     include: Option<&str>,
 ) -> Result<RestoreStats> {
+    fs::create_dir_all(target)?;
+    restore_with(repo, key, header, target, include, Rules::probe(target))
+}
+
+/// [`restore`] with the target's name rules given instead of probed, so tests
+/// can restore as if onto Windows or a case-insensitive disk.
+#[doc(hidden)]
+pub fn restore_with<S: BlockStore, I: SnapshotIndex>(
+    repo: &Repo<S, I>,
+    key: &MasterKey,
+    header: &SnapshotHeader,
+    target: &Path,
+    include: Option<&str>,
+    rules: Rules,
+) -> Result<RestoreStats> {
     let store: &dyn BlockStore = repo.store();
     let mut reader = TreeReader::new(store, key);
     let mut r = Restorer {
         store,
         key,
+        rules,
         batch: Vec::new(),
         jobs: BTreeMap::new(),
         stats: RestoreStats::default(),
@@ -69,31 +94,31 @@ pub fn restore<S: BlockStore, I: SnapshotIndex>(
             let parts: Vec<&str> = inc.split('/').collect();
             let (mut node_ref, mut dir) = (header.root.clone(), target.to_path_buf());
             for (i, part) in parts.iter().enumerate() {
-                check_name(part)?;
                 let node: Node = reader.read(&node_ref)?;
                 let e = node
                     .entries
                     .into_iter()
                     .find(|e| e.name == *part)
                     .with_context(|| format!("{inc:?} is not in snapshot {}", header.id))?;
-                let path = dir.join(part);
                 let last = i == parts.len() - 1;
-                match (e.kind, last) {
-                    (Kind::File, true) => {
-                        fs::create_dir_all(&dir)?;
-                        r.add_file(path, e)?;
-                    }
-                    (Kind::Dir, true) => {
+                if e.kind == Kind::File && !last {
+                    bail!("{inc:?}: {part} is a file, not a folder");
+                }
+                let mut names = Folder::read(rules, &dir)?;
+                let placed = names.plan(&[(e.name.as_str(), e.kind == Kind::Dir)]).remove(0);
+                let Some(path) = r.create(&mut names, &dir, &e, placed) else { break };
+                match e.kind {
+                    Kind::File => r.add_file(path, e)?,
+                    Kind::Dir if last => {
                         let sub = e.subtree.clone().context("folder entry has no node")?;
                         r.visit_dir(&mut reader, &sub, &path)?;
                         r.stats.dirs += 1;
                         r.dir_meta.push((path, e));
                     }
-                    (Kind::Dir, false) => {
+                    Kind::Dir => {
                         node_ref = e.subtree.context("folder entry has no node")?;
                         dir = path;
                     }
-                    (Kind::File, false) => bail!("{inc:?}: {part} is a file, not a folder"),
                 }
             }
         }
@@ -101,8 +126,7 @@ pub fn restore<S: BlockStore, I: SnapshotIndex>(
     r.flush()?;
     // Folder timestamps and permissions last: writing files inside a folder
     // would change its modified time, and a read-only folder would block them.
-    // Not fatal: some platforms can't set a folder's timestamp (e.g. opening a
-    // folder as a file fails on Windows), and the files themselves are fine.
+    // Not fatal: the files themselves are fine.
     for (path, e) in &r.dir_meta {
         if let Err(err) = set_metadata(path, e) {
             r.stats.warnings.push(format!("{}: couldn't restore folder timestamp/permissions: {err}", path.display()));
@@ -114,6 +138,7 @@ pub fn restore<S: BlockStore, I: SnapshotIndex>(
 struct Restorer<'s> {
     store: &'s dyn BlockStore,
     key: &'s MasterKey,
+    rules: Rules,
     batch: Vec<(PathBuf, Entry)>,
     jobs: BTreeMap<String, Vec<Job>>,
     stats: RestoreStats,
@@ -121,12 +146,14 @@ struct Restorer<'s> {
 }
 
 impl Restorer<'_> {
+    /// Restores the folder node `r` into `dir`, which exists.
     fn visit_dir(&mut self, reader: &mut TreeReader, r: &NodeRef, dir: &Path) -> Result<()> {
-        fs::create_dir_all(dir)?;
         let node: Node = reader.read(r)?;
-        for e in node.entries {
-            check_name(&e.name)?;
-            let path = dir.join(&e.name);
+        let mut names = Folder::read(self.rules, dir).with_context(|| format!("reading {}", dir.display()))?;
+        let wanted: Vec<_> = node.entries.iter().map(|e| (e.name.as_str(), e.kind == Kind::Dir)).collect();
+        let plan = names.plan(&wanted);
+        for (e, placed) in node.entries.into_iter().zip(plan) {
+            let Some(path) = self.create(&mut names, dir, &e, placed) else { continue };
             match e.kind {
                 Kind::File => self.add_file(path, e)?,
                 Kind::Dir => {
@@ -140,12 +167,45 @@ impl Restorer<'_> {
         Ok(())
     }
 
+    /// Creates one entry (an empty file of its size, or a folder) under its
+    /// planned name, or under its `_` name if that fails. `None`: skipped, and
+    /// listed in `failed`; nothing of it is queued.
+    fn create(&mut self, names: &mut Folder, dir: &Path, e: &Entry, placed: Result<Placed, &str>) -> Option<PathBuf> {
+        let is_dir = e.kind == Kind::Dir;
+        let what = if is_dir { "folder" } else { "file" };
+        let mut placed = match placed {
+            Ok(p) => p,
+            Err(why) => {
+                self.stats.failed.push(format!("{}: {what} {:?} not restored: {why}", dir.display(), e.name));
+                return None;
+            }
+        };
+        if let Err(err) = make(&dir.join(&placed.name), e, placed.merge) {
+            // A name this OS allows can still be one the disk refuses (exFAT
+            // or NTFS on Linux and macOS, a network share), and a disk can
+            // fold names the probe didn't see folded: one more try.
+            let retry = names.retry(&e.name, &placed.name, is_dir);
+            match retry.filter(|p| make(&dir.join(&p.name), e, p.merge).is_ok()) {
+                Some(p) => placed = p,
+                None => {
+                    let inside = if is_dir { "; nothing inside it was restored" } else { "" };
+                    self.stats.failed.push(format!("{}: {what} not restored: {err}{inside}", dir.join(&e.name).display()));
+                    return None;
+                }
+            }
+        }
+        if let Some(why) = placed.reason() {
+            self.stats.renamed.push(format!("{}: restored as {:?} ({why})", dir.join(&e.name).display(), placed.name));
+        }
+        Some(dir.join(&placed.name))
+    }
+
+    /// Queues the byte ranges of a file already created at `path`.
     fn add_file(&mut self, path: PathBuf, e: Entry) -> Result<()> {
         let new_block = e.extents.first().is_some_and(|x| !self.jobs.contains_key(&x.block));
         if self.batch.len() >= 4 * BATCH_FILES || (self.batch.len() >= BATCH_FILES && new_block) {
             self.flush()?;
         }
-        File::create(&path)?.set_len(e.size)?;
         let (fi, mut file_offset) = (self.batch.len(), 0);
         for x in &e.extents {
             self.jobs.entry(x.block.clone()).or_default().push(Job {
@@ -169,7 +229,9 @@ impl Restorer<'_> {
             self.stats.block_decodes += 1;
         }
         for (path, e) in self.batch.drain(..) {
-            set_metadata(&path, &e)?;
+            if let Err(err) = set_metadata(&path, &e) {
+                self.stats.warnings.push(format!("{}: couldn't restore its modified time/permissions: {err}", path.display()));
+            }
             self.stats.files += 1;
             self.stats.bytes += e.size;
             match hash_file(&path) {
@@ -182,33 +244,48 @@ impl Restorer<'_> {
     }
 }
 
-/// Refuses names that could escape the restore folder.
-fn check_name(name: &str) -> Result<()> {
-    let mut parts = Path::new(name).components();
-    let ok = matches!(parts.next(), Some(Component::Normal(_)))
-        && parts.next().is_none()
-        && !name.contains(['/', '\\', '\0']);
-    if !ok {
-        bail!("refusing unsafe name in snapshot: {name:?}");
+/// Creates a folder, or an empty file of the entry's size. Never overwrites:
+/// a name that's there already is an error, so the caller tries another.
+fn make(path: &Path, e: &Entry, merge: bool) -> io::Result<()> {
+    match e.kind {
+        Kind::Dir if merge => Ok(()),
+        Kind::Dir => fs::create_dir(path),
+        Kind::File => File::create_new(path)?.set_len(e.size),
     }
-    Ok(())
 }
 
+/// Sets the modified time and, on Unix, the permissions. Permissions are set
+/// even when the time can't be.
 fn set_metadata(path: &Path, e: &Entry) -> io::Result<()> {
-    let mtime = if e.mtime_secs >= 0 {
-        UNIX_EPOCH + Duration::new(e.mtime_secs as u64, e.mtime_nanos)
-    } else {
-        UNIX_EPOCH - Duration::new(e.mtime_secs.unsigned_abs(), e.mtime_nanos)
-    };
-    File::open(path)?
-        .set_modified(mtime)
-        .or_else(|_| OpenOptions::new().write(true).open(path)?.set_modified(mtime))?;
+    let time = modified(e).and_then(|t| set_modified(path, e.kind, t));
     #[cfg(unix)]
     if let Some(mode) = e.mode {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
     }
-    Ok(())
+    time
+}
+
+/// The entry's modified time, if this OS can hold it (Windows can't go
+/// before 1601).
+fn modified(e: &Entry) -> io::Result<SystemTime> {
+    let d = Duration::new(e.mtime_secs.unsigned_abs(), e.mtime_nanos);
+    if e.mtime_secs >= 0 { UNIX_EPOCH.checked_add(d) } else { UNIX_EPOCH.checked_sub(d) }
+        .ok_or_else(|| io::Error::other("this computer can't hold a date that far back or ahead"))
+}
+
+fn set_modified(path: &Path, kind: Kind, t: SystemTime) -> io::Result<()> {
+    #[cfg(windows)]
+    if kind == Kind::Dir {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Windows opens a folder only with FILE_FLAG_BACKUP_SEMANTICS;
+        // FILE_WRITE_ATTRIBUTES is all setting its time needs.
+        return OpenOptions::new().access_mode(0x100).custom_flags(0x0200_0000).open(path)?.set_modified(t);
+    }
+    let _ = kind;
+    File::open(path)?
+        .set_modified(t)
+        .or_else(|_| OpenOptions::new().write(true).open(path)?.set_modified(t))
 }
 
 #[derive(Clone, Copy)]

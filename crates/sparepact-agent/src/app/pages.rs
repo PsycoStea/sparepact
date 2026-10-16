@@ -756,6 +756,7 @@ pub async fn restore_start(AxState(ctx): AxState<Ctx>, me: Me, UrlPath(id): UrlP
                     format!("verified {} of {} files", s.verified, s.files),
                 ];
                 lines.extend(speeds.summary().into_iter().map(|l| format!("speed: {l}")));
+                lines.extend(s.renamed.iter().map(|r| format!("renamed {r}")));
                 lines.extend(s.warnings.iter().map(|w| format!("warning: {w}")));
                 lines.extend(s.failed.iter().map(|f| format!("FAILED {f}")));
                 (s.failed.is_empty(), lines)

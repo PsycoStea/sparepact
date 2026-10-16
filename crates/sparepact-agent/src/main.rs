@@ -676,6 +676,9 @@ async fn real_main() -> Result<()> {
                 t.elapsed().as_secs_f64()
             );
             println!("  verified {} of {} files", s.verified, s.files);
+            for r in &s.renamed {
+                println!("  renamed {r}");
+            }
             for w in &s.warnings {
                 println!("  warning: {w}");
             }
@@ -684,7 +687,7 @@ async fn real_main() -> Result<()> {
             }
             print_net(&repo.store().stats());
             if !s.failed.is_empty() {
-                bail!("{} file(s) failed verification", s.failed.len());
+                bail!("{} file(s) or folder(s) not restored or not verified", s.failed.len());
             }
         }
         Cmd::Location { cmd } => location(&dir, cmd)?,

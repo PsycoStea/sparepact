@@ -529,3 +529,154 @@ fn an_interrupted_backup_resumes_from_its_checkpoint() {
     let left = e.repo.snapshots().unwrap();
     assert!(left.iter().any(|r| !e.repo.load_header(&e.key, r).unwrap().partial));
 }
+
+// Restore on every OS (docs/research/restore-every-os.md). The "as if onto"
+// tests give the restore another disk's name rules; the real Windows and
+// macOS runs are in the lab.
+
+use sparepact_backup::{names::Rules, restore::restore_with};
+
+const ONTO_WINDOWS: Rules = Rules { windows: true, fold_case: true, fold_unicode: false };
+const ONTO_MAC: Rules = Rules { windows: false, fold_case: true, fold_unicode: true };
+const NFC: &str = "caf\u{e9}.txt";
+const NFD: &str = "cafe\u{301}.txt";
+
+/// Names Linux can create and other disks can't all hold.
+fn awkward(e: &Env) {
+    for (i, name) in [r"a\b", "a:b", "aux.txt", "x.", "File", "file", NFC, NFD, "plain.txt"].iter().enumerate() {
+        write(&e.src, &format!("awk/{name}"), format!("content {i} of {name}").as_bytes());
+    }
+    // 1960-01-01: before 1970, stored as negative seconds.
+    File::options()
+        .write(true)
+        .open(e.src.join("awk/plain.txt"))
+        .unwrap()
+        .set_modified(UNIX_EPOCH - Duration::from_secs(315_619_200))
+        .unwrap();
+}
+
+fn content(dir: &Path, name: &str) -> String {
+    String::from_utf8(fs::read(dir.join(name)).unwrap()).unwrap()
+}
+
+#[test]
+fn awkward_names_restore_unchanged_on_linux() {
+    let e = env();
+    awkward(&e);
+    let (_, h, _) = backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
+    let rs = restore(&e.repo, &e.key, &h, &e.out, None).unwrap();
+    assert!(rs.failed.is_empty() && rs.renamed.is_empty() && rs.warnings.is_empty(), "{rs:?}");
+    assert_eq!(tree(&e.src), tree(&e.out));
+    let t = fs::metadata(e.out.join("awk/plain.txt")).unwrap().modified().unwrap();
+    assert_eq!(t, UNIX_EPOCH - Duration::from_secs(315_619_200));
+}
+
+#[test]
+fn awkward_names_as_if_onto_windows() {
+    let e = env();
+    awkward(&e);
+    let (_, h, _) = backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
+    let rs = restore_with(&e.repo, &e.key, &h, &e.out, Some("awk"), ONTO_WINDOWS).unwrap();
+    assert!(rs.failed.is_empty(), "{:?}", rs.failed);
+    assert_eq!((rs.files, rs.verified), (9, 9));
+    let awk = e.out.join("awk");
+    let mut got: Vec<_> = fs::read_dir(&awk).unwrap().map(|d| d.unwrap().file_name().into_string().unwrap()).collect();
+    got.sort();
+    let mut want = ["a_b", "a_b (2)", "aux_.txt", "x_", "File", "file (2)", NFC, NFD, "plain.txt"].map(String::from);
+    want.sort();
+    assert_eq!(got, want);
+    // Each file's content is the one from its own original name.
+    assert_eq!(content(&awk, "aux_.txt"), "content 2 of aux.txt");
+    assert_eq!(content(&awk, "x_"), "content 3 of x.");
+    assert_eq!(content(&awk, "file (2)"), "content 5 of file");
+    let ab = [content(&awk, "a_b"), content(&awk, "a_b (2)")];
+    assert!(ab.contains(&r"content 0 of a\b".to_string()) && ab.contains(&"content 1 of a:b".to_string()), "{ab:?}");
+    // Five renames, each listed with why.
+    assert_eq!(rs.renamed.len(), 5, "{:#?}", rs.renamed);
+    assert!(rs.renamed.iter().any(|r| r.contains("aux.txt") && r.contains("\"aux_.txt\"") && r.contains("can't use")));
+    assert!(rs.renamed.iter().any(|r| r.ends_with("file: restored as \"file (2)\" (another file or folder has the same name on this disk)")));
+}
+
+#[test]
+fn unicode_forms_as_if_onto_a_mac() {
+    let e = env();
+    awkward(&e);
+    let (_, h, _) = backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
+    let rs = restore_with(&e.repo, &e.key, &h, &e.out, None, ONTO_MAC).unwrap();
+    assert!(rs.failed.is_empty(), "{:?}", rs.failed);
+    let awk = e.out.join("awk");
+    // Both kept: one under its own name, the other numbered.
+    let (a, b) = ("caf\u{e9} (2).txt", "cafe\u{301} (2).txt");
+    assert!(awk.join(NFC).exists() || awk.join(NFD).exists());
+    assert!(awk.join(a).exists() || awk.join(b).exists(), "{:?}", rs.renamed);
+    // `\` and `:` stay as they are; only names that clash change.
+    assert!(awk.join(r"a\b").exists() && awk.join("a:b").exists() && awk.join("aux.txt").exists());
+    assert_eq!(rs.renamed.len(), 2, "{:#?}", rs.renamed); // file (2), and the second café
+}
+
+#[test]
+fn files_already_in_the_restore_folder_are_kept() {
+    let e = env();
+    let (_, h, _) = backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
+    write(&e.out, "docs/a.txt", b"mine");
+    write(&e.out, "photos/other.bin", b"also mine");
+    let rs = restore(&e.repo, &e.key, &h, &e.out, None).unwrap();
+    assert!(rs.failed.is_empty(), "{:?}", rs.failed);
+    assert_eq!(fs::read(e.out.join("docs/a.txt")).unwrap(), b"mine");
+    assert_eq!(fs::read(e.out.join("docs/a (2).txt")).unwrap(), fs::read(e.src.join("docs/a.txt")).unwrap());
+    assert_eq!(fs::read(e.out.join("photos/other.bin")).unwrap(), b"also mine");
+    assert_eq!(fs::read(e.out.join("photos/big.bin")).unwrap(), fs::read(e.src.join("photos/big.bin")).unwrap());
+    assert_eq!(rs.renamed.len(), 1, "{:?}", rs.renamed);
+    assert_eq!(rs.verified, rs.files);
+
+    // The single-item loop follows the same rule.
+    let rs = restore(&e.repo, &e.key, &h, &e.out, Some("docs/a.txt")).unwrap();
+    assert_eq!(fs::read(e.out.join("docs/a.txt")).unwrap(), b"mine");
+    assert!(e.out.join("docs/a (3).txt").exists());
+    assert_eq!(rs.renamed.len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn one_entry_that_cant_be_created_doesnt_stop_the_restore() {
+    use std::os::unix::fs::PermissionsExt;
+    let e = env();
+    let (_, h, _) = backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
+    let locked = e.out.join("docs");
+    fs::create_dir_all(&locked).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).unwrap();
+    if File::create(locked.join("probe")).is_ok() {
+        eprintln!("running as root: a read-only folder doesn't block, skipping");
+        return;
+    }
+    let rs = restore(&e.repo, &e.key, &h, &e.out, None);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+    let rs = rs.unwrap();
+    // docs holds 3 files: each listed once, and everything else restored.
+    assert_eq!(rs.failed.len(), 3, "{:#?}", rs.failed);
+    assert!(rs.failed.iter().all(|f| f.contains("/docs/") && f.contains("file not restored")), "{:#?}", rs.failed);
+    assert_eq!((rs.files, rs.verified), (103, 103));
+    assert_eq!(fs::read(e.out.join("x/y/z/deep.txt")).unwrap(), b"deep");
+    assert!(rs.renamed.is_empty(), "{:?}", rs.renamed);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_that_cant_be_created_skips_only_what_is_inside_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let e = env();
+    let (_, h, _) = backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
+    let x = e.out.join("x");
+    fs::create_dir_all(&x).unwrap();
+    fs::set_permissions(&x, fs::Permissions::from_mode(0o500)).unwrap();
+    if fs::create_dir(x.join("probe")).is_ok() {
+        eprintln!("running as root, skipping");
+        return;
+    }
+    let rs = restore(&e.repo, &e.key, &h, &e.out, None);
+    fs::set_permissions(&x, fs::Permissions::from_mode(0o700)).unwrap();
+    let rs = rs.unwrap();
+    assert_eq!(rs.failed.len(), 1, "{:#?}", rs.failed);
+    assert!(rs.failed[0].contains("/x/y: folder not restored") && rs.failed[0].contains("nothing inside it"), "{}", rs.failed[0]);
+    assert_eq!(rs.files, 105);
+}
