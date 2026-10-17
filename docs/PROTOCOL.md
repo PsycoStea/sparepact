@@ -105,6 +105,8 @@ A device can only see and change its own account's blocks, snapshots and devices
 
 `GET /v0/blocks/{id}` returns each piece's holder, dial info and hash. The owner fetches any 10 valid pieces and rebuilds the block.
 
+- **Speed hints** (since coordinator 2026-10, research/fetch-fastest-10.md): each piece may carry `speed_kbps`, how fast its holder served the fetching device in the last 30 days (median of that device's own transfer reports), or, without those, the holder's typical serving speed. Absent when nothing was measured. The agent fetches the 10 it expects to arrive first, starts a spare from another holder when a piece fails or is late, and keeps the first 10 verified pieces.
+
 ### Deleting
 
 `DELETE /v0/blocks/{id}` marks the block deleted. Each holder gets the piece in `delete_pieces` at its next check-in, deletes it, and lists it in `deleted` on the following check-in.

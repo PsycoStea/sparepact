@@ -600,6 +600,11 @@ pub struct PieceLocation {
     /// from its holder; the holder refuses without it.
     #[serde(default)]
     pub fetch_ticket: Option<Ticket>,
+    /// How fast this holder served pieces to the fetching device before
+    /// (else to anyone), in kbps: a hint for choosing which 10 pieces to
+    /// fetch first (fetch-fastest-10.md). Absent: not measured yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed_kbps: Option<u32>,
 }
 
 /// `GET /v0/blocks`: the caller's account's blocks.

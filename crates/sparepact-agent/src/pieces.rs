@@ -23,7 +23,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Instant,
 };
@@ -105,6 +105,10 @@ impl Transfer {
 
 static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 
+/// Bytes of fetches cut short (a spare that lost the race and was
+/// cancelled, or a failure part way), since the process started.
+pub static CUT_SHORT_BYTES: AtomicU64 = AtomicU64::new(0);
+
 /// Per device and direction: transfers going, and since when (the start of
 /// the current busy stretch, or of what's left of it).
 static BUSY: Mutex<BTreeMap<(String, bool), (usize, Instant)>> = Mutex::new(BTreeMap::new());
@@ -114,6 +118,16 @@ struct Flight {
     started: Instant,
     concurrent: usize,
     key: (String, bool),
+    /// A fetch's progress, to report it with what arrived if it's cut short
+    /// (fetch-fastest-10.md: only finished ones counted would make a slow
+    /// donor, whose pieces are the ones cancelled, look faster than it is).
+    cut: Option<Cut>,
+}
+
+struct Cut {
+    conn: Connection,
+    lane: Lane,
+    got: u64,
 }
 
 impl Flight {
@@ -121,10 +135,36 @@ impl Flight {
         let key = (hex::encode(conn.remote_id().as_bytes()), dir == Dir::Up);
         let now = Instant::now();
         BUSY.lock().unwrap().entry(key.clone()).and_modify(|e| e.0 += 1).or_insert((1, now));
-        Self { started: now, concurrent: IN_FLIGHT.fetch_add(1, Ordering::Relaxed) + 1, key }
+        Self { started: now, concurrent: IN_FLIGHT.fetch_add(1, Ordering::Relaxed) + 1, key, cut: None }
     }
 
-    fn done(&self, conn: &Connection, dir: Dir, lane: Lane, bytes: u64) -> Transfer {
+    /// A fetch: reported with its bytes so far if it doesn't finish.
+    fn fetching(mut self, conn: &Connection, lane: Lane) -> Self {
+        self.cut = Some(Cut { conn: conn.clone(), lane, got: 0 });
+        self
+    }
+
+    fn progress(&mut self, n: usize) {
+        if let Some(c) = &mut self.cut {
+            c.got += n as u64;
+        }
+    }
+
+    fn done(&mut self, conn: &Connection, dir: Dir, lane: Lane, bytes: u64) -> Transfer {
+        self.cut = None;
+        let t = self.transfer(conn, dir, lane, bytes);
+        crate::transfers::note_kind(
+            conn,
+            match dir {
+                Dir::Up => sparepact_protocol::transfer_kind::STORE,
+                Dir::Down => sparepact_protocol::transfer_kind::FETCH,
+            },
+        );
+        crate::transfers::record(&t);
+        t
+    }
+
+    fn transfer(&self, conn: &Connection, dir: Dir, lane: Lane, bytes: u64) -> Transfer {
         // The busy stretch so far is this transfer's to report; a transfer
         // still going reports the rest.
         let busy_ms = {
@@ -136,7 +176,7 @@ impl Flight {
                 ms
             })
         };
-        let t = Transfer {
+        Transfer {
             device: self.key.0.clone(),
             dir,
             bytes,
@@ -145,21 +185,18 @@ impl Flight {
             concurrent: self.concurrent,
             busy_ms,
             limited: lane != Lane::Free && limits::limited(dir),
-        };
-        crate::transfers::note_kind(
-            conn,
-            match dir {
-                Dir::Up => sparepact_protocol::transfer_kind::STORE,
-                Dir::Down => sparepact_protocol::transfer_kind::FETCH,
-            },
-        );
-        crate::transfers::record(&t);
-        t
+        }
     }
 }
 
 impl Drop for Flight {
     fn drop(&mut self) {
+        if let Some(c) = self.cut.take()
+            && c.got > 0
+        {
+            crate::transfers::record(&self.transfer(&c.conn, Dir::Down, c.lane, c.got));
+            CUT_SHORT_BYTES.fetch_add(c.got, Ordering::Relaxed);
+        }
         IN_FLIGHT.fetch_sub(1, Ordering::Relaxed);
         let mut busy = BUSY.lock().unwrap();
         if let Some(e) = busy.get_mut(&self.key) {
@@ -535,7 +572,7 @@ async fn drain(recv: &mut RecvStream) {
 /// Owner side: send a piece file; returns the donor's signed receipt and
 /// how the transfer went.
 pub async fn store_piece(conn: &Connection, h: &StoreHeader, file: &Path, lane: Lane) -> Result<(String, Transfer)> {
-    let flight = Flight::start(conn, Dir::Up);
+    let mut flight = Flight::start(conn, Dir::Up);
     let (mut send, mut recv) = conn.open_bi().await?;
     let sent: Result<()> = async {
         send.write_all(&[OP_STORE]).await?;
@@ -579,7 +616,7 @@ pub async fn fetch_piece(
     dest: &Path,
     lane: Lane,
 ) -> Result<Transfer> {
-    let flight = Flight::start(conn, Dir::Down);
+    let mut flight = Flight::start(conn, Dir::Down).fetching(conn, lane);
     let (mut send, mut recv) = conn.open_bi().await?;
     send.write_all(&[OP_FETCH]).await?;
     write_frame(&mut send, &FetchHeader { block_id: block_id.to_string(), index, ticket: ticket.cloned() }).await?;
@@ -601,6 +638,7 @@ pub async fn fetch_piece(
             bail!("piece {index}: more data than announced");
         }
         file.write_all(&buf[..n]).await?;
+        flight.progress(n);
         limits::take(Dir::Down, lane, n).await;
     }
     if got != len {

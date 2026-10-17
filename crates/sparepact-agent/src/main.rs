@@ -999,6 +999,13 @@ fn print_net(s: &sparepact_agent::netstore::NetStats) {
     if s.pieces_replaced > 0 {
         println!("  {} piece(s) sent to another donor: theirs couldn't be reached", s.pieces_replaced);
     }
+    if s.spares > 0 || s.cut_short_bytes > 0 {
+        println!(
+            "  {} spare piece(s) fetched because others were slow or failed; {:.1} MB of fetches cut short",
+            s.spares,
+            mb(s.cut_short_bytes)
+        );
+    }
     for line in s.speeds.summary() {
         println!("  speed: {line}");
     }

@@ -29,16 +29,21 @@
 //! it reports ([`Uploads::wait`]).
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     fs::{self, File},
     io::{BufReader, BufWriter, Write},
     ops::Deref,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, anyhow, bail};
-use futures::future::{join_all, try_join_all};
+use futures::{
+    StreamExt,
+    future::{join_all, try_join_all},
+    stream::FuturesUnordered,
+};
 use iroh::{Endpoint, endpoint::Connection};
 use sparepact_backup::{
     BlockKind, BlockListing, BlockSink, BlockStore, NodeRef, SnapshotIndex, SnapshotRef, store::BlockId,
@@ -63,7 +68,7 @@ use crate::{
     coord::Coordinator,
     endpoint_addr,
     limits::{Dir, Lane},
-    pieces::{PIECE_ALPN, PieceStore, StoreHeader, Transfer, fetch_piece, store_piece},
+    pieces::{CUT_SHORT_BYTES, PIECE_ALPN, PieceStore, StoreHeader, Transfer, fetch_piece, store_piece},
 };
 
 #[derive(Clone, Debug, Default)]
@@ -78,6 +83,11 @@ pub struct NetStats {
     pub cache_hits: usize,
     /// Pieces sent to another donor because theirs couldn't be reached.
     pub pieces_replaced: usize,
+    /// Extra pieces fetched because one failed or was late
+    /// (fetch-fastest-10.md), and the bytes of fetches that were then
+    /// cancelled or failed part way.
+    pub spares: usize,
+    pub cut_short_bytes: u64,
     pub speeds: Speeds,
 }
 
@@ -243,6 +253,215 @@ pub struct Inner {
     /// placement (a store lives for one folder's backup run, so a sleeping
     /// laptop costs one timeout, not one per block).
     unreachable: Mutex<BTreeSet<String>>,
+    /// What fetches learned about holders lately (`HOLDER_MEMORY`).
+    holders: Mutex<HashMap<String, Holder>>,
+}
+
+/// How long a store remembers a holder's speed and trouble (a failed or
+/// late piece): across the blocks of one restore, but a long-lived store
+/// (the service, repair duty) forgets them (fetch-fastest-10.md).
+const HOLDER_MEMORY: Duration = Duration::from_secs(600);
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Holder {
+    /// kbps of its last finished piece for us, and when.
+    kbps: Option<(f64, Instant)>,
+    /// Its last failed or late piece.
+    trouble: Option<Instant>,
+}
+
+/// A block's piece as `fetch_order` sees it.
+#[derive(Clone, Debug)]
+struct Choice {
+    index: u8,
+    device: String,
+    /// Held by this device: read from disk.
+    local: bool,
+    /// Expected kbps from its holder: measured lately, else the
+    /// coordinator's hint.
+    kbps: Option<f64>,
+    /// Its holder failed or was late lately.
+    trouble: bool,
+}
+
+/// The order to fetch a block's pieces in (fetch-fastest-10.md): pieces
+/// held here first; then, one at a time, the piece expected to arrive
+/// soonest, counting the pieces already chosen from the same device (they
+/// share its speed); parity 10% behind data (it costs a rebuild); devices
+/// with recent trouble last. An unmeasured device counts as the median of
+/// the measured ones.
+fn fetch_order(pieces: &[Choice]) -> Vec<usize> {
+    let mut known: Vec<f64> = pieces.iter().filter_map(|p| p.kbps).filter(|k| *k > 0.0).collect();
+    known.sort_by(f64::total_cmp);
+    let typical = known.get(known.len() / 2).copied().unwrap_or(1.0);
+    let mut load: HashMap<&str, f64> = HashMap::new();
+    let mut left: Vec<usize> = (0..pieces.len()).collect();
+    let mut order = Vec::with_capacity(pieces.len());
+    while !left.is_empty() {
+        let key = |i: usize| {
+            let p = &pieces[i];
+            let tier = if p.local {
+                0
+            } else if p.trouble {
+                2
+            } else {
+                1
+            };
+            let kbps = p.kbps.filter(|k| *k > 0.0).unwrap_or(typical);
+            let mut eta = (load.get(p.device.as_str()).copied().unwrap_or(0.0) + 1.0) / kbps;
+            if usize::from(p.index) >= DATA_SHARDS {
+                eta *= 1.1;
+            }
+            (tier, eta, p.index)
+        };
+        let (pos, best) = left
+            .iter()
+            .copied()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                let (a, b) = (key(*a), key(*b));
+                a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2))
+            })
+            .expect("not empty");
+        *load.entry(pieces[best].device.as_str()).or_default() += 1.0;
+        order.push(best);
+        left.swap_remove(pos);
+    }
+    order
+}
+
+/// Pieces that must have arrived before any counts as late, and the least
+/// time a piece is given.
+const LATE_AFTER_PIECES: usize = 5;
+const LATE_MIN: Duration = Duration::from_secs(3);
+
+/// How long a piece may take before a spare is started for it: twice the
+/// median time the pieces that arrived took, once 5 have.
+fn late_after(took: &[Duration]) -> Option<Duration> {
+    if took.len() < LATE_AFTER_PIECES {
+        return None;
+    }
+    let mut v = took.to_vec();
+    v.sort();
+    Some((v[v.len() / 2] * 2).max(LATE_MIN))
+}
+
+/// The next piece in `order` not started yet, on none of the `avoid`
+/// devices; with `fallback`, any piece not started if there's no such one.
+fn next_spare(order: &[usize], pieces: &[Choice], started: &[bool], avoid: &HashSet<String>, fallback: bool) -> Option<usize> {
+    let free = |i: &&usize| !started[**i];
+    order
+        .iter()
+        .filter(free)
+        .find(|i| !avoid.contains(&pieces[**i].device))
+        .or_else(|| if fallback { order.iter().find(free) } else { None })
+        .copied()
+}
+
+/// Lab knob `SPAREPACT_LAB_FETCH=13`: start 13 pieces of every block and
+/// keep the first 10 (swarming.md's "always ask for 13", to compare).
+fn first_fetches() -> usize {
+    match std::env::var("SPAREPACT_LAB_FETCH").ok().as_deref() {
+        Some("13") => 13,
+        _ => DATA_SHARDS,
+    }
+}
+
+/// Lab knob `SPAREPACT_LAB_DEAD_DEVICE=<id prefix>`: dials to that device
+/// hang for 60 s and fail, as a holder that's switched off would.
+fn lab_dead(id: &str) -> bool {
+    std::env::var("SPAREPACT_LAB_DEAD_DEVICE").is_ok_and(|p| !p.is_empty() && id.starts_with(&p))
+}
+
+/// What `race` got: the pieces that arrived (path, bytes), the failures,
+/// and how many spares it started.
+struct Raced {
+    ok: Vec<(PathBuf, u64)>,
+    errors: Vec<String>,
+    spares: usize,
+}
+
+/// Runs a block's fetches (fetch-fastest-10.md): the first `first` pieces
+/// of `order`, then a spare for each one that fails (from a device that
+/// hasn't failed, else any) or is late (from another device), until 10 have
+/// arrived or 10 can't any more. The fetches still going when it returns
+/// are dropped, which cancels them. `trouble` is told of each device that
+/// failed or was late.
+async fn race<F, Fut>(order: &[usize], choices: &[Choice], first: usize, mut fetch: F, trouble: impl Fn(&str)) -> Raced
+where
+    F: FnMut(usize) -> Fut,
+    Fut: std::future::Future<Output = (usize, Result<(PathBuf, u64)>)>,
+{
+    let mut started = vec![false; choices.len()];
+    // Pieces going: when each started, and whether it has a spare.
+    let mut live: HashMap<usize, (tokio::time::Instant, bool)> = HashMap::new();
+    let mut running = FuturesUnordered::new();
+    for &i in order.iter().take(first) {
+        started[i] = true;
+        live.insert(i, (tokio::time::Instant::now(), false));
+        running.push(fetch(i));
+    }
+    let mut raced = Raced { ok: Vec::new(), errors: Vec::new(), spares: 0 };
+    let mut took = Vec::new();
+    let mut failed: HashSet<String> = HashSet::new();
+    while raced.ok.len() < DATA_SHARDS && !running.is_empty() {
+        let late = late_after(&took);
+        let wake = late.and_then(|l| live.values().filter(|(_, spared)| !spared).map(|(t, _)| *t + l).min());
+        let sleep = async {
+            match wake {
+                Some(t) => tokio::time::sleep_until(t).await,
+                None => std::future::pending().await,
+            }
+        };
+        let mut spare_for = Vec::new();
+        tokio::select! {
+            Some((i, r)) = running.next() => {
+                let (t0, _) = live.remove(&i).expect("started");
+                match r {
+                    Ok(got) => {
+                        raced.ok.push(got);
+                        took.push(t0.elapsed());
+                    }
+                    Err(e) => {
+                        raced.errors.push(format!("{e:#}"));
+                        let device = choices[i].device.clone();
+                        trouble(&device);
+                        failed.insert(device);
+                        spare_for.push((failed.clone(), true));
+                    }
+                }
+            }
+            () = sleep => {
+                let l = late.expect("a wake time needs the late rule");
+                let now = tokio::time::Instant::now();
+                for (&i, (t0, spared)) in live.iter_mut() {
+                    if !*spared && now.duration_since(*t0) >= l {
+                        *spared = true;
+                        let device = &choices[i].device;
+                        trouble(device);
+                        let mut avoid = failed.clone();
+                        avoid.insert(device.clone());
+                        // A spare on the same device wouldn't be faster.
+                        spare_for.push((avoid, false));
+                    }
+                }
+            }
+        }
+        for (avoid, fallback) in spare_for {
+            if let Some(j) = next_spare(order, choices, &started, &avoid, fallback) {
+                started[j] = true;
+                live.insert(j, (tokio::time::Instant::now(), false));
+                running.push(fetch(j));
+                raced.spares += 1;
+            }
+        }
+        // Out of pieces to try: 10 can't arrive any more.
+        if raced.ok.len() + running.len() < DATA_SHARDS && !started.contains(&false) {
+            break;
+        }
+    }
+    raced.ok.truncate(DATA_SHARDS);
+    raced
 }
 
 impl NetworkStore {
@@ -269,6 +488,7 @@ impl NetworkStore {
                 reuse: conn_reuse(),
                 uploads,
                 unreachable: Mutex::default(),
+                holders: Mutex::default(),
             }),
         })
     }
@@ -324,6 +544,10 @@ impl Inner {
         // One retry after a short pause: a donor that just restarted (or
         // whose program was just replaced on Windows) has been seen to
         // time out once and then answer normally.
+        if lab_dead(id) {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            bail!("can't reach device {}: lab: timed out", &id[..8.min(id.len())]);
+        }
         let attempt = || async {
             self.endpoint
                 .connect(endpoint_addr(id, dial)?, PIECE_ALPN)
@@ -348,14 +572,28 @@ impl Inner {
     /// found out would otherwise each wait out the dial timeout in turn
     /// (lab 2026-10-16: ~60 s per block).
     async fn connection(&self, id: &str, dial: &DialInfo, remember: bool) -> Result<Connection> {
-        let known_gone = || remember && self.unreachable.lock().unwrap().contains(id);
-        let gone = || anyhow!("can't reach device {}: it didn't answer earlier in this backup", &id[..8.min(id.len())]);
+        self.connection_noting(id, dial, remember.then_some((&self.unreachable, "in this backup"))).await
+    }
+
+    /// `connection`, with the set of devices found unreachable (`gone`) and
+    /// where they were found so ("in this backup", "for this block").
+    async fn connection_noting(
+        &self,
+        id: &str,
+        dial: &DialInfo,
+        gone_set: Option<(&Mutex<BTreeSet<String>>, &str)>,
+    ) -> Result<Connection> {
+        let known_gone = || gone_set.is_some_and(|(g, _)| g.lock().unwrap().contains(id));
+        let gone = || {
+            let when = gone_set.map_or("", |(_, w)| w);
+            anyhow!("can't reach device {}: it didn't answer earlier {when}", &id[..8.min(id.len())])
+        };
         if known_gone() {
             return Err(gone());
         }
         let dialed = |r: Result<Connection>| {
-            if remember && r.is_err() {
-                self.unreachable.lock().unwrap().insert(id.to_string());
+            if let (Some((g, _)), Err(_)) = (gone_set, &r) {
+                g.lock().unwrap().insert(id.to_string());
             }
             r
         };
@@ -653,7 +891,70 @@ impl Inner {
         Ok(n)
     }
 
-    /// Fetches enough verified pieces of a block into `dir`.
+    /// What this store knows about each holder of a block's pieces, for
+    /// `fetch_order`: its speed for us lately, else the coordinator's hint.
+    fn choices(&self, pieces: &[PieceLocation], me: Option<&str>) -> Vec<Choice> {
+        let fresh = |t: &Instant| t.elapsed() < HOLDER_MEMORY;
+        let holders = self.holders.lock().unwrap();
+        pieces
+            .iter()
+            .map(|p| {
+                let h = holders.get(&p.device_id).copied().unwrap_or_default();
+                Choice {
+                    index: p.index,
+                    device: p.device_id.clone(),
+                    local: Some(p.device_id.as_str()) == me,
+                    kbps: h.kbps.filter(|(_, t)| fresh(t)).map(|(k, _)| k).or(p.speed_kbps.map(f64::from)),
+                    trouble: h.trouble.is_some_and(|t| fresh(&t)),
+                }
+            })
+            .collect()
+    }
+
+    fn note_trouble(&self, device: &str) {
+        self.holders.lock().unwrap().entry(device.to_string()).or_default().trouble = Some(Instant::now());
+    }
+
+    /// One piece: dial its holder (unless it didn't answer earlier for this
+    /// block), fetch it (or copy it, if held here), check it.
+    async fn fetch_one(
+        &self,
+        block_id: &str,
+        p: &PieceLocation,
+        dest: &Path,
+        me: Option<&str>,
+        gone: &Mutex<BTreeSet<String>>,
+    ) -> Result<u64> {
+        let len = if Some(p.device_id.as_str()) == me {
+            self.copy_local(block_id, p.index, dest).await?
+        } else {
+            let conn = self
+                .connection_noting(&p.device_id, &p.dial, Some((gone, "for this block")))
+                .await
+                .map_err(|e| anyhow!("piece {}: {e:#}", p.index))?;
+            let t = fetch_piece(&conn, block_id, p.index, p.fetch_ticket.as_ref(), dest, self.lane).await?;
+            self.stats.lock().unwrap().speeds.add(&t);
+            let ms = if t.busy_ms > 0 { t.busy_ms } else { t.ms };
+            let kbps = t.bytes as f64 * 8.0 / ms.max(1) as f64;
+            self.holders.lock().unwrap().entry(p.device_id.clone()).or_default().kbps = Some((kbps, Instant::now()));
+            t.bytes
+        };
+        let check = dest.to_path_buf();
+        let footer = tokio::task::spawn_blocking(move || verify_piece(&mut File::open(check)?))
+            .await?
+            .map_err(|e| anyhow!("piece {}: {e}", p.index))?;
+        if footer.payload_hash.to_hex().as_str() != p.piece_hash
+            || hex::encode(footer.block_id) != block_id
+            || footer.index != p.index
+        {
+            bail!("piece {}: doesn't match the recorded fingerprint", p.index);
+        }
+        Ok(len)
+    }
+
+    /// Fetches the first 10 verified pieces of a block into `dir`
+    /// (fetch-fastest-10.md): the 10 expected soonest, a spare from another
+    /// holder for each piece that fails or is late, the rest cancelled.
     async fn download(&self, block_id: &str, dir: &Path) -> Result<(Vec<PathBuf>, WireKind)> {
         // Fetch tickets are issued for this endpoint's identity, which donors
         // check against the connection (exposing-the-coordinator.md D).
@@ -666,67 +967,39 @@ impl Inner {
                 _ => e,
             }
         })?;
-        let (data, parity): (Vec<&PieceLocation>, Vec<&PieceLocation>) =
-            loc.pieces.iter().partition(|p| (p.index as usize) < DATA_SHARDS);
+        let me = self.local.as_ref().map(|(id, _)| id.as_str());
+        let choices = self.choices(&loc.pieces, me);
+        let order = fetch_order(&choices);
+        let cut_before = CUT_SHORT_BYTES.load(std::sync::atomic::Ordering::Relaxed);
+        // Devices that didn't answer a dial for this block: their other
+        // pieces fail at once instead of dialing again.
+        let gone = Mutex::new(BTreeSet::new());
+        let fetch = |i: usize| {
+            let p = &loc.pieces[i];
+            let dest = dir.join(format!("p{:02}.piece", p.index));
+            let gone = &gone;
+            async move {
+                let r = self.fetch_one(block_id, p, &dest, me, gone).await.map(|len| (dest, len));
+                (i, r)
+            }
+        };
+        let raced = race(&order, &choices, first_fetches(), fetch, |d| self.note_trouble(d)).await;
+        let cut = CUT_SHORT_BYTES.load(std::sync::atomic::Ordering::Relaxed).saturating_sub(cut_before);
         let mut ok = Vec::new();
-        let mut errors = Vec::new();
-        let mut conns: HashMap<String, Result<Connection>> = HashMap::new();
-        for batch in [data, parity] {
-            if ok.len() >= DATA_SHARDS {
-                break;
+        {
+            let mut s = self.stats.lock().unwrap();
+            for (path, len) in raced.ok {
+                s.pieces_down += 1;
+                s.bytes_down += len;
+                ok.push(path);
             }
-            let me = self.local.as_ref().map(|(id, _)| id.as_str());
-            let missing: Vec<_> = batch
-                .iter()
-                .filter(|p| !conns.contains_key(&p.device_id) && Some(p.device_id.as_str()) != me)
-                .map(|p| (p.device_id.as_str(), &p.dial))
-                .collect();
-            conns.extend(self.connect_all(missing.into_iter(), false).await);
-            let fetches = batch.iter().map(|p| {
-                let conn = conns.get(&p.device_id);
-                let dest = dir.join(format!("p{:02}.piece", p.index));
-                async move {
-                    let len = if Some(p.device_id.as_str()) == me {
-                        self.copy_local(block_id, p.index, &dest).await?
-                    } else {
-                        let conn = match conn {
-                            Some(Ok(c)) => c,
-                            Some(Err(e)) => bail!("piece {}: {e:#}", p.index),
-                            None => bail!("piece {}: no connection", p.index),
-                        };
-                        let t = fetch_piece(conn, block_id, p.index, p.fetch_ticket.as_ref(), &dest, self.lane).await?;
-                        self.stats.lock().unwrap().speeds.add(&t);
-                        t.bytes
-                    };
-                    let check = dest.clone();
-                    let footer = tokio::task::spawn_blocking(move || verify_piece(&mut File::open(check)?))
-                        .await?
-                        .map_err(|e| anyhow!("piece {}: {e}", p.index))?;
-                    if footer.payload_hash.to_hex().as_str() != p.piece_hash
-                        || hex::encode(footer.block_id) != block_id
-                        || footer.index != p.index
-                    {
-                        bail!("piece {}: doesn't match the recorded fingerprint", p.index);
-                    }
-                    Ok::<_, anyhow::Error>((dest, len))
-                }
-            });
-            for r in join_all(fetches).await {
-                match r {
-                    Ok((path, len)) => {
-                        let mut s = self.stats.lock().unwrap();
-                        s.pieces_down += 1;
-                        s.bytes_down += len;
-                        ok.push(path);
-                    }
-                    Err(e) => errors.push(format!("{e:#}")),
-                }
-            }
+            s.spares += raced.spares;
+            s.cut_short_bytes += cut;
         }
         if ok.len() < DATA_SHARDS {
             // The same failure usually repeats per piece (e.g. a donor is offline).
             let mut reasons: Vec<(String, usize)> = Vec::new();
-            for e in errors {
+            for e in raced.errors {
                 let reason = e.split_once(": ").map_or(e.as_str(), |(_, r)| r).to_string();
                 match reasons.iter_mut().find(|(r, _)| *r == reason) {
                     Some((_, n)) => *n += 1,
@@ -999,5 +1272,194 @@ mod tests {
         // An older coordinator ignores `replace` and returns all 16.
         let all: Vec<_> = (0..16).map(|i| target(i, "x")).collect();
         assert!(!replacement_fits(&all, &[3, 7], &gone));
+    }
+
+    // ------------------------------------------------- fetch-fastest-10
+
+    /// 16 pieces, piece `i` on device `devices[i]`, at `kbps[device]`.
+    fn block(devices: &[&str], kbps: &[(&str, f64)]) -> Vec<Choice> {
+        devices
+            .iter()
+            .enumerate()
+            .map(|(i, d)| Choice {
+                index: i as u8,
+                device: d.to_string(),
+                local: false,
+                kbps: kbps.iter().find(|(k, _)| k == d).map(|(_, v)| *v),
+                trouble: false,
+            })
+            .collect()
+    }
+
+    fn sixteen() -> Vec<String> {
+        (0..16).map(|i| format!("dev{i:02}")).collect()
+    }
+
+    #[test]
+    fn without_measurements_the_data_pieces_come_first() {
+        let devs = sixteen();
+        let devs: Vec<&str> = devs.iter().map(String::as_str).collect();
+        assert_eq!(fetch_order(&block(&devs, &[])), (0..16).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_piece_held_here_comes_first_and_a_troubled_device_last() {
+        let devs = sixteen();
+        let devs: Vec<&str> = devs.iter().map(String::as_str).collect();
+        let mut c = block(&devs, &[]);
+        c[12].local = true;
+        c[0].trouble = true;
+        let order = fetch_order(&c);
+        assert_eq!(order[0], 12);
+        assert_eq!(*order.last().unwrap(), 0);
+    }
+
+    #[test]
+    fn pieces_on_one_device_share_its_speed() {
+        // A fast device (40) holds pieces 0-5; ten others at 10 hold one each.
+        let devs: Vec<String> = (0..16).map(|i| if i < 6 { "fast".into() } else { format!("dev{i:02}") }).collect();
+        let devs: Vec<&str> = devs.iter().map(String::as_str).collect();
+        let kbps: Vec<(&str, f64)> = devs.iter().map(|d| (*d, if *d == "fast" { 40.0 } else { 10.0 })).collect();
+        let order = fetch_order(&block(&devs, &kbps));
+        // 4 from the fast device (its 4th ties with a slow device's one
+        // piece), then the slow data pieces, then 2 parity pieces before a
+        // 5th from the fast device would arrive.
+        let mut first: Vec<usize> = order[..10].to_vec();
+        first.sort_unstable();
+        assert_eq!(first, vec![0, 1, 2, 3, 6, 7, 8, 9, 10, 11]);
+    }
+
+    #[test]
+    fn a_slow_holder_of_data_loses_to_parity() {
+        let devs = sixteen();
+        let devs: Vec<&str> = devs.iter().map(String::as_str).collect();
+        // dev03 (data piece 3) is measured at 1/20 of the others.
+        let kbps: Vec<(&str, f64)> = devs.iter().map(|d| (*d, if *d == "dev03" { 5.0 } else { 100.0 })).collect();
+        let order = fetch_order(&block(&devs, &kbps));
+        assert!(!order[..10].contains(&3), "{order:?}");
+        assert_eq!(order[9], 10);
+    }
+
+    #[test]
+    fn the_late_rule_needs_5_pieces_and_gives_at_least_3_s() {
+        let s = Duration::from_secs;
+        assert_eq!(late_after(&[s(1); 4]), None);
+        assert_eq!(late_after(&[s(1); 5]), Some(s(3)));
+        assert_eq!(late_after(&[s(4), s(5), s(6), s(7), s(30)]), Some(s(12)));
+    }
+
+    #[test]
+    fn a_spare_avoids_the_given_devices_unless_falling_back() {
+        let devs = ["a", "a", "b", "b"];
+        let c = block(&devs, &[]);
+        let order = vec![0, 1, 2, 3];
+        let started = [true, false, true, false];
+        let avoid: HashSet<String> = ["b".to_string()].into();
+        assert_eq!(next_spare(&order, &c, &started, &avoid, false), Some(1));
+        let avoid: HashSet<String> = ["a".to_string(), "b".to_string()].into();
+        assert_eq!(next_spare(&order, &c, &started, &avoid, false), None);
+        assert_eq!(next_spare(&order, &c, &started, &avoid, true), Some(1));
+        assert_eq!(next_spare(&order, &c, &[true; 4], &avoid, true), None);
+    }
+
+    /// Runs `race` over 16 pieces on 16 devices with fetches that take
+    /// `secs[i]` (None: never finish) and fail where `fail[i]`.
+    async fn run_race(secs: [Option<u64>; 16], fail: [bool; 16]) -> (Raced, Duration, Vec<String>) {
+        let devs = sixteen();
+        let devs: Vec<&str> = devs.iter().map(String::as_str).collect();
+        let c = block(&devs, &[]);
+        let order = fetch_order(&c);
+        let troubled = Mutex::new(Vec::new());
+        let t0 = tokio::time::Instant::now();
+        let raced = race(
+            &order,
+            &c,
+            DATA_SHARDS,
+            |i| async move {
+                match secs[i] {
+                    Some(n) => tokio::time::sleep(Duration::from_secs(n)).await,
+                    None => std::future::pending().await,
+                }
+                let r = if fail[i] { Err(anyhow!("piece {i}: can't reach device")) } else { Ok((PathBuf::from(format!("p{i:02}")), 1)) };
+                (i, r)
+            },
+            |d| troubled.lock().unwrap().push(d.to_string()),
+        )
+        .await;
+        (raced, t0.elapsed(), troubled.into_inner().unwrap())
+    }
+
+    fn got(r: &Raced) -> Vec<String> {
+        let mut v: Vec<String> = r.ok.iter().map(|(p, _)| p.display().to_string()).collect();
+        v.sort();
+        v
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_late_piece_gets_a_spare_from_another_device() {
+        let mut secs = [Some(1); 16];
+        secs[3] = Some(100);
+        let (r, took, troubled) = run_race(secs, [false; 16]).await;
+        assert_eq!(r.ok.len(), 10);
+        assert!(!got(&r).contains(&"p03".to_string()));
+        assert_eq!(r.spares, 1);
+        // Late at 3 s (2 × 1 s, at least 3 s), the spare takes 1 s.
+        assert_eq!(took, Duration::from_secs(4));
+        assert_eq!(troubled, vec!["dev03"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_holder_that_never_answers_isnt_waited_for() {
+        let mut secs = [Some(2); 16];
+        secs[0] = None;
+        secs[5] = None;
+        let (r, took, _) = run_race(secs, [false; 16]).await;
+        assert_eq!(r.ok.len(), 10);
+        assert_eq!(r.spares, 2);
+        assert_eq!(took, Duration::from_secs(6));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_piece_is_replaced_at_once() {
+        let mut fail = [false; 16];
+        fail[2] = true;
+        let mut secs = [Some(5); 16];
+        secs[2] = Some(1);
+        let (r, took, troubled) = run_race(secs, fail).await;
+        assert_eq!(r.ok.len(), 10);
+        assert_eq!(r.errors, vec!["piece 2: can't reach device"]);
+        assert_eq!(r.spares, 1);
+        // The spare started at 1 s and took 5 s.
+        assert_eq!(took, Duration::from_secs(6));
+        assert_eq!(troubled, vec!["dev02"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn without_enough_pieces_left_it_stops_at_once() {
+        let mut fail = [false; 16];
+        for i in [0, 1, 2, 3, 10, 11, 12] {
+            fail[i] = true;
+        }
+        let mut secs = [Some(1); 16];
+        // The good ones would take long: it must not wait for them.
+        for (i, s) in secs.iter_mut().enumerate() {
+            if !fail[i] {
+                *s = Some(50);
+            }
+        }
+        let (r, took, _) = run_race(secs, fail).await;
+        assert_eq!(r.errors.len(), 7);
+        assert!(r.ok.is_empty());
+        // 0-3 fail at 1 s; their spares 10-12 fail at 2 s, leaving 9 pieces.
+        assert_eq!(took, Duration::from_secs(2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn when_nothing_is_slow_no_spares_are_fetched() {
+        let (r, took, troubled) = run_race([Some(2); 16], [false; 16]).await;
+        assert_eq!(got(&r), (0..10).map(|i| format!("p{i:02}")).collect::<Vec<_>>());
+        assert_eq!(r.spares, 0);
+        assert_eq!(took, Duration::from_secs(2));
+        assert!(troubled.is_empty());
     }
 }
