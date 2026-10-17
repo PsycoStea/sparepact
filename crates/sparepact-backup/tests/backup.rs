@@ -746,3 +746,153 @@ fn set_dir_time(dir: &Path, secs: u64) {
     #[cfg(not(windows))]
     File::open(dir).unwrap().set_modified(t).unwrap();
 }
+
+// Conflicts: found first, then answered (restore-every-os.md, decision 2).
+
+use sparepact_backup::{Keep, NOTES_NAME, restore_choosing, scan};
+
+#[test]
+fn conflicts_are_found_before_anything_is_written() {
+    let e = env();
+    let (_, h, _) = backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
+    // Into a folder that isn't there: nothing found, nothing made.
+    let s = scan(&e.repo, &e.key, &h, &e.out.join("new"), None).unwrap();
+    assert!(s.conflicts.is_empty() && !e.out.join("new").exists());
+
+    write(&e.out, "docs/a.txt", b"mine");
+    write(&e.out, "docs/notes.md", fs::read(e.src.join("docs/notes.md")).unwrap().as_slice());
+    let before = tree(&e.out);
+    let s = scan(&e.repo, &e.key, &h, &e.out, None).unwrap();
+    assert_eq!(tree(&e.out), before, "a scan writes nothing");
+    assert_eq!(s.conflicts.len(), 1, "{:#?}", s.conflicts);
+    let c = &s.conflicts[0];
+    assert_eq!((c.path.as_str(), c.size, c.other_size, c.in_backup), ("docs/a.txt", 44, 4, false));
+    assert_eq!((Path::new(&c.other), c.both_name.as_str()), (e.out.join("docs/a.txt").as_path(), "a (2).txt"));
+    assert!(c.other_modified.is_some());
+    // The same for one file.
+    let s = scan(&e.repo, &e.key, &h, &e.out, Some("docs/a.txt")).unwrap();
+    assert_eq!(s.conflicts.len(), 1);
+}
+
+#[test]
+fn replace_keep_the_one_there_or_keep_both() {
+    let e = env();
+    let (_, h, _) = backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
+    for f in ["docs/a.txt", "docs/notes.md", "photos/big.bin"] {
+        write(&e.out, f, b"mine");
+    }
+    let s = scan(&e.repo, &e.key, &h, &e.out, None).unwrap();
+    let paths: Vec<_> = s.conflicts.iter().map(|c| c.path.as_str()).collect();
+    assert_eq!(paths, ["docs/a.txt", "docs/notes.md", "photos/big.bin"]);
+    let rs = restore_choosing(&e.repo, &e.key, &h, &e.out, None, &s, &[Keep::This, Keep::Other, Keep::Both]).unwrap();
+    assert!(rs.failed.is_empty(), "{:?}", rs.failed);
+    // Replaced: the backup's content under the name there, no copy left beside it.
+    assert_eq!(fs::read(e.out.join("docs/a.txt")).unwrap(), fs::read(e.src.join("docs/a.txt")).unwrap());
+    assert!(!e.out.join("docs/a (2).txt").exists());
+    let t = |p: &Path| fs::metadata(p).unwrap().modified().unwrap();
+    assert_eq!(t(&e.out.join("docs/a.txt")), t(&e.src.join("docs/a.txt")));
+    // Kept the one there: the backup's isn't restored.
+    assert_eq!(fs::read(e.out.join("docs/notes.md")).unwrap(), b"mine");
+    assert!(!e.out.join("docs/notes (2).md").exists());
+    // Both.
+    assert_eq!(fs::read(e.out.join("photos/big.bin")).unwrap(), b"mine");
+    assert_eq!(fs::read(e.out.join("photos/big (2).bin")).unwrap(), fs::read(e.src.join("photos/big.bin")).unwrap());
+
+    assert_eq!((rs.files, rs.verified, rs.not_chosen), (105, 105, 1));
+    assert_eq!(rs.choices.len(), 2, "{:#?}", rs.choices);
+    assert!(rs.choices.iter().any(|c| c.ends_with("a.txt: replaced with the backup's, as you chose")), "{:#?}", rs.choices);
+    assert!(rs.choices.iter().any(|c| c.ends_with("notes.md: not restored; you kept the one already in the folder")), "{:#?}", rs.choices);
+    assert_eq!(rs.renamed.len(), 1, "only keep-both renames: {:?}", rs.renamed);
+
+    // The notes file lists all of it, and says what was restored.
+    let notes = rs.notes.clone().unwrap();
+    assert_eq!(notes, e.out.join(NOTES_NAME));
+    let text = fs::read_to_string(&notes).unwrap();
+    assert!(text.starts_with("Sparepact restore notes"), "{text}");
+    assert!(text.contains(&format!("(snapshot {})", h.id)) && text.contains("105 files, 105 of them verified"), "{text}");
+    assert!(text.contains("Restored under new names (1):") && text.contains("Your choices (2):"), "{text}");
+    assert!(!text.contains("Not restored or not verified"), "{text}");
+    assert!(rs.lines().last().unwrap().starts_with("this list is also in "));
+}
+
+#[test]
+fn a_file_there_that_changed_after_the_scan_is_never_overwritten_unasked() {
+    let e = env();
+    let (_, h, _) = backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
+    write(&e.out, "docs/a.txt", b"mine");
+    let s = scan(&e.repo, &e.key, &h, &e.out, None).unwrap();
+    // A file appears after the scan: nobody was asked about it, so both are kept.
+    write(&e.out, "docs/notes.md", b"new since");
+    // The file the user chose to replace is gone: the backup's goes under its own name.
+    fs::remove_file(e.out.join("docs/a.txt")).unwrap();
+    let rs = restore_choosing(&e.repo, &e.key, &h, &e.out, None, &s, &[Keep::This]).unwrap();
+    assert!(rs.failed.is_empty(), "{:?}", rs.failed);
+    assert_eq!(fs::read(e.out.join("docs/notes.md")).unwrap(), b"new since");
+    assert_eq!(fs::read(e.out.join("docs/notes (2).md")).unwrap(), fs::read(e.src.join("docs/notes.md")).unwrap());
+    assert_eq!(fs::read(e.out.join("docs/a.txt")).unwrap(), fs::read(e.src.join("docs/a.txt")).unwrap());
+}
+
+#[test]
+fn identical_files_the_scan_hashed_are_not_hashed_again_unless_changed() {
+    let e = env();
+    let (_, h, _) = backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
+    restore(&e.repo, &e.key, &h, &e.out, None).unwrap();
+    let s = scan(&e.repo, &e.key, &h, &e.out, None).unwrap();
+    assert!(s.conflicts.is_empty());
+    // Changed after the scan, same size: no longer trusted as the backup's.
+    fs::write(e.out.join("x/y/z/deep.txt"), b"DEEP").unwrap();
+    let rs = restore_choosing(&e.repo, &e.key, &h, &e.out, None, &s, &[]).unwrap();
+    assert_eq!((rs.files, rs.unchanged), (106, 105));
+    assert_eq!(fs::read(e.out.join("x/y/z/deep (2).txt")).unwrap(), b"deep");
+}
+
+#[test]
+fn one_file_restored_with_a_choice() {
+    let e = env();
+    let (_, h, _) = backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
+    write(&e.out, "x/y/z/deep.txt", b"mine");
+    let s = scan(&e.repo, &e.key, &h, &e.out, Some("x/y/z/deep.txt")).unwrap();
+    assert_eq!(s.conflicts[0].path, "x/y/z/deep.txt");
+    let rs = restore_choosing(&e.repo, &e.key, &h, &e.out, Some("x/y/z/deep.txt"), &s, &[Keep::This]).unwrap();
+    assert_eq!((rs.files, rs.verified, rs.choices.len()), (1, 1, 1));
+    assert_eq!(fs::read(e.out.join("x/y/z/deep.txt")).unwrap(), b"deep");
+    assert!(fs::read_to_string(e.out.join(NOTES_NAME)).unwrap().contains("Restored \"x/y/z/deep.txt\" from the backup of"));
+}
+
+#[test]
+fn notes_from_an_earlier_restore_are_kept() {
+    let e = env();
+    let (_, h, _) = backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
+    write(&e.out, "docs/a.txt", b"mine");
+    let first = restore(&e.repo, &e.key, &h, &e.out, None).unwrap();
+    assert_eq!(first.notes.as_deref(), Some(e.out.join(NOTES_NAME).as_path()));
+    fs::write(e.out.join("docs/a (2).txt"), b"edited").unwrap();
+    let again = restore(&e.repo, &e.key, &h, &e.out, None).unwrap();
+    assert_eq!(again.notes.as_deref(), Some(e.out.join("Sparepact restore notes (2).txt").as_path()));
+    assert!(fs::read_to_string(e.out.join(NOTES_NAME)).unwrap().contains("a.txt: restored as \"a (2).txt\""));
+    // Nothing to note: no notes file.
+    let third = restore(&e.repo, &e.key, &h, &e.out, None).unwrap();
+    assert_eq!(third.notes, None);
+}
+
+#[cfg(unix)]
+#[test]
+fn two_backup_files_that_are_one_name_on_this_disk() {
+    use sparepact_backup::restore::scan_with;
+    let e = env();
+    awkward(&e);
+    let (_, h, _) = backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
+    let s = scan_with(&e.repo, &e.key, &h, &e.out, Some("awk"), ONTO_MAC).unwrap();
+    let got: Vec<_> = s.conflicts.iter().map(|c| (c.other.as_str(), c.path.as_str(), c.in_backup)).collect();
+    // In the snapshot's order; each pair as (the first, the one that clashes with it).
+    assert_eq!(got, [(&*format!("awk/{NFD}"), &*format!("awk/{NFC}"), true), ("awk/File", "awk/file", true)]);
+    // Keep the NFD name (the other), and `file` (this).
+    let rs = restore_choosing(&e.repo, &e.key, &h, &e.out, Some("awk"), &s, &[Keep::Other, Keep::This]).unwrap();
+    assert!(rs.failed.is_empty(), "{:?}", rs.failed);
+    let awk = e.out.join("awk");
+    assert_eq!(content(&awk, "file"), "content 5 of file");
+    assert!(!awk.join("File").exists() && !awk.join("file (2)").exists());
+    assert!(awk.join(NFD).exists() && !awk.join(NFC).exists());
+    assert_eq!((rs.files, rs.not_chosen), (7, 2));
+    assert!(rs.choices.iter().any(|c| c.ends_with("/awk/File: not restored; you kept awk/file from the backup")), "{:#?}", rs.choices);
+}

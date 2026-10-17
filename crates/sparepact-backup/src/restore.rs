@@ -9,9 +9,16 @@
 //!
 //! Each folder's names are worked out before anything in it is created
 //! ([`names`]): names the target can't hold are renamed, and nothing already
-//! in the restore folder is overwritten (a file there with the backup's
-//! content is left as it is). One entry that can't be created is
-//! skipped and listed in `failed`; the rest of the restore carries on.
+//! in the restore folder is overwritten unless the user chose so (a file
+//! there with the backup's content is left as it is). One entry that can't
+//! be created is skipped and listed in `failed`; the rest of the restore
+//! carries on.
+//!
+//! Conflicts (a file of the backup whose name another file holds on this
+//! disk) can be found first, writing nothing ([`scan`]), and answered
+//! ([`restore_choosing`], [`Keep`]); [`restore`] keeps both. Renames,
+//! choices, failures and warnings are written to [`NOTES_NAME`] in the
+//! restore folder.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -26,13 +33,17 @@ use sparepact_core::MasterKey;
 
 use crate::{
     backup::hash_file,
-    names::{Folder, Placed, Rules},
+    names::{Clash, Folder, Placed, Rules, numbered},
     repo::{Repo, SnapshotIndex},
     store::{BlockStore, parse_block_id},
     tree::{Entry, Kind, Node, NodeRef, SnapshotHeader, TreeReader},
 };
 
 const BATCH_FILES: usize = 2048;
+
+/// Written into the restore folder when a restore renamed, skipped or chose
+/// anything (numbered if one is there already).
+pub const NOTES_NAME: &str = "Sparepact restore notes.txt";
 
 #[derive(Clone, Debug, Default)]
 pub struct RestoreStats {
@@ -45,19 +56,98 @@ pub struct RestoreStats {
     /// they are (also counted in `files` and `verified`). A restore run again
     /// into the same folder only fills in what's missing or different.
     pub unchanged: u64,
+    /// Files and folders restored under another name, and why. Not a failure.
+    pub renamed: Vec<String>,
+    /// What was done for each conflict the user answered: a file replaced
+    /// with the backup's, or a file of the backup not restored because the
+    /// user kept the other one. Not a failure.
+    pub choices: Vec<String>,
+    /// Files of the backup not restored because the user kept the other one
+    /// (not counted in `files`).
+    pub not_chosen: u64,
     /// Files that didn't verify, and files and folders that couldn't be
     /// created, with the reason. Any of these makes the restore a failure.
     pub failed: Vec<String>,
-    /// Files and folders restored under another name, and why. Not a failure.
-    pub renamed: Vec<String>,
     /// Non-fatal problems, e.g. a folder's timestamp couldn't be set.
     pub warnings: Vec<String>,
+    /// The notes file written into the restore folder, if any.
+    pub notes: Option<PathBuf>,
     /// Data blocks rebuilt (a block may be rebuilt once per batch that needs it).
     pub block_decodes: usize,
 }
 
+impl RestoreStats {
+    /// What a restore did, after its "restored N files" line, for the
+    /// terminal and the app.
+    pub fn lines(&self) -> Vec<String> {
+        let mut out = vec![format!("verified {} of {} files", self.verified, self.files)];
+        if self.unchanged > 0 {
+            out.push(format!("{} already there with the same content, left as they are", self.unchanged));
+        }
+        if self.not_chosen > 0 {
+            out.push(format!("{} not restored: you kept the other file", self.not_chosen));
+        }
+        out.extend(self.renamed.iter().map(|r| format!("renamed {r}")));
+        out.extend(self.choices.iter().cloned());
+        out.extend(self.warnings.iter().map(|w| format!("warning: {w}")));
+        out.extend(self.failed.iter().map(|f| format!("FAILED {f}")));
+        if let Some(p) = &self.notes {
+            out.push(format!("this list is also in {}", p.display()));
+        }
+        out
+    }
+}
+
+/// A file of the backup whose name is taken on this disk by another file:
+/// one already in the restore folder, or another file of the backup (`File`
+/// and `file` where the disk treats them as one name). The restore can ask
+/// which to keep ([`Keep`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Conflict {
+    /// The backup's file: its path in the snapshot, `/`-separated.
+    pub path: String,
+    pub size: u64,
+    /// Modified time, Unix seconds.
+    pub modified: i64,
+    /// The other file: its full path in the restore folder, or (`in_backup`)
+    /// its path in the snapshot.
+    pub other: String,
+    pub other_size: u64,
+    pub other_modified: Option<i64>,
+    /// The other file is in the backup too.
+    pub in_backup: bool,
+    /// The name the backup's file gets if both are kept.
+    pub both_name: String,
+}
+
+/// The answer to a [`Conflict`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Keep {
+    /// The backup's file (`path`): it replaces the one in the folder, or the
+    /// other file of the backup isn't restored.
+    This,
+    /// The other file: the backup's file isn't restored.
+    Other,
+    /// Both: the backup's file is restored as `both_name`. What a restore
+    /// does when there's no one to ask.
+    Both,
+}
+
+/// What restoring a snapshot into a folder would meet there, found before
+/// anything is written ([`scan`]). Given to [`restore_choosing`] with the answers.
+#[derive(Clone, Debug)]
+pub struct Scan {
+    pub conflicts: Vec<Conflict>,
+    rules: Rules,
+    /// Files in the restore folder that hold a backup file's content, with
+    /// their size and modified time when they were hashed: the restore
+    /// trusts them while those haven't changed, rather than hashing again.
+    same: HashMap<PathBuf, (u64, Option<SystemTime>)>,
+}
+
 /// Restores a snapshot, or just the file or folder at `include` (a relative
-/// `/`-separated path), into `target`, keeping relative paths.
+/// `/`-separated path), into `target`, keeping relative paths. Every
+/// conflict keeps both files ([`Keep::Both`]).
 pub fn restore<S: BlockStore, I: SnapshotIndex>(
     repo: &Repo<S, I>,
     key: &MasterKey,
@@ -80,21 +170,107 @@ pub fn restore_with<S: BlockStore, I: SnapshotIndex>(
     include: Option<&str>,
     rules: Rules,
 ) -> Result<RestoreStats> {
+    run(repo, key, header, target, include, rules, Mode::Restore { answers: HashMap::new(), known: None }).map(|(s, _)| s)
+}
+
+/// Finds the conflicts restoring into `target` would meet, writing nothing
+/// (`target` needn't exist yet). Each folder is read from the backup; the
+/// files of the restore folder that might hold a backup file's content are hashed.
+pub fn scan<S: BlockStore, I: SnapshotIndex>(
+    repo: &Repo<S, I>,
+    key: &MasterKey,
+    header: &SnapshotHeader,
+    target: &Path,
+    include: Option<&str>,
+) -> Result<Scan> {
+    // The probe needs a folder: the nearest one there is, on the same disk
+    // in nearly every case.
+    let near = target.ancestors().find(|p| p.is_dir()).unwrap_or(target);
+    scan_with(repo, key, header, target, include, Rules::probe(near))
+}
+
+/// [`scan`] with the target's name rules given.
+#[doc(hidden)]
+pub fn scan_with<S: BlockStore, I: SnapshotIndex>(
+    repo: &Repo<S, I>,
+    key: &MasterKey,
+    header: &SnapshotHeader,
+    target: &Path,
+    include: Option<&str>,
+    rules: Rules,
+) -> Result<Scan> {
+    let empty = fs::read_dir(target).map_or(true, |mut d| d.next().is_none());
+    if empty && !rules.fold_case && !rules.fold_unicode {
+        // Nothing there, and no two names of the backup can be one name.
+        return Ok(Scan { conflicts: Vec::new(), rules, same: HashMap::new() });
+    }
+    let (_, check) = run(repo, key, header, target, include, rules, Mode::Check(Check::default()))?;
+    let check = check.expect("a check returns what it found");
+    Ok(Scan { conflicts: check.conflicts, rules, same: check.same })
+}
+
+/// Restores like [`restore`], with an answer for each of `scan.conflicts`
+/// (`keep[i]` for `scan.conflicts[i]`; a missing one keeps both). A file
+/// replaced with the backup's is first restored beside it and verified, then
+/// renamed over it: if that fails, the file there is left as it was.
+pub fn restore_choosing<S: BlockStore, I: SnapshotIndex>(
+    repo: &Repo<S, I>,
+    key: &MasterKey,
+    header: &SnapshotHeader,
+    target: &Path,
+    include: Option<&str>,
+    scan: &Scan,
+    keep: &[Keep],
+) -> Result<RestoreStats> {
+    let answers = scan.conflicts.iter().zip(keep).map(|(c, k)| (c.path.clone(), (*k, c.clone()))).collect();
+    let mode = Mode::Restore { answers, known: Some(scan.same.clone()) };
+    run(repo, key, header, target, include, scan.rules, mode).map(|(s, _)| s)
+}
+
+#[derive(Default)]
+struct Check {
+    conflicts: Vec<Conflict>,
+    same: HashMap<PathBuf, (u64, Option<SystemTime>)>,
+}
+
+enum Mode {
+    /// Walk and plan only: create nothing, record conflicts.
+    Check(Check),
+    Restore {
+        /// By the backup file's snapshot path.
+        answers: HashMap<String, (Keep, Conflict)>,
+        /// From a scan: files known to hold a backup file's content.
+        known: Option<HashMap<PathBuf, (u64, Option<SystemTime>)>>,
+    },
+}
+
+fn run<S: BlockStore, I: SnapshotIndex>(
+    repo: &Repo<S, I>,
+    key: &MasterKey,
+    header: &SnapshotHeader,
+    target: &Path,
+    include: Option<&str>,
+    rules: Rules,
+    mode: Mode,
+) -> Result<(RestoreStats, Option<Check>)> {
     let store: &dyn BlockStore = repo.store();
     let mut reader = TreeReader::new(store, key);
     let mut r = Restorer {
         store,
         key,
         rules,
+        mode,
         batch: Vec::new(),
         jobs: BTreeMap::new(),
         stats: RestoreStats::default(),
         dir_meta: Vec::new(),
     };
-    fs::create_dir_all(target)?;
+    if !r.checking() {
+        fs::create_dir_all(target)?;
+    }
 
     match include.map(|s| s.trim_matches('/')).filter(|s| !s.is_empty()) {
-        None => r.visit_dir(&mut reader, &header.root, target)?,
+        None => r.visit_dir(&mut reader, &header.root, target, "")?,
         Some(inc) => {
             let parts: Vec<&str> = inc.split('/').collect();
             let (mut node_ref, mut dir) = (header.root.clone(), target.to_path_buf());
@@ -109,18 +285,14 @@ pub fn restore_with<S: BlockStore, I: SnapshotIndex>(
                 if e.kind == Kind::File && !last {
                     bail!("{inc:?}: {part} is a file, not a folder");
                 }
-                let mut names = Folder::read(rules, &dir)?;
-                if already_there(&names, &dir, &e) {
-                    r.unchanged(&e);
-                    break;
-                }
-                let placed = names.plan(&[(e.name.as_str(), e.kind == Kind::Dir)]).remove(0);
-                let Some(path) = r.create(&mut names, &dir, &e, placed) else { break };
+                let snap = parts[..i].join("/");
+                let mut names = r.folder(&dir)?;
+                let Some((path, e, replace)) = r.place(&mut names, &dir, &snap, vec![e]).pop() else { break };
                 match e.kind {
-                    Kind::File => r.add_file(path, e)?,
+                    Kind::File => r.add_file(path, e, replace)?,
                     Kind::Dir if last => {
                         let sub = e.subtree.clone().context("folder entry has no node")?;
-                        r.visit_dir(&mut reader, &sub, &path)?;
+                        r.visit_dir(&mut reader, &sub, &path, inc)?;
                         r.stats.dirs += 1;
                         r.dir_meta.push((path, e));
                     }
@@ -132,7 +304,18 @@ pub fn restore_with<S: BlockStore, I: SnapshotIndex>(
             }
         }
     }
+    if r.checking() {
+        let Mode::Check(check) = std::mem::replace(&mut r.mode, Mode::Check(Check::default())) else { unreachable!() };
+        return Ok((r.stats, Some(check)));
+    }
     r.flush()?;
+    let s = &r.stats;
+    if !(s.renamed.is_empty() && s.choices.is_empty() && s.failed.is_empty() && s.warnings.is_empty()) {
+        match write_notes(target, header, include, s) {
+            Ok(p) => r.stats.notes = Some(p),
+            Err(err) => r.stats.warnings.push(format!("couldn't write {NOTES_NAME:?} in {}: {err}", target.display())),
+        }
+    }
     // Folder timestamps and permissions last: writing files inside a folder
     // would change its modified time, and a read-only folder would block them.
     // Not fatal: the files themselves are fine.
@@ -141,46 +324,129 @@ pub fn restore_with<S: BlockStore, I: SnapshotIndex>(
             r.stats.warnings.push(format!("{}: couldn't restore folder timestamp/permissions: {err}", path.display()));
         }
     }
-    Ok(r.stats)
+    Ok((r.stats, None))
+}
+
+/// A file restored beside the one it will replace, once it's verified.
+struct Pending {
+    path: PathBuf,
+    entry: Entry,
+    replace: Option<PathBuf>,
 }
 
 struct Restorer<'s> {
     store: &'s dyn BlockStore,
     key: &'s MasterKey,
     rules: Rules,
-    batch: Vec<(PathBuf, Entry)>,
+    mode: Mode,
+    batch: Vec<Pending>,
     jobs: BTreeMap<String, Vec<Job>>,
     stats: RestoreStats,
     dir_meta: Vec<(PathBuf, Entry)>,
 }
 
 impl Restorer<'_> {
-    /// Restores the folder node `r` into `dir`, which exists.
-    fn visit_dir(&mut self, reader: &mut TreeReader, r: &NodeRef, dir: &Path) -> Result<()> {
+    fn checking(&self) -> bool {
+        matches!(self.mode, Mode::Check(_))
+    }
+
+    /// The names already in `dir`. A check walks folders the restore would
+    /// create: none there yet, so nothing in them.
+    fn folder(&self, dir: &Path) -> Result<Folder> {
+        match Folder::read(self.rules, dir) {
+            Err(e) if self.checking() && e.kind() == io::ErrorKind::NotFound => Ok(Folder::new(self.rules, [])),
+            r => r.with_context(|| format!("reading {}", dir.display())),
+        }
+    }
+
+    /// Restores the folder node `r` into `dir`; `snap` is its path in the snapshot.
+    fn visit_dir(&mut self, reader: &mut TreeReader, r: &NodeRef, dir: &Path, snap: &str) -> Result<()> {
         let node: Node = reader.read(r)?;
-        let mut names = Folder::read(self.rules, dir).with_context(|| format!("reading {}", dir.display()))?;
-        let same: Vec<bool> = node.entries.iter().map(|e| already_there(&names, dir, e)).collect();
-        let wanted: Vec<_> =
-            node.entries.iter().zip(&same).filter(|(_, s)| !**s).map(|(e, _)| (e.name.as_str(), e.kind == Kind::Dir)).collect();
-        let mut plan = names.plan(&wanted).into_iter();
-        for (e, same) in node.entries.into_iter().zip(same) {
-            if same {
-                self.unchanged(&e);
-                continue;
-            }
-            let placed = plan.next().expect("a place for every entry");
-            let Some(path) = self.create(&mut names, dir, &e, placed) else { continue };
+        let mut names = self.folder(dir)?;
+        for (path, e, replace) in self.place(&mut names, dir, snap, node.entries) {
             match e.kind {
-                Kind::File => self.add_file(path, e)?,
+                Kind::File => self.add_file(path, e, replace)?,
                 Kind::Dir => {
                     let sub = e.subtree.clone().context("folder entry has no node")?;
-                    self.visit_dir(reader, &sub, &path)?;
+                    self.visit_dir(reader, &sub, &path, &join(snap, &e.name))?;
                     self.stats.dirs += 1;
                     self.dir_meta.push((path, e));
                 }
             }
         }
         Ok(())
+    }
+
+    /// Places the entries of one snapshot folder in `dir`: files already
+    /// there with the backup's content are left, the user's answers applied,
+    /// the rest named and created. Returns what was created (a check: what
+    /// would be) with its path, and for a file that replaces another, that
+    /// file's path.
+    fn place(&mut self, names: &mut Folder, dir: &Path, snap: &str, entries: Vec<Entry>) -> Vec<(PathBuf, Entry, Option<PathBuf>)> {
+        let mut rest = Vec::new();
+        for e in entries {
+            match self.already_there(names, dir, &e) {
+                Some(name) => {
+                    names.restored(&name);
+                    self.unchanged(&e);
+                }
+                None => rest.push(e),
+            }
+        }
+
+        // The user's answers: which files not to restore (and what was kept
+        // instead), which to restore over the file there.
+        let mut skip: Vec<Option<String>> = vec![None; rest.len()];
+        let mut replace = vec![false; rest.len()];
+        if let Mode::Restore { answers, .. } = &self.mode {
+            for (i, e) in rest.iter().enumerate() {
+                let Some((keep, c)) = answers.get(&join(snap, &e.name)) else { continue };
+                match (keep, c.in_backup) {
+                    (Keep::Both, _) => {}
+                    (Keep::This, false) => replace[i] = true,
+                    (Keep::Other, false) => skip[i] = Some("the one already in the folder".into()),
+                    (Keep::Other, true) => skip[i] = Some(format!("{} from the backup", c.other)),
+                    (Keep::This, true) => {
+                        let other = c.other.rsplit('/').next().unwrap_or(&c.other);
+                        if let Some(j) = rest.iter().position(|o| o.kind == Kind::File && o.name == other) {
+                            skip[j] = Some(format!("{} from the backup", c.path));
+                        }
+                    }
+                }
+            }
+        }
+        let mut wanted = Vec::new();
+        for ((e, skip), replace) in rest.into_iter().zip(skip).zip(replace) {
+            match skip {
+                Some(kept) => {
+                    self.stats.not_chosen += 1;
+                    self.stats.choices.push(format!("{}: not restored; you kept {kept}", shown(dir, &e.name)));
+                }
+                None => wanted.push((e, replace)),
+            }
+        }
+
+        let plan = names.plan(&wanted.iter().map(|(e, _)| (e.name.as_str(), e.kind == Kind::Dir)).collect::<Vec<_>>());
+        if let Mode::Check(check) = &mut self.mode {
+            for (i, p) in plan.iter().enumerate() {
+                if let Ok(Placed { clash: Some(clash), name, .. }) = p {
+                    check.conflicts.push(conflict(dir, snap, &wanted[i].0, clash, name, &wanted));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for ((e, replace), placed) in wanted.into_iter().zip(plan) {
+            // Only the file the user answered about is replaced: if the
+            // folder changed since, both are kept.
+            let target = match &placed {
+                Ok(Placed { clash: Some(Clash::OnDisk(n)), .. }) if replace => Some(dir.join(n)),
+                _ => None,
+            };
+            if let Some(path) = self.create(names, dir, &e, placed, target.is_some()) {
+                out.push((path, e, target));
+            }
+        }
+        out
     }
 
     fn unchanged(&mut self, e: &Entry) {
@@ -190,10 +456,41 @@ impl Restorer<'_> {
         self.stats.bytes += e.size;
     }
 
+    /// The name in `dir` of a file of the folder that holds the backup file
+    /// `e`'s content: its own name on this disk, or an earlier restore's
+    /// `name (2)`. Hashed, unless a scan already did and the file's size and
+    /// modified time haven't changed since.
+    fn already_there(&mut self, names: &Folder, dir: &Path, e: &Entry) -> Option<String> {
+        if e.kind != Kind::File {
+            return None;
+        }
+        for name in names.existing_files(&e.name) {
+            let path = dir.join(name);
+            let Ok(m) = fs::metadata(&path) else { continue };
+            if !m.is_file() || m.len() != e.size {
+                continue;
+            }
+            let seen = (m.len(), m.modified().ok());
+            let same = match &self.mode {
+                Mode::Restore { known: Some(known), .. } => known.get(&path) == Some(&seen),
+                _ => hash_file(&path).is_ok_and(|h| h.to_hex().as_str() == e.hash),
+            };
+            if same {
+                if let Mode::Check(check) = &mut self.mode {
+                    check.same.insert(path, seen);
+                }
+                return Some(name.to_owned());
+            }
+        }
+        None
+    }
+
     /// Creates one entry (an empty file of its size, or a folder) under its
     /// planned name, or under its `_` name if that fails. `None`: skipped, and
-    /// listed in `failed`; nothing of it is queued.
-    fn create(&mut self, names: &mut Folder, dir: &Path, e: &Entry, placed: Result<Placed, &str>) -> Option<PathBuf> {
+    /// listed in `failed`; nothing of it is queued. A check creates nothing.
+    /// `replacing`: the file goes beside the one it replaces, so its number
+    /// isn't a rename.
+    fn create(&mut self, names: &mut Folder, dir: &Path, e: &Entry, placed: Result<Placed, &str>, replacing: bool) -> Option<PathBuf> {
         let is_dir = e.kind == Kind::Dir;
         let what = if is_dir { "folder" } else { "file" };
         let mut placed = match placed {
@@ -203,6 +500,9 @@ impl Restorer<'_> {
                 return None;
             }
         };
+        if self.checking() {
+            return Some(dir.join(&placed.name));
+        }
         if let Err(err) = make(&dir.join(&placed.name), e, placed.merge) {
             // A name this OS allows can still be one the disk refuses (exFAT
             // or NTFS on Linux and macOS, a network share), and a disk can
@@ -217,14 +517,17 @@ impl Restorer<'_> {
                 }
             }
         }
-        if let Some(why) = placed.reason() {
+        if let Some(why) = placed.reason().filter(|_| !replacing) {
             self.stats.renamed.push(format!("{}: restored as {:?} ({why})", shown(dir, &e.name), placed.name));
         }
         Some(dir.join(&placed.name))
     }
 
     /// Queues the byte ranges of a file already created at `path`.
-    fn add_file(&mut self, path: PathBuf, e: Entry) -> Result<()> {
+    fn add_file(&mut self, path: PathBuf, e: Entry, replace: Option<PathBuf>) -> Result<()> {
+        if self.checking() {
+            return Ok(());
+        }
         let new_block = e.extents.first().is_some_and(|x| !self.jobs.contains_key(&x.block));
         if self.batch.len() >= 4 * BATCH_FILES || (self.batch.len() >= BATCH_FILES && new_block) {
             self.flush()?;
@@ -239,7 +542,7 @@ impl Restorer<'_> {
             });
             file_offset += x.len;
         }
-        self.batch.push((path, e));
+        self.batch.push(Pending { path, entry: e, replace });
         Ok(())
     }
 
@@ -251,31 +554,138 @@ impl Restorer<'_> {
             d.finish(&block)?;
             self.stats.block_decodes += 1;
         }
-        for (path, e) in self.batch.drain(..) {
+        for Pending { path, entry: e, replace } in self.batch.drain(..) {
             if let Err(err) = set_metadata(&path, &e) {
                 self.stats.warnings.push(format!("{}: couldn't restore its modified time/permissions: {err}", path.display()));
             }
             self.stats.files += 1;
             self.stats.bytes += e.size;
-            match hash_file(&path) {
-                Ok(h) if h.to_hex().as_str() == e.hash => self.stats.verified += 1,
-                Ok(_) => self.stats.failed.push(format!("{}: content doesn't match backup", path.display())),
-                Err(err) => self.stats.failed.push(format!("{}: {err}", path.display())),
+            let problem = match hash_file(&path) {
+                Ok(h) if h.to_hex().as_str() == e.hash => None,
+                Ok(_) => Some("content doesn't match backup".to_string()),
+                Err(err) => Some(err.to_string()),
+            };
+            match (problem, replace) {
+                (None, None) => self.stats.verified += 1,
+                (Some(p), None) => self.stats.failed.push(format!("{}: {p}", path.display())),
+                // The file there is only replaced by a verified copy.
+                (Some(p), Some(t)) => {
+                    let _ = fs::remove_file(&path);
+                    self.stats.failed.push(format!("{}: not replaced, it's as it was: the backup's copy failed: {p}", t.display()));
+                }
+                (None, Some(t)) => {
+                    self.stats.verified += 1;
+                    match fs::rename(&path, &t) {
+                        Ok(()) => self.stats.choices.push(format!("{}: replaced with the backup's, as you chose", t.display())),
+                        Err(err) => self.stats.failed.push(format!(
+                            "{}: not replaced with the backup's: {err}; the backup's copy is {}",
+                            t.display(),
+                            path.display()
+                        )),
+                    }
+                }
             }
         }
         Ok(())
     }
 }
 
-/// A file of the snapshot is already in the restore folder with its content,
-/// under its own name or as an earlier restore's `name (2)`.
-fn already_there(names: &Folder, dir: &Path, e: &Entry) -> bool {
-    e.kind == Kind::File
-        && names.existing_files(&e.name).into_iter().any(|name| {
-            let path = dir.join(name);
-            fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() == e.size)
-                && hash_file(&path).is_ok_and(|h| h.to_hex().as_str() == e.hash)
-        })
+/// `snap/name`, a path in the snapshot.
+fn join(snap: &str, name: &str) -> String {
+    if snap.is_empty() { name.to_owned() } else { format!("{snap}/{name}") }
+}
+
+/// The conflict of the backup file `e` in `dir`, as a check found it.
+fn conflict(dir: &Path, snap: &str, e: &Entry, clash: &Clash, both_name: &str, planned: &[(Entry, bool)]) -> Conflict {
+    let (other, other_size, other_modified, in_backup) = match clash {
+        Clash::OnDisk(n) => {
+            let path = dir.join(n);
+            let m = fs::metadata(&path).ok();
+            let modified = m.as_ref().and_then(|m| m.modified().ok()).map(unix_secs);
+            (path.display().to_string(), m.map_or(0, |m| m.len()), modified, false)
+        }
+        Clash::InBackup(j) => {
+            let o = &planned[*j].0;
+            (join(snap, &o.name), o.size, Some(o.mtime_secs), true)
+        }
+    };
+    Conflict {
+        path: join(snap, &e.name),
+        size: e.size,
+        modified: e.mtime_secs,
+        other,
+        other_size,
+        other_modified,
+        in_backup,
+        both_name: both_name.to_owned(),
+    }
+}
+
+fn unix_secs(t: SystemTime) -> i64 {
+    match t.duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_secs() as i64,
+        Err(e) => -(e.duration().as_secs() as i64),
+    }
+}
+
+/// `2026-10-17 10:45 UTC`.
+pub fn utc(secs: i64) -> String {
+    // Days to a civil date (Howard Hinnant's algorithm).
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02} {:02}:{:02} UTC", rem / 3600, rem % 3600 / 60)
+}
+
+/// Writes the notes file into `target`: what was renamed, chosen, not
+/// restored, and warned about. Never over another file: numbered instead.
+fn write_notes(target: &Path, header: &SnapshotHeader, include: Option<&str>, s: &RestoreStats) -> io::Result<PathBuf> {
+    let nl = if cfg!(windows) { "\r\n" } else { "\n" };
+    let what = include.map_or("everything".to_string(), |i| format!("{i:?}"));
+    let now = unix_secs(SystemTime::now());
+    let mut t = format!("Sparepact restore notes{nl}{nl}");
+    t += &format!(
+        "Restored {what} from the backup of {} made {} (snapshot {}), on {}.{nl}",
+        header.source,
+        utc(header.created),
+        header.id,
+        utc(now)
+    );
+    t += &format!("{} files, {} of them verified", s.files, s.verified);
+    if s.unchanged > 0 {
+        t += &format!(" ({} already there with the same content, left as they are)", s.unchanged);
+    }
+    t += &format!(".{nl}");
+    for (title, lines) in [
+        ("Restored under new names", &s.renamed),
+        ("Your choices", &s.choices),
+        ("Not restored or not verified", &s.failed),
+        ("Warnings", &s.warnings),
+    ] {
+        if !lines.is_empty() {
+            t += &format!("{nl}{title} ({}):{nl}", lines.len());
+            for l in lines {
+                t += &format!("  {l}{nl}");
+            }
+        }
+    }
+    for n in 1.. {
+        let name = if n == 1 { NOTES_NAME.to_string() } else { numbered(NOTES_NAME, n, false) };
+        let path = target.join(name);
+        match File::create_new(&path) {
+            Ok(mut f) => return f.write_all(t.as_bytes()).map(|()| path),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!()
 }
 
 /// A snapshot name in its restore folder, for messages. Not `dir.join`: on
@@ -348,7 +758,7 @@ impl Job {
 /// file(s) it belongs to. Ranges no file in the batch needs are skipped.
 struct Dispatcher<'a> {
     jobs: Vec<Job>,
-    files: &'a [(PathBuf, Entry)],
+    files: &'a [Pending],
     pos: u64,
     first: usize,
     open: HashMap<usize, File>,
@@ -382,7 +792,7 @@ impl Write for Dispatcher<'_> {
                 let file = match self.open.get_mut(&job.file) {
                     Some(f) => f,
                     None => {
-                        let f = OpenOptions::new().write(true).open(&self.files[job.file].0)?;
+                        let f = OpenOptions::new().write(true).open(&self.files[job.file].path)?;
                         self.open.entry(job.file).or_insert(f)
                     }
                 };

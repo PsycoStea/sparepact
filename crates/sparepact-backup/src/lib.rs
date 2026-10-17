@@ -11,6 +11,7 @@
 //! Folder nodes are stored in tree blocks through the same compress →
 //! encrypt → erasure-code pipeline, so donors never see file names.
 
+pub mod ask;
 pub mod backup;
 mod fsmeta;
 pub mod names;
@@ -23,7 +24,7 @@ pub mod tree;
 pub use backup::{BackupOptions, BackupStats, backup};
 pub use prune::{PruneStats, UNREFERENCED_GRACE_SECS, prune};
 pub use repo::{LocalIndex, Repo, SnapshotIndex, SnapshotRef};
-pub use restore::{RestoreStats, restore};
+pub use restore::{Conflict, Keep, NOTES_NAME, RestoreStats, Scan, restore, restore_choosing, scan};
 pub use store::{BlockKind, BlockListing, BlockSink, BlockStore, LocalStore};
 pub use tree::{Entry, Extent, Kind, Node, NodeRef, SnapshotHeader, TreeReader, walk};
 

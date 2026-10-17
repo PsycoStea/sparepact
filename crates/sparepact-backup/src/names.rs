@@ -16,6 +16,9 @@
 //!   (or an earlier restore's `name (2).ext` does: [`Folder::existing_files`]),
 //!   then the restore leaves it as it is;
 //! - a folder already in the restore folder is merged into.
+//!
+//! A file numbered because of another *file* records that file
+//! ([`Placed::clash`]): that's a conflict the restore can ask about.
 
 use std::{
     borrow::Cow,
@@ -115,8 +118,19 @@ enum Taken {
     /// A file, under its name on the disk.
     File(String),
     Dir,
-    /// Given to an entry of this restore.
-    Claimed,
+    /// Given to an entry of this restore: the index of a file entry of the
+    /// plan that kept its backup name, which another file can clash with.
+    Claimed(Option<usize>),
+}
+
+/// The other file a numbered file's name met.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Clash {
+    /// A file already in the restore folder, under its name on the disk.
+    OnDisk(String),
+    /// The file at this index of the entries given to [`Folder::plan`]: two
+    /// backup names that are one name on this disk (`File`, `file`).
+    InBackup(usize),
 }
 
 /// Where one snapshot entry goes in its folder.
@@ -131,6 +145,10 @@ pub struct Placed {
     /// Another name in the backup or in the restore folder is the same name
     /// on this disk, so this one got a number.
     pub numbered: bool,
+    /// Numbered because of another file, which one: the restore can ask
+    /// which to keep. `None` for a file meeting a folder (both kept, no
+    /// question) and for a renamed name meeting another file of the backup.
+    pub clash: Option<Clash>,
 }
 
 impl Placed {
@@ -186,7 +204,7 @@ impl Folder {
                 match &fitted[i] {
                     Err(why) if !pass => out[i] = Some(Err(*why)),
                     Ok(f) if (f.as_str() != *name) == pass => {
-                        out[i] = Some(Ok(self.place(f.clone(), f.as_str() != *name, *is_dir)));
+                        out[i] = Some(Ok(self.place(f.clone(), f.as_str() != *name, *is_dir, Some(i))));
                     }
                     _ => {}
                 }
@@ -210,12 +228,19 @@ impl Folder {
         out
     }
 
+    /// The file `name` (as on the disk) holds a backup file's content and
+    /// stays as that file: another file meeting its name keeps both without
+    /// a question.
+    pub fn restored(&mut self, name: &str) {
+        self.taken.insert(self.rules.key(name), Taken::Claimed(None));
+    }
+
     /// A second name for an entry whose create under `failed` didn't work:
     /// its `_` name, numbered if that's taken. `None` when there's nothing
     /// different to try. The failed name stays taken.
     pub fn retry(&mut self, original: &str, failed: &str, is_dir: bool) -> Option<Placed> {
         let safe = windows_safe(original);
-        let p = self.place(safe.to_string(), safe != original, is_dir);
+        let p = self.place(safe.to_string(), safe != original, is_dir, None);
         (p.name != failed).then_some(p)
     }
 
@@ -232,24 +257,33 @@ impl Folder {
         Ok(fitted.into_owned())
     }
 
-    fn place(&mut self, name: String, not_allowed: bool, is_dir: bool) -> Placed {
+    /// Claims `name`, or a numbered one. `entry`: the index in a plan's
+    /// entries, so a later file of the plan can name what it clashed with.
+    fn place(&mut self, name: String, not_allowed: bool, is_dir: bool, entry: Option<usize>) -> Placed {
         let key = self.rules.key(&name);
+        let claim = Taken::Claimed(entry.filter(|_| !is_dir && !not_allowed));
         match self.taken.get(&key) {
             None => {
-                self.taken.insert(key, Taken::Claimed);
-                Placed { name, merge: false, not_allowed, numbered: false }
+                self.taken.insert(key, claim);
+                Placed { name, merge: false, not_allowed, numbered: false, clash: None }
             }
             Some(Taken::Dir) if is_dir => {
-                self.taken.insert(key, Taken::Claimed);
-                Placed { name, merge: true, not_allowed, numbered: false }
+                self.taken.insert(key, claim);
+                Placed { name, merge: true, not_allowed, numbered: false, clash: None }
             }
-            Some(_) => {
+            Some(held) => {
+                let clash = match held {
+                    _ if is_dir => None,
+                    Taken::File(on_disk) => Some(Clash::OnDisk(on_disk.clone())),
+                    Taken::Claimed(Some(j)) if !not_allowed => Some(Clash::InBackup(*j)),
+                    _ => None,
+                };
                 let name = (2..)
                     .map(|n| numbered(&name, n, is_dir))
                     .find(|c| !self.taken.contains_key(&self.rules.key(c)))
                     .expect("some number is free");
-                self.taken.insert(self.rules.key(&name), Taken::Claimed);
-                Placed { name, merge: false, not_allowed, numbered: true }
+                self.taken.insert(self.rules.key(&name), Taken::Claimed(None));
+                Placed { name, merge: false, not_allowed, numbered: true, clash }
             }
         }
     }
@@ -257,7 +291,7 @@ impl Folder {
 
 /// `report.pdf` -> `report (2).pdf`, `.bashrc` -> `.bashrc (2)`, folder
 /// `photos.2024` -> `photos.2024 (2)`.
-fn numbered(name: &str, n: u32, is_dir: bool) -> String {
+pub(crate) fn numbered(name: &str, n: u32, is_dir: bool) -> String {
     match name.rfind('.').filter(|&i| i > 0 && !is_dir) {
         Some(i) => format!("{} ({n}){}", &name[..i], &name[i..]),
         None => format!("{name} ({n})"),
@@ -372,6 +406,35 @@ mod tests {
         assert!(f.existing_files("photos").is_empty(), "a folder");
         assert!(f.existing_files("new.txt").is_empty());
         assert!(Folder::new(PLAIN, [("report.PDF", false)]).existing_files("Report.pdf").is_empty());
+    }
+
+    #[test]
+    fn clashes_name_the_other_file() {
+        let mut f = Folder::new(WINDOWS, [("report.PDF", false), ("photos", true), ("a_b", false)]);
+        let p: Vec<_> = f
+            .plan(&[("Report.pdf", false), ("File", false), ("file", false), ("photos", false), ("a:b", false), ("x", true), ("X", false)])
+            .into_iter()
+            .map(|p| p.unwrap().clash)
+            .collect();
+        assert_eq!(
+            p,
+            [
+                Some(Clash::OnDisk("report.PDF".into())),
+                None,
+                Some(Clash::InBackup(1)),
+                None, // a file meeting a folder: both kept, no question
+                Some(Clash::OnDisk("a_b".into())), // renamed, but the file there has its new name
+                None,
+                None, // a file meeting a backup folder
+            ]
+        );
+        // A renamed name meeting a backup file: not one name in the backup.
+        let mut f = Folder::new(WINDOWS, []);
+        assert_eq!(f.plan(&[("a:b", false), ("a_b", false)])[0].as_ref().unwrap().clash, None);
+        // A file there that already holds a backup file's content isn't asked about.
+        let mut f = Folder::new(WINDOWS, [("a.txt", false)]);
+        f.restored("a.txt");
+        assert_eq!(f.plan(&[("A.txt", false)])[0].as_ref().unwrap().clash, None);
     }
 
     #[test]

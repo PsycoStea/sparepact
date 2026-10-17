@@ -34,7 +34,7 @@ use sparepact_agent::{
     recovery::{Kit, describe},
     state::State,
 };
-use sparepact_backup::{DEFAULT_RETENTION_SECS, Kind, Repo, TreeReader, prune, restore, walk};
+use sparepact_backup::{DEFAULT_RETENTION_SECS, Kind, Repo, TreeReader, ask, prune, restore_choosing, scan, walk};
 use sparepact_core::MasterKey;
 use sparepact_protocol::{
     AccountStatus, DeviceList, DeviceRegistration, LeaveStatus, LinkCode, PendingChange, RecoveryCodeSet,
@@ -657,36 +657,29 @@ async fn real_main() -> Result<()> {
             let state = State::load(&dir)?;
             let net = Net::open(&state, Lane::Free).await?;
             let key = state.master_key()?;
-            let t = Instant::now();
             let (repo, result) = tokio::task::spawn_blocking(move || {
                 let r = (|| {
                     let h = net.repo.load_header(&key, &net.repo.find(&snapshot)?)?;
-                    restore(&net.repo, &key, &h, &to, path.as_deref()).map(|s| (s, to))
+                    // Conflicts are found and answered before anything is written.
+                    let scan = scan(&net.repo, &key, &h, &to, path.as_deref())?;
+                    let keep = ask::on_terminal(&scan.conflicts);
+                    let t = Instant::now();
+                    restore_choosing(&net.repo, &key, &h, &to, path.as_deref(), &scan, &keep).map(|s| (s, to, t.elapsed()))
                 })();
                 (net.repo, r)
             })
             .await?;
-            let (s, to) = result?;
+            let (s, to, took) = result?;
             println!(
                 "restored {} files ({:.1} MB) and {} folders to {} in {:.1}s",
                 s.files,
                 mb(s.bytes),
                 s.dirs,
                 to.display(),
-                t.elapsed().as_secs_f64()
+                took.as_secs_f64()
             );
-            println!("  verified {} of {} files", s.verified, s.files);
-            if s.unchanged > 0 {
-                println!("  {} already there with the same content, left as they are", s.unchanged);
-            }
-            for r in &s.renamed {
-                println!("  renamed {r}");
-            }
-            for w in &s.warnings {
-                println!("  warning: {w}");
-            }
-            for f in &s.failed {
-                println!("  FAILED {f}");
+            for l in s.lines() {
+                println!("  {l}");
             }
             print_net(&repo.store().stats());
             if !s.failed.is_empty() {

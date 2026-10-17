@@ -25,7 +25,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use sparepact_backup::{BackupOptions, DEFAULT_RETENTION_SECS, Kind, Repo, TreeReader, backup, prune, restore, walk};
+use sparepact_backup::{BackupOptions, DEFAULT_RETENTION_SECS, Kind, Repo, TreeReader, ask, backup, prune, restore_choosing, scan, walk};
 use sparepact_core::{
     EncodeOptions, MasterKey, decode_block, encode_block,
     suite::{DEFAULT_BLOCK_LEN, PARITY_SHARDS, TOTAL_SHARDS},
@@ -171,8 +171,10 @@ fn main() -> Result<()> {
         Cmd::Restore { snapshot, repo, key, to, path } => {
             let (key, repo) = (load_key(&key)?, Repo::open(repo)?);
             let h = repo.load_header(&key, &repo.find(&snapshot)?)?;
+            let scan = scan(&repo, &key, &h, &to, path.as_deref())?;
+            let keep = ask::on_terminal(&scan.conflicts);
             let t = Instant::now();
-            let s = restore(&repo, &key, &h, &to, path.as_deref())?;
+            let s = restore_choosing(&repo, &key, &h, &to, path.as_deref(), &scan, &keep)?;
             println!(
                 "restored {} files ({:.1} MB) and {} folders to {} in {:.2}s ({} block decode(s))",
                 s.files,
@@ -182,18 +184,8 @@ fn main() -> Result<()> {
                 t.elapsed().as_secs_f64(),
                 s.block_decodes
             );
-            println!("  verified {} of {} files", s.verified, s.files);
-            if s.unchanged > 0 {
-                println!("  {} already there with the same content, left as they are", s.unchanged);
-            }
-            for r in &s.renamed {
-                println!("  renamed {r}");
-            }
-            for w in &s.warnings {
-                println!("  warning: {w}");
-            }
-            for f in &s.failed {
-                println!("  FAILED {f}");
+            for l in s.lines() {
+                println!("  {l}");
             }
             if !s.failed.is_empty() {
                 bail!("{} file(s) or folder(s) not restored or not verified", s.failed.len());

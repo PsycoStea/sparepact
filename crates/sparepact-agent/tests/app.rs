@@ -257,3 +257,59 @@ async fn the_log_page_shows_the_end_of_agent_log() {
     // The Devices page links to it, even with the coordinator unreachable.
     assert!(r_body(&app, &cookie, "/devices").await.contains(r#"href="/log""#));
 }
+
+/// A restore's conflicts on the task page (restore-every-os.md, decision 2):
+/// the form, the answers it sends back, "for all", and cancelling.
+#[tokio::test]
+async fn restore_conflicts_are_asked_on_the_task_page() {
+    use sparepact_agent::app::{Asking, Job};
+    use sparepact_backup::{Conflict, Keep};
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("state");
+    set_up(&dir, false);
+    let (ctl, _rx) = ServiceCtl::channel();
+    let (app, secret, ctx) = sparepact_agent::app::test_router_ctx(dir.clone(), ctl, PORT).unwrap();
+    let cookie = login(&app, &secret).await;
+    let c = |path: &str, in_backup: bool| Conflict {
+        path: path.into(),
+        size: 2_100_000,
+        modified: 1_760_000_000,
+        other: if in_backup { "docs/File.txt".into() } else { "/r/docs/a.txt".into() },
+        other_size: 900,
+        other_modified: Some(1_700_000_000),
+        in_backup,
+        both_name: "a (2).txt".into(),
+    };
+    let conflicts = vec![c("docs/a.txt", false), c("docs/file.txt", true), c("docs/b.txt", false)];
+    let ask = |ctx: &sparepact_agent::app::Ctx| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        *ctx.job.lock().unwrap() = Some(Job { title: "Restore everything to /r".into(), started: 1, ..Default::default() });
+        *ctx.asking.lock().unwrap() = Some(Asking { dest: "/r".into(), conflicts: conflicts.clone(), reply: tx });
+        rx
+    };
+
+    let rx = ask(&ctx);
+    let page = r_body(&app, &cookie, "/job").await;
+    assert!(page.contains("waiting for your choices") && !page.contains("http-equiv=\"refresh\""), "{page}");
+    assert!(page.contains("3 files of the backup have a name another file already has in /r."), "{page}");
+    assert!(page.contains("2.1 MB, modified 2025-10-09 08:53 UTC (newer)") && page.contains("already there: 900 bytes, modified 2023-11-14 22:13 UTC"), "{page}");
+    assert!(page.contains("both in the backup, one name on this disk"), "{page}");
+    assert_eq!(page.matches(r#"value="b" checked"#).count(), 3, "keep both is ticked: {page}");
+    assert!(page.contains("Replace them all with the backup's"), "{page}");
+    let csrf = csrf_of(&page);
+    let r = req(&app, "POST", "/job/choose", HOST, Some(&cookie), &[("csrf", &csrf), ("k0", "t"), ("k1", "o")]).await;
+    assert_eq!(r.location.as_deref(), Some("/job"));
+    assert_eq!(rx.recv().unwrap(), Some(vec![Keep::This, Keep::Other, Keep::Both]));
+    assert!(ctx.asking.lock().unwrap().is_none());
+
+    // "For all" answers the files already there; the backup's own pair keeps its choice.
+    let rx = ask(&ctx);
+    req(&app, "POST", "/job/choose", HOST, Some(&cookie), &[("csrf", &csrf), ("k0", "t"), ("k1", "t"), ("all", "o")]).await;
+    assert_eq!(rx.recv().unwrap(), Some(vec![Keep::Other, Keep::This, Keep::Other]));
+
+    // A stale form changes nothing; cancelling sends no answers.
+    let rx = ask(&ctx);
+    assert!(req(&app, "POST", "/job/choose", HOST, Some(&cookie), &[("csrf", "x"), ("cancel", "1")]).await.body.contains("out of date"));
+    req(&app, "POST", "/job/choose", HOST, Some(&cookie), &[("csrf", &csrf), ("cancel", "1")]).await;
+    assert_eq!(rx.recv().unwrap(), None);
+}

@@ -58,6 +58,15 @@ pub struct Job {
     pub lines: Vec<String>,
 }
 
+/// A restore waiting for the user's answers to its conflicts (found before
+/// anything was written), shown on the task page.
+pub struct Asking {
+    pub dest: PathBuf,
+    pub conflicts: Vec<sparepact_backup::Conflict>,
+    /// The answers, one per conflict; `None` cancels the restore.
+    pub reply: std::sync::mpsc::Sender<Option<Vec<sparepact_backup::Keep>>>,
+}
+
 pub struct AppCtx {
     pub dir: PathBuf,
     pub ctl: ServiceCtl,
@@ -68,6 +77,7 @@ pub struct AppCtx {
     /// One network endpoint for the app's restores, made on first use:
     /// coming online takes seconds, too slow for every page.
     pub endpoint: tokio::sync::OnceCell<iroh::Endpoint>,
+    pub asking: Mutex<Option<Asking>>,
 }
 
 pub type Ctx = Arc<AppCtx>;
@@ -127,6 +137,7 @@ pub async fn start(dir: PathBuf, ctl: ServiceCtl) -> Result<()> {
         sessions: Mutex::new(HashMap::new()),
         job: Mutex::new(None),
         endpoint: tokio::sync::OnceCell::new(),
+        asking: Mutex::new(None),
     });
     let app = router(ctx);
     info!(%port, "the app's page is at http://127.0.0.1:{port}/ (open it with `sparepact-agent app`)");
@@ -140,6 +151,11 @@ pub async fn start(dir: PathBuf, ctl: ServiceCtl) -> Result<()> {
 
 /// For tests: the router on a context, without binding.
 pub fn test_router(dir: PathBuf, ctl: ServiceCtl, port: u16) -> Result<(Router, String)> {
+    test_router_ctx(dir, ctl, port).map(|(r, s, _)| (r, s))
+}
+
+/// [`test_router`], and its context.
+pub fn test_router_ctx(dir: PathBuf, ctl: ServiceCtl, port: u16) -> Result<(Router, String, Ctx)> {
     let secret = load_or_create_secret(&dir)?;
     let ctx = Arc::new(AppCtx {
         dir,
@@ -149,8 +165,9 @@ pub fn test_router(dir: PathBuf, ctl: ServiceCtl, port: u16) -> Result<(Router, 
         sessions: Mutex::new(HashMap::new()),
         job: Mutex::new(None),
         endpoint: tokio::sync::OnceCell::new(),
+        asking: Mutex::new(None),
     });
-    Ok((router(ctx), secret))
+    Ok((router(ctx.clone()), secret, ctx))
 }
 
 fn router(ctx: Ctx) -> Router {
@@ -159,6 +176,7 @@ fn router(ctx: Ctx) -> Router {
         .route("/", get(pages::home))
         .route("/backup-now", post(pages::backup_now))
         .route("/job", get(pages::job))
+        .route("/job/choose", post(pages::job_choose))
         .route("/folders", get(pages::folders))
         .route("/folders/add", post(pages::folder_add))
         .route("/folders/remove", post(pages::folder_remove))

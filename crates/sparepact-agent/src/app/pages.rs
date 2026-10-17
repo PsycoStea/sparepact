@@ -3,6 +3,7 @@
 //! commands, so the app and the CLI can't disagree.
 
 use std::{
+    collections::HashMap,
     fmt::Write as _,
     path::{Path, PathBuf},
     time::Duration,
@@ -15,10 +16,10 @@ use axum::{
     response::Response,
 };
 use serde::{Deserialize, de::DeserializeOwned};
-use sparepact_backup::{Kind, Node, SnapshotHeader, TreeReader, restore};
+use sparepact_backup::{Conflict, Keep, Kind, Node, SnapshotHeader, TreeReader, restore::utc, restore_choosing, scan};
 use sparepact_protocol::{AccountStatus, DeviceList, LinkCode, PendingChange, RecoveryCodeSet, SetRecoveryCode, change};
 
-use super::{Ctx, Job, Me, esc, html, see_other, shell, shell_bare};
+use super::{Asking, Ctx, Job, Me, esc, html, see_other, shell, shell_bare};
 use crate::{
     autobackup,
     coord::Coordinator,
@@ -310,8 +311,13 @@ pub async fn job(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
     match j {
         None => h.push_str(r#"<div class="card muted">Nothing has run yet.</div>"#),
         Some(j) => {
-            write!(h, r#"<div class="card"><b>{}</b> · started {} · {}"#, esc(&j.title), ago(t, j.started), job_state(&j)).unwrap();
-            if j.finished.is_none() {
+            let asking = ctx.asking.lock().unwrap().as_ref().map(|a| conflicts_form(&me, a));
+            let state = if asking.is_some() { "waiting for your choices" } else { job_state(&j) };
+            write!(h, r#"<div class="card"><b>{}</b> · started {} · {state}"#, esc(&j.title), ago(t, j.started)).unwrap();
+            if let Some(form) = asking {
+                // No refresh: it would lose the choices being made.
+                h.push_str(&form);
+            } else if j.finished.is_none() {
                 write!(h, r#"<p class="muted">Running for {} s. This page refreshes itself.</p><meta http-equiv="refresh" content="3">"#, t - j.started).unwrap();
             }
             for l in &j.lines {
@@ -322,6 +328,116 @@ pub async fn job(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
         }
     }
     page(&me, &state, "Task", "", &h)
+}
+
+/// Conflicts shown one per row; the rest get one answer.
+const CONFLICT_ROWS: usize = 200;
+
+/// The restore's conflicts with a choice for each (restore-every-os.md,
+/// decision 2). "Keep both" is ticked: nothing is replaced unless chosen.
+fn conflicts_form(me: &Me, a: &Asking) -> String {
+    let n = a.conflicts.len();
+    let mut h = format!(
+        r#"<form method="post" action="/job/choose">{}<p><b>{n} file{} of the backup {} a name another file already has in {}.</b> Nothing has been written yet. Choose what to keep: nothing is replaced unless you choose so.</p>
+<table><tr><th>File</th><th>From the backup</th><th>The other</th><th>Keep</th></tr>"#,
+        csrf_input(me),
+        if n == 1 { "" } else { "s" },
+        if n == 1 { "has" } else { "have" },
+        esc(&a.dest.display().to_string())
+    );
+    let side = |size_b: u64, t: Option<i64>, other: Option<i64>| {
+        let newer = if t.zip(other).is_some_and(|(t, o)| t > o) { " (newer)" } else { "" };
+        // Finer than `size`: two files being compared can be close.
+        format!("{}, {}{newer}", sparepact_backup::ask::size(size_b), t.map_or("modified at an unknown time".into(), |t| format!("modified {}", utc(t))))
+    };
+    for (i, c) in a.conflicts.iter().enumerate().take(CONFLICT_ROWS) {
+        let (this, other) = (side(c.size, Some(c.modified), c.other_modified), side(c.other_size, c.other_modified, Some(c.modified)));
+        let both = esc(&format!("{:?}", c.both_name));
+        let radio = |v: &str, label: String| {
+            format!(r#"<label><input type="radio" name="k{i}" value="{v}"{}> {label}</label><br>"#, if v == "b" { " checked" } else { "" })
+        };
+        if c.in_backup {
+            let (p, o) = (esc(&c.path), esc(&c.other));
+            write!(
+                h,
+                r#"<tr><td>{p}<br><span class="muted">and {o}: both in the backup, one name on this disk</span></td><td>{this}</td><td>{o}: {other}</td><td>{}{}{}</td></tr>"#,
+                radio("t", p.clone()),
+                radio("o", o.clone()),
+                radio("b", format!("both ({p} as {both})")),
+            )
+            .unwrap();
+        } else {
+            write!(
+                h,
+                r#"<tr><td>{p}</td><td>{this}</td><td>already there: {other}</td><td>{}{}{}</td></tr>"#,
+                radio("t", "the backup's (replaces the one there)".into()),
+                radio("o", "the one there".into()),
+                radio("b", format!("both (the backup's as {both})")),
+                p = esc(&c.path),
+            )
+            .unwrap();
+        }
+    }
+    h.push_str("</table>");
+    if n > CONFLICT_ROWS {
+        write!(
+            h,
+            r#"<p>The other {}: <select name="rest"><option value="b">keep both</option><option value="t">the backup's</option><option value="o">the ones there</option></select></p>"#,
+            n - CONFLICT_ROWS
+        )
+        .unwrap();
+    }
+    // The first button is the one Enter presses.
+    h.push_str(r#"<div class="row"><button>Restore with these choices</button> <button name="cancel" value="1">Cancel the restore</button></div>"#);
+    if a.conflicts.iter().filter(|c| !c.in_backup).count() > 1 {
+        h.push_str(
+            r#"<p class="muted">Or the same for every file already there:</p><div class="row"><button name="all" value="t">Replace them all with the backup's</button> <button name="all" value="o">Keep all the ones there</button> <button name="all" value="b">Keep both for all</button></div>"#,
+        );
+    }
+    h.push_str("</form>");
+    h
+}
+
+pub async fn job_choose(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<HashMap<String, String>>) -> Response {
+    checked!(ctx, me, f.get("csrf").cloned().unwrap_or_default());
+    let Some(a) = ctx.asking.lock().unwrap().take() else { return see_other("/job") };
+    if f.contains_key("cancel") {
+        let _ = a.reply.send(None);
+        return see_other("/job");
+    }
+    let pick = |v: Option<&String>| match v.map(String::as_str) {
+        Some("t") => Keep::This,
+        Some("o") => Keep::Other,
+        _ => Keep::Both,
+    };
+    let all = f.get("all");
+    let keep = a
+        .conflicts
+        .iter()
+        .enumerate()
+        .map(|(i, c)| match all {
+            Some(_) if !c.in_backup => pick(all),
+            _ if i < CONFLICT_ROWS => pick(f.get(&format!("k{i}"))),
+            _ => pick(f.get("rest")),
+        })
+        .collect();
+    let _ = a.reply.send(Some(keep));
+    see_other("/job")
+}
+
+/// Puts a restore's conflicts on the task page and waits for the answers.
+/// Unanswered after an hour, the restore is cancelled: the user started it
+/// here, and may want to choose differently.
+fn ask_on_page(ctx: &Ctx, dest: &Path, conflicts: &[Conflict]) -> Result<Vec<Keep>, &'static str> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    *ctx.asking.lock().unwrap() = Some(Asking { dest: dest.to_path_buf(), conflicts: conflicts.to_vec(), reply: tx });
+    let r = rx.recv_timeout(Duration::from_secs(3600));
+    *ctx.asking.lock().unwrap() = None;
+    match r {
+        Ok(Some(keep)) => Ok(keep),
+        Ok(None) => Err("Cancelled before anything was written: nothing was restored."),
+        Err(_) => Err("No choices made within an hour: cancelled, nothing was restored."),
+    }
 }
 
 // --------------------------------------------------------------- folders
@@ -743,27 +859,31 @@ pub async fn restore_start(AxState(ctx): AxState<Ctx>, me: Me, UrlPath(id): UrlP
     let title = format!("Restore {} to {}", if item.is_empty() { "everything" } else { &item }, dest.display());
     let ctx2 = ctx.clone();
     let started = start_job(&ctx, &title, async move {
+        let ctx3 = ctx2.clone();
         let r = with_repo(&ctx2, &state, move |repo, key| {
             let hd = repo.load_header(key, &repo.find(&id)?)?;
-            restore(repo, key, &hd, &dest, (!item.is_empty()).then_some(item.as_str()))
-                .map(|s| (s, dest, repo.store().stats().speeds))
+            let inc = (!item.is_empty()).then_some(item.as_str());
+            // Conflicts are found and answered before anything is written.
+            let scan = scan(repo, key, &hd, &dest, inc)?;
+            let keep = match scan.conflicts.is_empty() {
+                true => Vec::new(),
+                false => match ask_on_page(&ctx3, &dest, &scan.conflicts) {
+                    Ok(k) => k,
+                    Err(why) => return Ok(Err(why)),
+                },
+            };
+            restore_choosing(repo, key, &hd, &dest, inc, &scan, &keep).map(|s| Ok((s, dest, repo.store().stats().speeds)))
         })
         .await;
         match r {
-            Ok((s, dest, speeds)) => {
-                let mut lines = vec![
-                    format!("restored {} files ({}) and {} folders to {}", s.files, size(s.bytes), s.dirs, dest.display()),
-                    format!("verified {} of {} files", s.verified, s.files),
-                ];
-                if s.unchanged > 0 {
-                    lines.push(format!("{} already there with the same content, left as they are", s.unchanged));
-                }
+            Ok(Ok((s, dest, speeds))) => {
+                let mut lines =
+                    vec![format!("restored {} files ({}) and {} folders to {}", s.files, size(s.bytes), s.dirs, dest.display())];
                 lines.extend(speeds.summary().into_iter().map(|l| format!("speed: {l}")));
-                lines.extend(s.renamed.iter().map(|r| format!("renamed {r}")));
-                lines.extend(s.warnings.iter().map(|w| format!("warning: {w}")));
-                lines.extend(s.failed.iter().map(|f| format!("FAILED {f}")));
+                lines.extend(s.lines());
                 (s.failed.is_empty(), lines)
             }
+            Ok(Err(why)) => (true, vec![why.to_string()]),
             Err(e) => (false, vec![format!("FAILED: {e:#}")]),
         }
     });
