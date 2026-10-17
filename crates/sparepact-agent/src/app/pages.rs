@@ -357,7 +357,8 @@ fn conflicts_form(me: &Me, a: &Asking) -> String {
             format!(r#"<label><input type="radio" name="k{i}" value="{v}"{}> {label}</label><br>"#, if v == "b" { " checked" } else { "" })
         };
         if c.in_backup {
-            let (p, o) = (esc(&c.path), esc(&c.other));
+            let (p, o) = c.labels();
+            let (p, o) = (esc(&p), esc(&o));
             write!(
                 h,
                 r#"<tr><td>{p}<br><span class="muted">and {o}: both in the backup, one name on this disk</span></td><td>{this}</td><td>{o}: {other}</td><td>{}{}{}</td></tr>"#,

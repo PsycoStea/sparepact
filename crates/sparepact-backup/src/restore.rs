@@ -120,6 +120,24 @@ pub struct Conflict {
     pub both_name: String,
 }
 
+impl Conflict {
+    /// The two files' names for a question: `(path, other)`, each marked
+    /// with its Unicode form when they'd look the same on screen (`café`
+    /// with é as one character, or as e plus an accent).
+    pub fn labels(&self) -> (String, String) {
+        use unicode_normalization::{UnicodeNormalization, is_nfc};
+        let looks_same = self.in_backup && self.path != self.other && self.path.nfc().eq(self.other.nfc());
+        if !looks_same {
+            return (self.path.clone(), self.other.clone());
+        }
+        let form = |s: &str| {
+            let how = if is_nfc(s) { "NFC: accented letters as one character" } else { "NFD: accented letters as a letter plus an accent" };
+            format!("{s} ({how})")
+        };
+        (form(&self.path), form(&self.other))
+    }
+}
+
 /// The answer to a [`Conflict`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Keep {

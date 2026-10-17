@@ -78,12 +78,13 @@ fn describe(out: &mut impl Write, i: usize, n: usize, c: &Conflict, like: usize)
     let both_as = format!("{:?}", c.both_name);
     writeln!(out)?;
     if c.in_backup {
-        writeln!(out, "[{}/{n}] {} and {} are both in the backup, and are one name on this disk:", i + 1, c.other, c.path)?;
-        writeln!(out, "    {}:  {}, {}{}", c.other, size(c.other_size), when(c.other_modified), other_newer(c.other_modified, c.modified))?;
-        writeln!(out, "    {}:  {}, {}{}", c.path, size(c.size), when(Some(c.modified)), newer(c.modified, c.other_modified))?;
-        writeln!(out, "  f  keep {}", c.other)?;
-        writeln!(out, "  s  keep {}", c.path)?;
-        writeln!(out, "  b  keep both: {} is restored as {both_as}", c.path)?;
+        let (this, other) = c.labels();
+        writeln!(out, "[{}/{n}] {other} and {this} are both in the backup, and are one name on this disk:", i + 1)?;
+        writeln!(out, "    {other}:  {}, {}{}", size(c.other_size), when(c.other_modified), other_newer(c.other_modified, c.modified))?;
+        writeln!(out, "    {this}:  {}, {}{}", size(c.size), when(Some(c.modified)), newer(c.modified, c.other_modified))?;
+        writeln!(out, "  f  keep {other}")?;
+        writeln!(out, "  s  keep {this}")?;
+        writeln!(out, "  b  keep both: {this} is restored as {both_as}")?;
     } else {
         writeln!(out, "[{}/{n}] {}: a different file of that name is already there, {}", i + 1, c.path, c.other)?;
         writeln!(out, "    from the backup:  {}, {}{}", size(c.size), when(Some(c.modified)), newer(c.modified, c.other_modified))?;
@@ -153,6 +154,17 @@ mod tests {
         let (k, out) = answers(&cs, "K\nb\nS\n");
         assert_eq!(k, [Keep::Other, Keep::Both, Keep::Other, Keep::Other, Keep::This]);
         assert_eq!(out.matches("> ").count(), 3, "{out}");
+    }
+
+    #[test]
+    fn names_that_look_the_same_say_their_form() {
+        let mut x = c("docs/caf\u{e9}.txt", true);
+        x.other = "docs/cafe\u{301}.txt".into();
+        let (_, out) = answers(&[x], "b\n");
+        assert!(out.contains("docs/cafe\u{301}.txt (NFD: accented letters as a letter plus an accent) and docs/caf\u{e9}.txt (NFC: accented letters as one character)"), "{out}");
+        // Names that differ on screen stay as they are.
+        let (_, out) = answers(&[c("docs/file.txt", true)], "b\n");
+        assert!(out.contains("docs/File.txt and docs/file.txt are both"), "{out}");
     }
 
     #[test]
