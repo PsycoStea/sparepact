@@ -24,7 +24,7 @@
 use std::{
     collections::BTreeMap,
     fs,
-    io::Write,
+    io::{Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
         LazyLock, Mutex, OnceLock,
@@ -80,6 +80,12 @@ fn check_every_secs() -> i64 {
 /// the undo.
 pub fn lab_break(stage: &str) -> bool {
     std::env::var("SPAREPACT_LAB_BREAK").is_ok_and(|v| v == format!("{VERSION}:{stage}"))
+}
+
+/// Lab only: `SPAREPACT_LAB_CUT_DOWNLOAD=<bytes>` stops each update download
+/// try after that many bytes, to exercise resuming through the real path.
+fn lab_cut_download() -> Option<u64> {
+    std::env::var("SPAREPACT_LAB_CUT_DOWNLOAD").ok().and_then(|v| v.parse().ok()).filter(|&n| n > 0)
 }
 /// Largest download accepted (the agent is ~35 MB).
 const MAX_SIZE: u64 = 200 << 20;
@@ -230,6 +236,9 @@ pub struct Status {
     pub latest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// After a failed check: when the next one is due.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_at: Option<i64>,
     /// The coordinator's minimum version, as of the last check-in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_version: Option<String>,
@@ -328,7 +337,8 @@ pub fn describe(dir: &Path, cfg: &Mode, base: &str, now: i64) -> Vec<String> {
         out.push(format!("! this version is older than the network's minimum ({m}): please update"));
     }
     if let Some(e) = &s.error {
-        out.push(format!("! couldn't check for updates: {e}"));
+        let when = s.retry_at.map(|t| format!(" · trying again {}", later(t - now))).unwrap_or_default();
+        out.push(format!("! couldn't check for updates: {e}{when}"));
     }
     if let Some(d) = &s.last
         && d.to == VERSION
@@ -726,48 +736,189 @@ pub async fn fetch_manifest(base: &str, keys: &[&str]) -> Result<Option<Manifest
     verify_manifest(&json, &String::from_utf8_lossy(&sig), keys).map(Some)
 }
 
-/// Streams `entry` into `dest`, stopping at its size.
+/// An update that arrived whole but isn't the release the manifest names
+/// (fingerprint, `--version`, size): checked again at the daily check, not
+/// hourly, so a bad release isn't fetched over and over.
+#[derive(Debug)]
+struct BadDownload(String);
+
+impl std::fmt::Display for BadDownload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for BadDownload {}
+
+fn is_bad_download(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.is::<BadDownload>())
+}
+
+/// Waits between the tries of one download, each continuing where the last
+/// stopped (3 tries).
+const DOWNLOAD_WAITS: [Duration; 2] = [Duration::from_secs(10), Duration::from_secs(60)];
+
+/// For release files: no limit on the whole download (a slow link
+/// finishes), but one that stalls is given up.
+fn download_client() -> reqwest::Client {
+    crate::coord::Coordinator::install_tls();
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(30))
+        .read_timeout(Duration::from_secs(60))
+        .build()
+        .unwrap_or_default()
+}
+
+fn mb(n: u64) -> String {
+    format!("{:.1}", n as f64 / 1e6)
+}
+
+/// `Content-Range: bytes <first>-<last>/<total>`.
+fn content_range(v: &str) -> Option<(u64, u64, u64)> {
+    let (range, total) = v.strip_prefix("bytes ")?.split_once('/')?;
+    let (first, last) = range.split_once('-')?;
+    Some((first.parse().ok()?, last.parse().ok()?, total.parse().ok()?))
+}
+
+/// Fetches `entry` into `dest`, continuing what earlier tries (or an
+/// earlier check) left there. A partial file is kept when a try fails, so
+/// the next one asks only for the rest.
 async fn download(base: &str, entry: &FileEntry, dest: &Path) -> Result<()> {
     if entry.size > MAX_SIZE {
-        bail!("the update is too large ({} bytes)", entry.size);
+        return Err(BadDownload(format!("the update is too large ({} bytes)", entry.size)).into());
     }
     let url = format!("{}/download/{}", base.trim_end_matches('/'), entry.name);
-    let mut r = http().get(&url).send().await.with_context(|| format!("downloading {url}"))?;
-    if !r.status().is_success() {
-        bail!("{url}: HTTP {}", r.status().as_u16());
+    fetch_resuming(&download_client(), &url, entry.size, dest, &DOWNLOAD_WAITS).await
+}
+
+async fn fetch_resuming(client: &reqwest::Client, url: &str, size: u64, dest: &Path, waits: &[Duration]) -> Result<()> {
+    let mut tries = 0;
+    loop {
+        match fetch_once(client, url, size, dest).await {
+            Ok(()) => return Ok(()),
+            Err(e) if tries < waits.len() => {
+                warn!("update download (try {} of {}): {e:#}", tries + 1, waits.len() + 1);
+                tokio::time::sleep(waits[tries]).await;
+                tries += 1;
+            }
+            Err(e) => return Err(e),
+        }
     }
-    let mut f = fs::File::create(dest)?;
-    let mut n = 0u64;
-    while let Some(chunk) = r.chunk().await? {
+}
+
+/// One try: asks for the bytes `dest` doesn't have yet. A server that
+/// ignores the range (`200`, the coordinator itself) means starting over;
+/// a wrong range or a body longer than `size` empties the file, so the next
+/// try starts clean.
+async fn fetch_once(client: &reqwest::Client, url: &str, size: u64, dest: &Path) -> Result<()> {
+    let mut f = fs::OpenOptions::new().create(true).truncate(false).write(true).open(dest)?;
+    let mut have = f.metadata()?.len();
+    if have > size {
+        f.set_len(0)?;
+        have = 0;
+    }
+    if have == size {
+        return Ok(());
+    }
+    let mut req = client.get(url);
+    if have > 0 {
+        req = req.header(reqwest::header::RANGE, format!("bytes={have}-"));
+    }
+    let mut r = req.send().await.with_context(|| format!("downloading {url}"))?;
+    match r.status().as_u16() {
+        206 if have > 0 => {
+            let got = r.headers().get(reqwest::header::CONTENT_RANGE).and_then(|v| v.to_str().ok()).and_then(content_range);
+            if got != Some((have, size - 1, size)) {
+                f.set_len(0)?;
+                bail!("{url}: the server sent the wrong part of the file ({got:?}); starting over");
+            }
+        }
+        200 => {
+            f.set_len(0)?;
+            have = 0;
+        }
+        416 => {
+            f.set_len(0)?;
+            bail!("{url}: the server can't continue the download (HTTP 416); starting over");
+        }
+        s => bail!("{url}: HTTP {s}"),
+    }
+    f.seek(SeekFrom::Start(have))?;
+    let cut = lab_cut_download().map(|c| have + c);
+    let mut n = have;
+    let stopped = |n: u64| format!("the download stopped at {} of {} MB (continues from there next time)", mb(n), mb(size));
+    loop {
+        let chunk = match r.chunk().await {
+            Ok(Some(c)) => c,
+            Ok(None) => break,
+            Err(e) => {
+                f.sync_all()?;
+                return Err(e).context(stopped(n));
+            }
+        };
         n += chunk.len() as u64;
-        if n > entry.size {
+        if n > size {
+            f.set_len(0)?;
             bail!("the download is larger than the manifest says");
         }
         f.write_all(&chunk)?;
+        if cut.is_some_and(|c| n >= c) && n < size {
+            f.sync_all()?;
+            bail!("lab: {}", stopped(n));
+        }
     }
     f.sync_all()?;
+    if n < size {
+        bail!("{}", stopped(n));
+    }
     Ok(())
 }
 
-/// One check: records what's available and, in auto mode, stages it.
-pub async fn check(dir: &Path, base: &str, cfg: &Mode, now: i64) -> Option<Staged> {
-    let mode = effective_mode(cfg)?;
+/// Removes partial downloads of other versions left beside the binary.
+fn remove_other_partials(exe: &Path, keep: &Path) {
+    let Some(Ok(entries)) = exe.parent().map(fs::read_dir) else { return };
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(".sparepact-agent-") && name.contains(".download") && e.path() != keep {
+            let _ = fs::remove_file(e.path());
+        }
+    }
+}
+
+/// Seconds to the next check after one that `failed`: an hour after a
+/// failure (it continues a cut download), a day after a bad download (a bad
+/// release isn't fetched every hour) or a good check.
+fn next_check_secs(every: i64, failed: bool, bad: bool) -> i64 {
+    if failed && !bad { every.min(3600) } else { every }
+}
+
+/// One check: records what's available and, in auto mode, stages it. Also
+/// returns the seconds to the next check (`next_check_secs`).
+pub async fn check(dir: &Path, base: &str, cfg: &Mode, now: i64) -> (Option<Staged>, i64) {
+    let every = check_every_secs().max(1);
+    let Some(mode) = effective_mode(cfg) else { return (None, every) };
     let r = check_inner(dir, base, &mode).await;
+    let next = next_check_secs(every, r.is_err(), r.as_ref().err().is_some_and(is_bad_download));
     Status::change(dir, |s| {
         s.checked_at = Some(now);
         match &r {
             Ok((latest, _)) => {
                 s.latest = latest.clone();
                 s.error = None;
+                s.retry_at = None;
             }
-            Err(e) => s.error = Some(format!("{e:#}")),
+            Err(e) => {
+                s.error = Some(format!("{e:#}"));
+                s.retry_at = Some(now + next);
+            }
         }
     });
     match r {
-        Ok((_, staged)) => staged,
+        Ok((_, staged)) => (staged, next),
         Err(e) => {
             warn!("update check: {e:#}");
-            None
+            (None, next)
         }
     }
 }
@@ -787,17 +938,16 @@ async fn check_inner(dir: &Path, base: &str, mode: &Mode) -> Result<(Option<Stri
     };
     let exe = exe().context("can't tell where this program is")?;
     let path = staging_path(&exe, &m.version);
-    info!(version = %m.version, size = entry.size, "downloading the new version");
-    let staged = async {
-        download(base, &entry, &path).await?;
-        check_staged(&path, &entry, &m.version)?;
-        anyhow::Ok(Staged { path: path.clone(), version: m.version.clone() })
-    }
-    .await;
-    if staged.is_err() {
+    remove_other_partials(&exe, &path);
+    let have = fs::metadata(&path).map_or(0, |md| md.len());
+    info!(version = %m.version, size = entry.size, have, "downloading the new version");
+    // A cut download keeps its file for the next try; a bad one doesn't.
+    download(base, &entry, &path).await?;
+    if let Err(e) = check_staged(&path, &entry, &m.version) {
         let _ = fs::remove_file(&path);
+        return Err(BadDownload(format!("{e:#}")).into());
     }
-    Ok((Some(m.version), Some(staged?)))
+    Ok((Some(m.version.clone()), Some(Staged { path, version: m.version })))
 }
 
 /// Swaps in a staged version (the work is stopped) and restarts into it.
@@ -961,8 +1111,9 @@ pub async fn run_loop(dir: PathBuf, tx: tokio::sync::mpsc::Sender<crate::service
             next = tokio::time::Instant::now() + Duration::from_secs(every.min(900));
             continue;
         }
-        next = tokio::time::Instant::now() + Duration::from_secs(every);
-        if let Some(staged) = check(&dir, &base, &state.config.updates, now_secs()).await {
+        let (staged, after) = check(&dir, &base, &state.config.updates, now_secs()).await;
+        next = tokio::time::Instant::now() + Duration::from_secs(after.max(1) as u64);
+        if let Some(staged) = staged {
             if tx.send(crate::service::Request::Update(staged)).await.is_err() {
                 return;
             }
@@ -1262,6 +1413,205 @@ mod tests {
         let lines = describe(d.path(), &Mode::Auto, "https://c.example", 1060);
         assert!(
             lines[0].contains("99.0.0 is available: `docker pull psycostea/sparepact-agent:latest`, then recreate the container (same /data volume)"),
+            "{lines:?}"
+        );
+    }
+
+    // ------------------------------------------------------- downloads
+
+    /// How the test server answers one request.
+    #[derive(Clone, Copy)]
+    enum Reply {
+        /// Honours `Range`; sends at most this many body bytes, then hangs up.
+        Range(Option<usize>),
+        /// Ignores `Range`: the whole file, `200`.
+        Whole,
+        /// `206` starting at the wrong byte.
+        WrongRange,
+        /// `200` with one byte more than the file.
+        TooLong,
+    }
+
+    /// A one-file HTTP server on 127.0.0.1: request `i` gets `plan[i]`. Returns
+    /// the URL and each request's `Range` header.
+    fn serve(data: Vec<u8>, plan: Vec<Reply>) -> (String, std::sync::Arc<Mutex<Vec<Option<String>>>>) {
+        use std::io::{BufRead, BufReader};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/download/f", l.local_addr().unwrap());
+        let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        std::thread::spawn(move || {
+            for reply in plan {
+                let Ok((mut c, _)) = l.accept() else { return };
+                let mut range = None;
+                let mut r = BufReader::new(c.try_clone().unwrap());
+                loop {
+                    let mut line = String::new();
+                    if r.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("range: bytes=") {
+                        range = Some(v.trim().trim_end_matches('-').to_string());
+                    }
+                }
+                seen2.lock().unwrap().push(range.clone());
+                let from: usize = range.as_deref().map_or(0, |v| v.parse().unwrap());
+                let total = data.len();
+                let (head, body): (String, Vec<u8>) = match reply {
+                    Reply::Range(cut) if from > 0 => {
+                        let body = &data[from..];
+                        let head = format!(
+                            "HTTP/1.1 206 Partial Content\r\ncontent-length: {}\r\ncontent-range: bytes {from}-{}/{total}\r\n",
+                            body.len(),
+                            total - 1
+                        );
+                        (head, body[..cut.unwrap_or(body.len()).min(body.len())].to_vec())
+                    }
+                    Reply::Range(cut) => (format!("HTTP/1.1 200 OK\r\ncontent-length: {total}\r\n"), data[..cut.unwrap_or(total).min(total)].to_vec()),
+                    Reply::Whole => (format!("HTTP/1.1 200 OK\r\ncontent-length: {total}\r\n"), data.clone()),
+                    Reply::WrongRange => (
+                        format!("HTTP/1.1 206 Partial Content\r\ncontent-length: {total}\r\ncontent-range: bytes 0-{}/{total}\r\n", total - 1),
+                        data.clone(),
+                    ),
+                    Reply::TooLong => {
+                        let mut b = data.clone();
+                        b.push(0);
+                        (format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n", b.len()), b)
+                    }
+                };
+                let _ = c.write_all(format!("{head}connection: close\r\n\r\n").as_bytes());
+                let _ = c.write_all(&body);
+                let _ = c.flush();
+            }
+        });
+        (url, seen)
+    }
+
+    fn test_data() -> Vec<u8> {
+        (0..300_000u32).map(|i| (i * 7 % 251) as u8).collect()
+    }
+
+    const NO_WAIT: [Duration; 2] = [Duration::ZERO, Duration::ZERO];
+
+    #[tokio::test]
+    async fn a_cut_download_continues_where_it_stopped() {
+        let data = test_data();
+        let (url, seen) = serve(data.clone(), vec![Reply::Range(Some(100_000)), Reply::Range(Some(50_000)), Reply::Range(None)]);
+        let d = tempfile::tempdir().unwrap();
+        let dest = d.path().join("f");
+        fetch_resuming(&download_client(), &url, data.len() as u64, &dest, &NO_WAIT).await.unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), data);
+        assert_eq!(*seen.lock().unwrap(), vec![None, Some("100000".into()), Some("150000".into())]);
+    }
+
+    #[tokio::test]
+    async fn a_cut_download_is_kept_for_the_next_check() {
+        let data = test_data();
+        let (url, _) = serve(data.clone(), vec![Reply::Range(Some(70_000))]);
+        let d = tempfile::tempdir().unwrap();
+        let dest = d.path().join("f");
+        let e = fetch_resuming(&download_client(), &url, data.len() as u64, &dest, &[]).await.unwrap_err();
+        assert!(format!("{e:#}").contains("the download stopped at 0.1 of 0.3 MB (continues from there next time)"), "{e:#}");
+        assert!(!is_bad_download(&e));
+        assert_eq!(fs::read(&dest).unwrap(), data[..70_000]);
+        // The next check (another process, say) continues it.
+        let (url, seen) = serve(data.clone(), vec![Reply::Range(None)]);
+        fetch_resuming(&download_client(), &url, data.len() as u64, &dest, &[]).await.unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), data);
+        assert_eq!(*seen.lock().unwrap(), vec![Some("70000".into())]);
+    }
+
+    #[tokio::test]
+    async fn a_server_that_ignores_the_range_starts_over() {
+        let data = test_data();
+        let d = tempfile::tempdir().unwrap();
+        let dest = d.path().join("f");
+        fs::write(&dest, &data[..1000]).unwrap();
+        let (url, seen) = serve(data.clone(), vec![Reply::Whole]);
+        fetch_resuming(&download_client(), &url, data.len() as u64, &dest, &[]).await.unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), data);
+        assert_eq!(*seen.lock().unwrap(), vec![Some("1000".into())]);
+    }
+
+    #[tokio::test]
+    async fn a_wrong_range_or_a_long_body_empties_the_file() {
+        let data = test_data();
+        let d = tempfile::tempdir().unwrap();
+        let dest = d.path().join("f");
+        fs::write(&dest, &data[..1000]).unwrap();
+        let (url, _) = serve(data.clone(), vec![Reply::WrongRange, Reply::TooLong, Reply::Range(None)]);
+        let e = fetch_resuming(&download_client(), &url, data.len() as u64, &dest, &[]).await.unwrap_err();
+        assert!(format!("{e:#}").contains("wrong part of the file"), "{e:#}");
+        assert_eq!(fs::metadata(&dest).unwrap().len(), 0);
+        let e = fetch_resuming(&download_client(), &url, data.len() as u64, &dest, &[]).await.unwrap_err();
+        assert!(format!("{e:#}").contains("larger than the manifest"), "{e:#}");
+        assert_eq!(fs::metadata(&dest).unwrap().len(), 0);
+        fetch_resuming(&download_client(), &url, data.len() as u64, &dest, &[]).await.unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), data);
+    }
+
+    #[tokio::test]
+    async fn a_whole_file_already_there_fetches_nothing() {
+        let data = test_data();
+        let d = tempfile::tempdir().unwrap();
+        let dest = d.path().join("f");
+        fs::write(&dest, &data).unwrap();
+        // Nothing listens here: a request would fail.
+        fetch_resuming(&download_client(), "http://127.0.0.1:9/download/f", data.len() as u64, &dest, &[]).await.unwrap();
+        // A longer file is emptied first.
+        fs::write(&dest, [&data[..], &[1, 2, 3]].concat()).unwrap();
+        let (url, seen) = serve(data.clone(), vec![Reply::Range(None)]);
+        fetch_resuming(&download_client(), &url, data.len() as u64, &dest, &[]).await.unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), data);
+        assert_eq!(*seen.lock().unwrap(), vec![None]);
+    }
+
+    #[test]
+    fn content_ranges() {
+        assert_eq!(content_range("bytes 1000-1999/24900480"), Some((1000, 1999, 24900480)));
+        for bad in ["", "bytes */100", "bytes 1-2", "items 1-2/3", "bytes a-2/3"] {
+            assert_eq!(content_range(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_failed_check_is_retried_in_an_hour_but_a_bad_download_waits_a_day() {
+        assert_eq!(next_check_secs(86400, false, false), 86400);
+        assert_eq!(next_check_secs(86400, true, false), 3600);
+        assert_eq!(next_check_secs(86400, true, true), 86400);
+        // Lab: checking more often than hourly stays as it is.
+        assert_eq!(next_check_secs(60, true, false), 60);
+        let e: anyhow::Error = BadDownload("the download doesn't match".into()).into();
+        assert!(is_bad_download(&e.context("checking")));
+        assert!(!is_bad_download(&anyhow::anyhow!("HTTP 502")));
+    }
+
+    #[test]
+    fn other_versions_partials_are_removed() {
+        let d = tempfile::tempdir().unwrap();
+        let exe = d.path().join("sparepact-agent");
+        let keep = staging_path(&exe, "1.2.3");
+        for f in [".sparepact-agent-1.2.2.download", ".sparepact-agent-1.2.1.download.exe", "sparepact-agent", "sparepact-agent.prev", "other.download"] {
+            fs::write(d.path().join(f), b"x").unwrap();
+        }
+        fs::write(&keep, b"partial").unwrap();
+        remove_other_partials(&exe, &keep);
+        let mut left: Vec<_> = fs::read_dir(d.path()).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        left.sort();
+        assert_eq!(left, [".sparepact-agent-1.2.3.download", "other.download", "sparepact-agent", "sparepact-agent.prev"]);
+    }
+
+    #[test]
+    fn a_failed_check_says_when_it_tries_again() {
+        let d = tempfile::tempdir().unwrap();
+        Status::change(d.path(), |s| {
+            s.checked_at = Some(1000);
+            s.error = Some("the download stopped at 12.3 of 24.9 MB (continues from there next time)".into());
+            s.retry_at = Some(1000 + 3600);
+        });
+        let lines = describe(d.path(), &Mode::Auto, "https://c.example", 1060);
+        assert!(
+            lines.iter().any(|l| l == "! couldn't check for updates: the download stopped at 12.3 of 24.9 MB (continues from there next time) · trying again in 59 min"),
             "{lines:?}"
         );
     }
