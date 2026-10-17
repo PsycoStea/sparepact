@@ -426,11 +426,11 @@ impl Restorer<'_> {
                     (Keep::Both, _) => {}
                     (Keep::This, false) => replace[i] = true,
                     (Keep::Other, false) => skip[i] = Some("the one already in the folder".into()),
-                    (Keep::Other, true) => skip[i] = Some(format!("{} from the backup", c.other)),
+                    (Keep::Other, true) => skip[i] = Some(format!("{} from the backup", c.labels().1)),
                     (Keep::This, true) => {
                         let other = c.other.rsplit('/').next().unwrap_or(&c.other);
                         if let Some(j) = rest.iter().position(|o| o.kind == Kind::File && o.name == other) {
-                            skip[j] = Some(format!("{} from the backup", c.path));
+                            skip[j] = Some(format!("{} from the backup", c.labels().0));
                         }
                     }
                 }
@@ -770,13 +770,32 @@ fn make(path: &Path, e: &Entry, merge: bool) -> io::Result<()> {
 /// Sets the modified time and, on Unix, the permissions. Permissions are set
 /// even when the time can't be.
 fn set_metadata(path: &Path, e: &Entry) -> io::Result<()> {
-    let time = modified(e).and_then(|t| set_modified(path, e.kind, t));
+    let time = modified(e).and_then(|t| {
+        set_modified(path, e.kind, t)?;
+        held(path, t)
+    });
     #[cfg(unix)]
     if let Some(mode) = e.mode {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
     }
     time
+}
+
+/// A disk can store a date it can't hold as another one without an error
+/// (APFS stores dates before 1677-09-21 as that day): read it back. Two
+/// seconds of slack for FAT's two-second steps.
+fn held(path: &Path, t: SystemTime) -> io::Result<()> {
+    let got = fs::metadata(path)?.modified()?;
+    let off = got.duration_since(t).unwrap_or_else(|e| e.duration());
+    if off > Duration::from_secs(2) {
+        return Err(io::Error::other(format!(
+            "this disk can't hold its date, {}; it shows {}",
+            utc(unix_secs(t)),
+            utc(unix_secs(got))
+        )));
+    }
+    Ok(())
 }
 
 /// The entry's modified time, if this OS can hold it (Windows can't go
@@ -918,6 +937,19 @@ mod tests {
         assert!(dsp.open.is_empty());
         assert_eq!(fs::read(d.path().join("f7")).unwrap(), [7; 4]);
         assert_eq!(fs::read(d.path().join(format!("f{}", n - 1))).unwrap(), [((n - 1) % 256) as u8; 4]);
+    }
+
+    #[test]
+    fn a_date_the_disk_stored_as_another_is_reported() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("f");
+        File::create(&p).unwrap();
+        let t = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        set_modified(&p, Kind::File, t).unwrap();
+        held(&p, t).unwrap();
+        held(&p, t + Duration::from_secs(1)).unwrap();
+        let err = held(&p, t - Duration::from_secs(400 * 365 * 86_400)).unwrap_err().to_string();
+        assert!(err.starts_with("this disk can't hold its date, 1624-") && err.ends_with("it shows 2023-11-14 22:13 UTC"), "{err}");
     }
 
     #[test]
