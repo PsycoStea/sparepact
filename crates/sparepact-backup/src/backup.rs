@@ -130,6 +130,8 @@ pub struct BackupStats {
     pub dirs: u64,
     pub bytes: u64,
     pub skipped: usize,
+    /// Of `skipped`: files whose content is only in a cloud service.
+    pub online_only: usize,
     /// Same size and modified time as the parent snapshot: not read at all.
     pub unchanged: u64,
     /// Content already stored (parent snapshot or earlier in this run).
@@ -398,6 +400,7 @@ impl Walker<'_> {
                 // skip and say so). Unchanged since the last backup, it was
                 // kept above without being read.
                 if online_only(&meta) {
+                    self.stats.online_only += 1;
                     self.skipped.push(format!(
                         "{child_rel}: online-only (its content is in OneDrive, iCloud or another cloud service, not on this computer); keep it on this device to back it up"
                     ));

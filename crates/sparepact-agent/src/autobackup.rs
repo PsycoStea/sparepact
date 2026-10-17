@@ -85,6 +85,9 @@ pub struct FolderStatus {
     pub files: u64,
     pub bytes: u64,
     pub skipped: usize,
+    /// Of `skipped`: online-only files, left in the cloud.
+    #[serde(default)]
+    pub online_only: usize,
     pub excluded: u64,
     /// Last time a stale or failing warning was logged.
     #[serde(default)]
@@ -214,6 +217,7 @@ pub fn record(st: &mut FolderStatus, outcome: &Result<RunResult>, t: i64, interv
             st.files = r.stats.files;
             st.bytes = r.stats.bytes;
             st.skipped = r.stats.skipped;
+            st.online_only = r.stats.online_only;
             st.excluded = r.stats.excluded;
         }
         Err(e) => {
@@ -446,8 +450,11 @@ pub fn describe(state: &State, t: i64) -> Vec<String> {
         );
         if st.last_ok.is_some() {
             line.push_str(&format!(", {} files ({:.1} GB)", st.files, st.bytes as f64 / 1e9));
-            if st.skipped > 0 {
-                line.push_str(&format!(", {} could not be read", st.skipped));
+            if st.online_only > 0 {
+                line.push_str(&format!(", {} online-only left in the cloud", st.online_only));
+            }
+            if st.skipped > st.online_only {
+                line.push_str(&format!(", {} could not be read", st.skipped - st.online_only));
             }
         }
         if let Some(n) = st.next_run {

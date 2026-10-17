@@ -129,7 +129,7 @@ fn main() -> Result<()> {
             } else {
                 println!("no changes since snapshot {} of {} (checked in {secs:.2}s)", r.id, h.source);
             }
-            println!("  {} files ({:.1} MB), {} folders, {} skipped", s.files, mb(s.bytes), s.dirs, s.skipped);
+            println!("  {} files ({:.1} MB), {} folders, {} skipped ({} online-only)", s.files, mb(s.bytes), s.dirs, s.skipped, s.online_only);
             println!(
                 "  {} unchanged, {} deduplicated, {} packed ({:.1} MB into {} new data block(s))",
                 s.unchanged,

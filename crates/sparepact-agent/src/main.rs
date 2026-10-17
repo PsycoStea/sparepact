@@ -550,11 +550,12 @@ async fn real_main() -> Result<()> {
                     println!("{}: no changes since snapshot {} (checked in {secs:.1}s)", path.display(), r.snapshot.id);
                 }
                 println!(
-                    "  {} files ({:.1} MB), {} folders, {} skipped, {} left out by skip patterns | {} unchanged, {} deduplicated, {} packed ({:.1} MB){}",
+                    "  {} files ({:.1} MB), {} folders, {} skipped{}, {} left out by skip patterns | {} unchanged, {} deduplicated, {} packed ({:.1} MB){}",
                     s.files,
                     mb(s.bytes),
                     s.dirs,
                     s.skipped,
+                    if s.online_only > 0 { format!(" ({} online-only)", s.online_only) } else { String::new() },
                     s.excluded,
                     s.unchanged,
                     s.deduplicated,
