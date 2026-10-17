@@ -264,10 +264,29 @@ const HOLDER_MEMORY: Duration = Duration::from_secs(600);
 
 #[derive(Clone, Copy, Debug, Default)]
 struct Holder {
-    /// kbps of its last finished piece for us, and when.
-    kbps: Option<(f64, Instant)>,
+    /// Bytes and busy milliseconds it delivered to us since the instant,
+    /// for its speed. Summed: one piece's busy time is only its share of
+    /// a stretch shared with others (`Transfer::busy_ms`).
+    delivered: Option<(u64, u64, Instant)>,
     /// Its last failed or late piece.
     trouble: Option<Instant>,
+}
+
+impl Holder {
+    fn add(&mut self, t: &Transfer, now: Instant) {
+        let ms = if t.busy_ms > 0 { t.busy_ms } else { t.ms };
+        self.delivered = Some(match self.delivered {
+            Some((b, m, since)) if now.duration_since(since) < HOLDER_MEMORY => (b + t.bytes, m + ms, since),
+            _ => (t.bytes, ms, now),
+        });
+    }
+
+    /// Its speed for us lately: bytes × 8 ÷ busy ms, as `Agg::mbps` and the
+    /// coordinator's figures (kbps).
+    fn kbps(&self, now: Instant) -> Option<f64> {
+        let (b, m, since) = self.delivered?;
+        (now.duration_since(since) < HOLDER_MEMORY && m > 0).then(|| b as f64 * 8.0 / m as f64)
+    }
 }
 
 /// A block's piece as `fetch_order` sees it.
@@ -894,7 +913,8 @@ impl Inner {
     /// What this store knows about each holder of a block's pieces, for
     /// `fetch_order`: its speed for us lately, else the coordinator's hint.
     fn choices(&self, pieces: &[PieceLocation], me: Option<&str>) -> Vec<Choice> {
-        let fresh = |t: &Instant| t.elapsed() < HOLDER_MEMORY;
+        let now = Instant::now();
+        let fresh = |t: &Instant| now.duration_since(*t) < HOLDER_MEMORY;
         let holders = self.holders.lock().unwrap();
         pieces
             .iter()
@@ -904,7 +924,7 @@ impl Inner {
                     index: p.index,
                     device: p.device_id.clone(),
                     local: Some(p.device_id.as_str()) == me,
-                    kbps: h.kbps.filter(|(_, t)| fresh(t)).map(|(k, _)| k).or(p.speed_kbps.map(f64::from)),
+                    kbps: h.kbps(now).or(p.speed_kbps.map(f64::from)),
                     trouble: h.trouble.is_some_and(|t| fresh(&t)),
                 }
             })
@@ -925,19 +945,15 @@ impl Inner {
         me: Option<&str>,
         gone: &Mutex<BTreeSet<String>>,
     ) -> Result<u64> {
-        let len = if Some(p.device_id.as_str()) == me {
-            self.copy_local(block_id, p.index, dest).await?
+        let (len, transfer) = if Some(p.device_id.as_str()) == me {
+            (self.copy_local(block_id, p.index, dest).await?, None)
         } else {
             let conn = self
                 .connection_noting(&p.device_id, &p.dial, Some((gone, "for this block")))
                 .await
                 .map_err(|e| anyhow!("piece {}: {e:#}", p.index))?;
             let t = fetch_piece(&conn, block_id, p.index, p.fetch_ticket.as_ref(), dest, self.lane).await?;
-            self.stats.lock().unwrap().speeds.add(&t);
-            let ms = if t.busy_ms > 0 { t.busy_ms } else { t.ms };
-            let kbps = t.bytes as f64 * 8.0 / ms.max(1) as f64;
-            self.holders.lock().unwrap().entry(p.device_id.clone()).or_default().kbps = Some((kbps, Instant::now()));
-            t.bytes
+            (t.bytes, Some(t))
         };
         let check = dest.to_path_buf();
         let footer = tokio::task::spawn_blocking(move || verify_piece(&mut File::open(check)?))
@@ -948,6 +964,10 @@ impl Inner {
             || footer.index != p.index
         {
             bail!("piece {}: doesn't match the recorded fingerprint", p.index);
+        }
+        if let Some(t) = transfer {
+            self.stats.lock().unwrap().speeds.add(&t);
+            self.holders.lock().unwrap().entry(p.device_id.clone()).or_default().add(&t, Instant::now());
         }
         Ok(len)
     }
@@ -1338,6 +1358,33 @@ mod tests {
         let order = fetch_order(&block(&devs, &kbps));
         assert!(!order[..10].contains(&3), "{order:?}");
         assert_eq!(order[9], 10);
+    }
+
+    #[test]
+    fn a_holders_speed_sums_its_pieces_busy_time() {
+        let t = |bytes, ms, busy_ms| Transfer {
+            device: "d".into(),
+            dir: Dir::Down,
+            bytes,
+            ms,
+            relayed: false,
+            concurrent: 3,
+            busy_ms,
+            limited: false,
+        };
+        let now = Instant::now();
+        let mut h = Holder::default();
+        // Three 1 MB pieces at once, done at 5.0, 5.1 and 5.2 s: each one's
+        // busy time is its share of the stretch (5000, 100, 100 ms).
+        for (ms, busy) in [(5000, 5000), (5100, 100), (5200, 100)] {
+            h.add(&t(1_000_000, ms, busy), now);
+        }
+        assert_eq!(h.kbps(now).map(f64::round), Some(4615.0), "3 MB in 5.2 s, not 1 MB in 100 ms");
+        // Forgotten after HOLDER_MEMORY, and started afresh.
+        let later = now + HOLDER_MEMORY;
+        assert_eq!(h.kbps(later), None);
+        h.add(&t(1_000_000, 1000, 1000), later);
+        assert_eq!(h.kbps(later), Some(8000.0));
     }
 
     #[test]
