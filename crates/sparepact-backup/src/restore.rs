@@ -575,19 +575,46 @@ impl Restorer<'_> {
                 }
                 (None, Some(t)) => {
                     self.stats.verified += 1;
-                    match fs::rename(&path, &t) {
+                    match replace_with(&path, &t) {
                         Ok(()) => self.stats.choices.push(format!("{}: replaced with the backup's, as you chose", t.display())),
-                        Err(err) => self.stats.failed.push(format!(
-                            "{}: not replaced with the backup's: {err}; the backup's copy is {}",
-                            t.display(),
-                            path.display()
-                        )),
+                        Err(err) => {
+                            let hint = if cfg!(windows) && err.kind() == io::ErrorKind::PermissionDenied {
+                                " (is it open in another program?)"
+                            } else {
+                                ""
+                            };
+                            self.stats.failed.push(format!(
+                                "{}: not replaced with the backup's: {err}{hint}; the backup's copy is {}",
+                                t.display(),
+                                path.display()
+                            ))
+                        }
                     }
                 }
             }
         }
         Ok(())
     }
+}
+
+/// Renames the verified copy `from` over `to`. Windows refuses to replace a
+/// read-only file, which Linux and macOS don't: the user chose to replace
+/// it, so the flag is cleared first, and put back if the rename still fails.
+fn replace_with(from: &Path, to: &Path) -> io::Result<()> {
+    let r = fs::rename(from, to);
+    #[cfg(windows)]
+    if r.is_err()
+        && let Ok(m) = fs::metadata(to)
+        && m.permissions().readonly()
+    {
+        let mut p = m.permissions();
+        p.set_readonly(false);
+        fs::set_permissions(to, p)?;
+        return fs::rename(from, to).inspect_err(|_| {
+            let _ = fs::set_permissions(to, m.permissions());
+        });
+    }
+    r
 }
 
 /// `snap/name`, a path in the snapshot.
