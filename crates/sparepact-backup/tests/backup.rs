@@ -974,3 +974,30 @@ fn windows_attributes_come_back() {
         fs::set_permissions(&p, perm).unwrap(); // so the temp folder can go
     }
 }
+
+/// A read-only file from the backup replacing a different one: the replace
+/// happens, then the file is read-only.
+#[cfg(windows)]
+#[test]
+fn a_read_only_file_from_the_backup_can_replace_one() {
+    let e = env();
+    write(&e.src, "w/ro.txt", b"the backup's");
+    let mut p = fs::metadata(e.src.join("w/ro.txt")).unwrap().permissions();
+    p.set_readonly(true);
+    fs::set_permissions(e.src.join("w/ro.txt"), p).unwrap();
+    let (_, h, _) = backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
+    write(&e.out, "w/ro.txt", b"mine, different");
+    let s = scan(&e.repo, &e.key, &h, &e.out, None).unwrap();
+    assert_eq!(s.conflicts.len(), 1);
+    let rs = restore_choosing(&e.repo, &e.key, &h, &e.out, None, &s, &[Keep::This]).unwrap();
+    assert!(rs.failed.is_empty() && rs.warnings.is_empty(), "{rs:?}");
+    let got = e.out.join("w/ro.txt");
+    assert_eq!(fs::read(&got).unwrap(), b"the backup's");
+    assert!(fs::metadata(&got).unwrap().permissions().readonly());
+    assert!(!e.out.join("w/ro (2).txt").exists());
+    for f in [got, e.src.join("w/ro.txt")] {
+        let mut p = fs::metadata(&f).unwrap().permissions();
+        p.set_readonly(false);
+        fs::set_permissions(&f, p).unwrap();
+    }
+}

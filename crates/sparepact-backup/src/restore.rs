@@ -342,6 +342,9 @@ fn run<S: BlockStore, I: SnapshotIndex>(
         if let Err(err) = set_metadata(path, e) {
             r.stats.warnings.push(format!("{}: couldn't restore folder timestamp/permissions: {err}", path.display()));
         }
+        if let Err(err) = set_attrs(path, e) {
+            r.stats.warnings.push(format!("{}: couldn't restore its attributes: {err}", path.display()));
+        }
     }
     Ok((r.stats, None))
 }
@@ -483,6 +486,13 @@ impl Restorer<'_> {
         out
     }
 
+    /// The entry's attributes on its final file; one that can't be set is a warning.
+    fn attrs_on(&mut self, path: &Path, e: &Entry) {
+        if let Err(err) = set_attrs(path, e) {
+            self.stats.warnings.push(format!("{}: couldn't restore its attributes: {err}", path.display()));
+        }
+    }
+
     fn unchanged(&mut self, e: &Entry) {
         self.stats.files += 1;
         self.stats.verified += 1;
@@ -588,7 +598,7 @@ impl Restorer<'_> {
             d.finish(&block)?;
             self.stats.block_decodes += 1;
         }
-        for Pending { path, entry: e, replace } in self.batch.drain(..) {
+        for Pending { path, entry: e, replace } in std::mem::take(&mut self.batch) {
             if let Err(err) = set_metadata(&path, &e) {
                 self.stats.warnings.push(format!("{}: couldn't restore its modified time/permissions: {err}", path.display()));
             }
@@ -600,7 +610,10 @@ impl Restorer<'_> {
                 Err(err) => Some(err.to_string()),
             };
             match (problem, replace) {
-                (None, None) => self.stats.verified += 1,
+                (None, None) => {
+                    self.stats.verified += 1;
+                    self.attrs_on(&path, &e);
+                }
                 (Some(p), None) => self.stats.failed.push(format!("{}: {p}", path.display())),
                 // The file there is only replaced by a verified copy.
                 (Some(p), Some(t)) => {
@@ -610,8 +623,12 @@ impl Restorer<'_> {
                 (None, Some(t)) => {
                     self.stats.verified += 1;
                     match replace_with(&path, &t) {
-                        Ok(()) => self.stats.choices.push(format!("{}: replaced with the backup's, as you chose", t.display())),
+                        Ok(()) => {
+                            self.stats.choices.push(format!("{}: replaced with the backup's, as you chose", t.display()));
+                            self.attrs_on(&t, &e);
+                        }
                         Err(err) => {
+                            self.attrs_on(&path, &e);
                             let hint = if cfg!(windows) && err.kind() == io::ErrorKind::PermissionDenied {
                                 " (is it open in another program?)"
                             } else {
@@ -767,9 +784,9 @@ fn make(path: &Path, e: &Entry, merge: bool) -> io::Result<()> {
     }
 }
 
-/// Sets the modified time, the permissions (Unix) and the attributes
-/// (Windows), each even when an earlier one can't be. Attributes come last:
-/// a read-only file can't have its time set.
+/// Sets the modified time and, on Unix, the permissions. Permissions are set
+/// even when the time can't be. Attributes are set separately
+/// ([`set_attrs`]), on the final file only.
 fn set_metadata(path: &Path, e: &Entry) -> io::Result<()> {
     let time = modified(e).and_then(|t| {
         set_modified(path, e.kind, t)?;
@@ -780,11 +797,12 @@ fn set_metadata(path: &Path, e: &Entry) -> io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
     }
-    let attrs = set_attrs(path, e);
-    time.and(attrs)
+    time
 }
 
-/// The Windows attributes from the backup. On Windows they're set as they
+/// The Windows attributes from the backup, set once the file is where it
+/// stays: after its time (a read-only file can't have its time set), after
+/// verification, after a replace. On Windows they're set as they
 /// were (other attributes, such as archive, left as they are); elsewhere a
 /// file that was read-only on Windows becomes read-only, and hidden and
 /// system have nothing to map to. A backup from Linux or macOS has none.
@@ -821,11 +839,15 @@ mod win {
     /// Sets read-only, hidden and system to `want`, keeping the others.
     pub(super) fn set_attributes(path: &Path, want: u32) -> io::Result<()> {
         // The `\\?\` form: these calls get no long-path help from std.
-        let full = std::path::absolute(path)?;
-        let mut wide: Vec<u16> = if full.as_os_str().encode_wide().take(4).eq(r"\\?\".encode_utf16()) {
-            full.as_os_str().encode_wide().collect()
+        let full: Vec<u16> = std::path::absolute(path)?.as_os_str().encode_wide().collect();
+        let starts = |p: &str| full.starts_with(&p.encode_utf16().collect::<Vec<_>>());
+        let mut wide: Vec<u16> = if starts(r"\\?\") {
+            full
+        } else if starts(r"\\") {
+            // A share, `\\server\share\...`: `\\?\UNC\server\share\...`.
+            r"\\?\UNC\".encode_utf16().chain(full[2..].iter().copied()).collect()
         } else {
-            r"\\?\".encode_utf16().chain(full.as_os_str().encode_wide()).collect()
+            r"\\?\".encode_utf16().chain(full).collect()
         };
         wide.push(0);
         // SAFETY: `wide` is a NUL-terminated UTF-16 path that outlives both calls.
@@ -1009,7 +1031,9 @@ mod tests {
         for (name, attrs, ro) in [("ro", Some(crate::tree::ATTR_READONLY | 0x2), true), ("hidden", Some(0x2 | 0x4), false), ("plain", None, false)] {
             let p = d.path().join(name);
             File::create(&p).unwrap();
-            set_metadata(&p, &Entry { attrs, ..entry(1_700_000_000) }).unwrap();
+            let e = Entry { attrs, ..entry(1_700_000_000) };
+            set_metadata(&p, &e).unwrap();
+            set_attrs(&p, &e).unwrap();
             assert_eq!(fs::metadata(&p).unwrap().permissions().readonly(), ro, "{name}");
         }
     }
