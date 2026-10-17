@@ -841,6 +841,13 @@ impl Write for Dispatcher<'_> {
                 };
                 file.seek(SeekFrom::Start(job.file_offset + (s - job.offset)))?;
                 file.write_all(&buf[(s - start) as usize..(e - start) as usize])?;
+                // Done with this range: close the file now. A buffer can hold
+                // thousands of small packed files, and macOS allows a process
+                // 256 open files by default. A file with another range here
+                // is opened again.
+                if job.end() <= end {
+                    self.open.remove(&job.file);
+                }
             }
             j += 1;
         }
@@ -869,6 +876,30 @@ mod tests {
             extents: Vec::new(),
             subtree: None,
         }
+    }
+
+    #[test]
+    fn small_files_are_closed_as_soon_as_they_are_written() {
+        let d = tempfile::tempdir().unwrap();
+        let n = 2_000;
+        let files: Vec<Pending> = (0..n)
+            .map(|i| {
+                let path = d.path().join(format!("f{i}"));
+                File::create(&path).unwrap();
+                Pending { path, entry: entry(0), replace: None }
+            })
+            .collect();
+        // Each file 4 bytes of one block; the last spans two writes.
+        let jobs = (0..n).map(|i| Job { offset: 4 * i as u64, len: 4, file: i, file_offset: 0 }).collect();
+        let mut dsp = Dispatcher { jobs, files: &files, pos: 0, first: 0, open: HashMap::new() };
+        let block: Vec<u8> = (0..4 * n).map(|i| (i / 4) as u8).collect();
+        dsp.write_all(&block[..4 * n - 2]).unwrap();
+        assert_eq!(dsp.open.len(), 1, "only the file still being written stays open");
+        dsp.write_all(&block[4 * n - 2..]).unwrap();
+        dsp.finish("b").unwrap();
+        assert!(dsp.open.is_empty());
+        assert_eq!(fs::read(d.path().join("f7")).unwrap(), [7; 4]);
+        assert_eq!(fs::read(d.path().join(format!("f{}", n - 1))).unwrap(), [((n - 1) % 256) as u8; 4]);
     }
 
     #[test]
