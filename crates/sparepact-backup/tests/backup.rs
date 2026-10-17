@@ -942,3 +942,35 @@ fn two_backup_files_never_replace_the_same_file() {
     assert_eq!(kept, ["content 4 of File", "content 5 of file"], "both backup files are there, the one there replaced");
     assert!(rs.choices.iter().any(|c| c.contains("kept both: another file of the backup replaces")), "{:#?}", rs.choices);
 }
+
+/// Windows attributes: read-only, hidden and system come back as they were.
+#[cfg(windows)]
+#[test]
+fn windows_attributes_come_back() {
+    use std::os::windows::fs::MetadataExt;
+    let e = env();
+    let attrs = |p: &Path| fs::metadata(p).unwrap().file_attributes() & 0x7;
+    let set = |p: &Path, a: u32| {
+        let ps: String = format!("$i = Get-Item -Force -LiteralPath '{}'; $i.Attributes = $i.Attributes -bor {a}", p.display());
+        assert!(std::process::Command::new("powershell").args(["-NoProfile", "-Command", &ps]).status().unwrap().success());
+    };
+    write(&e.src, "w/desktop.ini", b"[.ShellClassInfo]");
+    write(&e.src, "w/ro.txt", b"read only");
+    write(&e.src, "w/custom/in.txt", b"x");
+    set(&e.src.join("w/desktop.ini"), 0x2 | 0x4);
+    set(&e.src.join("w/ro.txt"), 0x1);
+    set(&e.src.join("w/custom"), 0x1); // a customised folder
+    let (_, h, _) = backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
+    let rs = restore(&e.repo, &e.key, &h, &e.out, Some("w")).unwrap();
+    assert!(rs.failed.is_empty() && rs.warnings.is_empty(), "{rs:?}");
+    let w = e.out.join("w");
+    assert_eq!((attrs(&w.join("desktop.ini")), attrs(&w.join("ro.txt")), attrs(&w.join("custom"))), (0x6, 0x1, 0x1));
+    assert_eq!(fs::read(w.join("ro.txt")).unwrap(), b"read only");
+    let t = |p: &Path| fs::metadata(p).unwrap().modified().unwrap();
+    assert_eq!(t(&w.join("ro.txt")), t(&e.src.join("w/ro.txt")), "the time is set before read-only");
+    for p in [w.join("ro.txt"), e.src.join("w/ro.txt")] {
+        let mut perm = fs::metadata(&p).unwrap().permissions();
+        perm.set_readonly(false);
+        fs::set_permissions(&p, perm).unwrap(); // so the temp folder can go
+    }
+}

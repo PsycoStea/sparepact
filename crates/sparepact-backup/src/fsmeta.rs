@@ -22,3 +22,15 @@ pub(crate) fn mode(meta: &Metadata) -> Option<u32> {
 pub(crate) fn mode(_: &Metadata) -> Option<u32> {
     None
 }
+
+/// The Windows attributes a backup keeps (read-only, hidden, system), if any is set.
+#[cfg(windows)]
+pub(crate) fn attrs(meta: &Metadata) -> Option<u32> {
+    use std::os::windows::fs::MetadataExt;
+    Some(meta.file_attributes() & crate::tree::ATTRS_KEPT).filter(|a| *a != 0)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn attrs(_: &Metadata) -> Option<u32> {
+    None
+}

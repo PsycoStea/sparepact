@@ -56,6 +56,11 @@ pub struct Entry {
     /// Unix permission bits, where the platform has them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<u32>,
+    /// Windows attributes kept: read-only, hidden, system ([`ATTR_READONLY`]
+    /// and the others), where the platform has them and any is set. Older
+    /// agents ignore the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attrs: Option<u32>,
     /// Files: size in bytes.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub size: u64,
@@ -69,6 +74,13 @@ pub struct Entry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subtree: Option<NodeRef>,
 }
+
+/// Windows' `FILE_ATTRIBUTE_READONLY`, `_HIDDEN` and `_SYSTEM`: the
+/// attributes a backup keeps.
+pub const ATTR_READONLY: u32 = 0x1;
+pub const ATTR_HIDDEN: u32 = 0x2;
+pub const ATTR_SYSTEM: u32 = 0x4;
+pub const ATTRS_KEPT: u32 = ATTR_READONLY | ATTR_HIDDEN | ATTR_SYSTEM;
 
 fn is_zero(n: &u64) -> bool {
     *n == 0

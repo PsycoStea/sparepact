@@ -25,7 +25,7 @@ use anyhow::{Context, Result, bail};
 use sparepact_core::{EncodeOptions, MasterKey, keys::random_bytes, suite::DEFAULT_BLOCK_LEN};
 
 use crate::{
-    fsmeta::{mode, mtime},
+    fsmeta::{attrs, mode, mtime},
     repo::SnapshotIndex,
     repo::{Repo, SnapshotRef, source_tag},
     store::{BlockKind, BlockSink, BlockStore},
@@ -368,6 +368,7 @@ impl Walker<'_> {
                 mtime_secs,
                 mtime_nanos,
                 mode: mode(&meta),
+                attrs: attrs(&meta),
                 size: 0,
                 hash: String::new(),
                 extents: Vec::new(),

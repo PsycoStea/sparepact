@@ -36,7 +36,7 @@ use crate::{
     names::{Clash, Folder, Placed, Rules, numbered},
     repo::{Repo, SnapshotIndex},
     store::{BlockStore, parse_block_id},
-    tree::{Entry, Kind, Node, NodeRef, SnapshotHeader, TreeReader},
+    tree::{ATTRS_KEPT, Entry, Kind, Node, NodeRef, SnapshotHeader, TreeReader},
 };
 
 const BATCH_FILES: usize = 2048;
@@ -767,8 +767,9 @@ fn make(path: &Path, e: &Entry, merge: bool) -> io::Result<()> {
     }
 }
 
-/// Sets the modified time and, on Unix, the permissions. Permissions are set
-/// even when the time can't be.
+/// Sets the modified time, the permissions (Unix) and the attributes
+/// (Windows), each even when an earlier one can't be. Attributes come last:
+/// a read-only file can't have its time set.
 fn set_metadata(path: &Path, e: &Entry) -> io::Result<()> {
     let time = modified(e).and_then(|t| {
         set_modified(path, e.kind, t)?;
@@ -779,7 +780,66 @@ fn set_metadata(path: &Path, e: &Entry) -> io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
     }
-    time
+    let attrs = set_attrs(path, e);
+    time.and(attrs)
+}
+
+/// The Windows attributes from the backup. On Windows they're set as they
+/// were (other attributes, such as archive, left as they are); elsewhere a
+/// file that was read-only on Windows becomes read-only, and hidden and
+/// system have nothing to map to. A backup from Linux or macOS has none.
+fn set_attrs(path: &Path, e: &Entry) -> io::Result<()> {
+    let Some(want) = e.attrs.map(|a| a & ATTRS_KEPT) else { return Ok(()) };
+    #[cfg(windows)]
+    {
+        win::set_attributes(path, want)
+    }
+    #[cfg(not(windows))]
+    {
+        // Unix permissions from a Unix backup already say it; a Windows
+        // backup has none. A folder read-only on Windows only marks a
+        // customised folder, so folders are left.
+        if want & crate::tree::ATTR_READONLY != 0 && e.mode.is_none() && e.kind == Kind::File {
+            let mut p = fs::metadata(path)?.permissions();
+            p.set_readonly(true);
+            fs::set_permissions(path, p)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+mod win {
+    use std::{io, os::windows::ffi::OsStrExt, path::Path};
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileAttributesW(name: *const u16) -> u32;
+        fn SetFileAttributesW(name: *const u16, attrs: u32) -> i32;
+    }
+
+    /// Sets read-only, hidden and system to `want`, keeping the others.
+    pub(super) fn set_attributes(path: &Path, want: u32) -> io::Result<()> {
+        // The `\\?\` form: these calls get no long-path help from std.
+        let full = std::path::absolute(path)?;
+        let mut wide: Vec<u16> = if full.as_os_str().encode_wide().take(4).eq(r"\\?\".encode_utf16()) {
+            full.as_os_str().encode_wide().collect()
+        } else {
+            r"\\?\".encode_utf16().chain(full.as_os_str().encode_wide()).collect()
+        };
+        wide.push(0);
+        // SAFETY: `wide` is a NUL-terminated UTF-16 path that outlives both calls.
+        let now = unsafe { GetFileAttributesW(wide.as_ptr()) };
+        if now == u32::MAX {
+            return Err(io::Error::last_os_error());
+        }
+        let new = (now & !super::ATTRS_KEPT) | want;
+        // SAFETY: as above.
+        if new != now && unsafe { SetFileAttributesW(wide.as_ptr(), new) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
 }
 
 /// A disk can store a date it can't hold as another one without an error
@@ -908,6 +968,7 @@ mod tests {
             mtime_secs,
             mtime_nanos: 5,
             mode: None,
+            attrs: None,
             size: 0,
             hash: String::new(),
             extents: Vec::new(),
@@ -937,6 +998,20 @@ mod tests {
         assert!(dsp.open.is_empty());
         assert_eq!(fs::read(d.path().join("f7")).unwrap(), [7; 4]);
         assert_eq!(fs::read(d.path().join(format!("f{}", n - 1))).unwrap(), [((n - 1) % 256) as u8; 4]);
+    }
+
+    /// A file read-only on Windows is read-only elsewhere too; hidden and
+    /// system have nothing to map to.
+    #[cfg(unix)]
+    #[test]
+    fn windows_read_only_becomes_read_only() {
+        let d = tempfile::tempdir().unwrap();
+        for (name, attrs, ro) in [("ro", Some(crate::tree::ATTR_READONLY | 0x2), true), ("hidden", Some(0x2 | 0x4), false), ("plain", None, false)] {
+            let p = d.path().join(name);
+            File::create(&p).unwrap();
+            set_metadata(&p, &Entry { attrs, ..entry(1_700_000_000) }).unwrap();
+            assert_eq!(fs::metadata(&p).unwrap().permissions().readonly(), ro, "{name}");
+        }
     }
 
     #[test]
