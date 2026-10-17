@@ -25,7 +25,7 @@ use anyhow::{Context, Result, bail};
 use sparepact_core::{EncodeOptions, MasterKey, keys::random_bytes, suite::DEFAULT_BLOCK_LEN};
 
 use crate::{
-    fsmeta::{attrs, mode, mtime},
+    fsmeta::{attrs, mode, mtime, online_only},
     repo::SnapshotIndex,
     repo::{Repo, SnapshotRef, source_tag},
     store::{BlockKind, BlockSink, BlockStore},
@@ -392,6 +392,15 @@ impl Walker<'_> {
                     self.stats.unchanged += 1;
                     self.count_file(p.size);
                     self.push(Entry { hash: p.hash.clone(), size: p.size, extents: p.extents.clone(), ..base });
+                    continue;
+                }
+                // Reading it would download it (the user's choice, 2026-10-17:
+                // skip and say so). Unchanged since the last backup, it was
+                // kept above without being read.
+                if online_only(&meta) {
+                    self.skipped.push(format!(
+                        "{child_rel}: online-only (its content is in OneDrive, iCloud or another cloud service, not on this computer); keep it on this device to back it up"
+                    ));
                     continue;
                 }
                 match self.store_file(&path, meta.len()) {

@@ -34,3 +34,51 @@ pub(crate) fn attrs(meta: &Metadata) -> Option<u32> {
 pub(crate) fn attrs(_: &Metadata) -> Option<u32> {
     None
 }
+
+/// The file's content is only in a cloud service (OneDrive or another
+/// Windows cloud provider, iCloud on a Mac), not on this computer: reading
+/// it would download it. Its metadata alone doesn't.
+pub(crate) fn online_only(meta: &Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        windows_online_only(meta.file_attributes())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::macos::fs::MetadataExt;
+        mac_dataless(meta.st_flags())
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+/// `FILE_ATTRIBUTE_OFFLINE`, `_RECALL_ON_OPEN` or `_RECALL_ON_DATA_ACCESS`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn windows_online_only(attrs: u32) -> bool {
+    attrs & (0x1000 | 0x4_0000 | 0x40_0000) != 0
+}
+
+/// `SF_DATALESS`: an iCloud file with "Optimise Mac Storage".
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn mac_dataless(flags: u32) -> bool {
+    flags & 0x4000_0000 != 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn online_only_flags() {
+        // OneDrive: an online-only file, one kept on this device, a plain file.
+        assert!(windows_online_only(0x0040_0020 | 0x400));
+        assert!(windows_online_only(0x1000));
+        assert!(!windows_online_only(0x20 | 0x400 | 0x8_0000));
+        assert!(!windows_online_only(0x20));
+        assert!(mac_dataless(0x4000_0000) && !mac_dataless(0x20));
+    }
+}

@@ -511,7 +511,8 @@ impl Restorer<'_> {
         for name in names.existing_files(&e.name) {
             let path = dir.join(name);
             let Ok(m) = fs::metadata(&path) else { continue };
-            if !m.is_file() || m.len() != e.size {
+            // An online-only file there isn't read: that would download it.
+            if !m.is_file() || m.len() != e.size || crate::fsmeta::online_only(&m) {
                 continue;
             }
             let seen = (m.len(), m.modified().ok());
