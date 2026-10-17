@@ -1075,9 +1075,11 @@ pub async fn run_loop(dir: PathBuf, tx: tokio::sync::mpsc::Sender<crate::service
         let wake = if Status::load(&dir).pending.is_some() { Duration::from_secs(60) } else { Duration::from_secs(3600) };
         tokio::select! {
             _ = tokio::time::sleep(wake.min(next.saturating_duration_since(tokio::time::Instant::now()))) => {}
-            // Below the minimum: every check-in nudges, at most hourly checks.
+            // Below the minimum: every check-in nudges, at most hourly checks
+            // (not before `retry_at`: a bad download waits for the daily check).
             _ = NUDGE.notified() => {
-                if Status::load(&dir).checked_at.is_none_or(|t| now_secs() - t >= 3600) {
+                let s = Status::load(&dir);
+                if s.checked_at.is_none_or(|t| now_secs() - t >= 3600) && s.retry_at.is_none_or(|t| now_secs() >= t) {
                     next = tokio::time::Instant::now();
                 }
             }
