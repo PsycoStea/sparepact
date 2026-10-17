@@ -46,8 +46,15 @@ pub const VERSION: &str = match option_env!("SPAREPACT_BUILD_VERSION") {
 };
 
 /// minisign public keys whose signatures are accepted (a new key ships in a
-/// release signed by an old one).
-pub const RELEASE_KEYS: &[&str] = &["RWQ1I6O5X/M9dTq316/1jWrkagKa31VWQ4GLeMSVqyLzVESu0rdbEJ5N"];
+/// release signed by an old one; docs/research/release-key.md): release
+/// key 1 (no passphrase, dropped once release key 2 signs), release key 2
+/// (passphrase) and the offline spare. The same keys are in
+/// `packaging/keys/` for anyone to check against.
+pub const RELEASE_KEYS: &[&str] = &[
+    "RWQ1I6O5X/M9dTq316/1jWrkagKa31VWQ4GLeMSVqyLzVESu0rdbEJ5N",
+    "RWTDkWOHSKNwT+mt73SUqSWbFMnLc8Worf3mK3vc8c71j7TpWT+vIAem",
+    "RWR/YyeVM2bqw7x8NF3W6Q+YL6kvX/+gRYqG6Yd6rBYjH02TbPoYCopV",
+];
 
 /// Starts of a new version without a good check-in before it's undone.
 const MAX_STARTS: u32 = 3;
@@ -1156,8 +1163,16 @@ mod tests {
     const MANIFEST: &[u8] = include_bytes!("../tests/fixtures/update/manifest.json");
     const SIG: &str = include_str!("../tests/fixtures/update/manifest.json.minisig");
 
+    // A second throwaway key, for moving from one key to the next.
+    const TEST_KEY_2: &str = include_str!("../tests/fixtures/update/test2.pub");
+    const SIG_2: &str = include_str!("../tests/fixtures/update/manifest.json.minisig2");
+
     fn test_key() -> &'static str {
         TEST_KEY.lines().last().unwrap().trim()
+    }
+
+    fn test_key_2() -> &'static str {
+        TEST_KEY_2.lines().last().unwrap().trim()
     }
 
     #[test]
@@ -1194,6 +1209,38 @@ mod tests {
         let e = verify_manifest(MANIFEST, SIG, RELEASE_KEYS).unwrap_err();
         assert!(format!("{e:#}").contains("release key"), "{e:#}");
         assert!(verify_manifest(MANIFEST, "not a signature", &[test_key()]).is_err());
+    }
+
+    #[test]
+    fn a_new_key_is_accepted_beside_the_old_and_alone_once_the_old_is_dropped() {
+        // Release A: trusts both, so agents on it follow whichever signs.
+        assert!(verify_manifest(MANIFEST, SIG, &[test_key(), test_key_2()]).is_ok());
+        assert!(verify_manifest(MANIFEST, SIG_2, &[test_key(), test_key_2()]).is_ok());
+        // Release B: the old key is dropped, so its signature no longer counts.
+        assert!(verify_manifest(MANIFEST, SIG_2, &[test_key_2()]).is_ok());
+        let e = verify_manifest(MANIFEST, SIG, &[test_key_2()]).unwrap_err();
+        assert!(format!("{e:#}").contains("release key"), "{e:#}");
+    }
+
+    #[test]
+    fn release_keys_are_the_published_ones_and_all_valid() {
+        let published: Vec<&str> = [
+            include_str!("../../../packaging/keys/release-1.pub"),
+            include_str!("../../../packaging/keys/release-2.pub"),
+            include_str!("../../../packaging/keys/release-spare.pub"),
+        ]
+        .iter()
+        .map(|f| f.lines().last().unwrap().trim())
+        .collect();
+        assert_eq!(RELEASE_KEYS, published.as_slice());
+        // A typo would quietly trust one key fewer: each must parse, and no two alike.
+        for k in RELEASE_KEYS {
+            assert!(minisign_verify::PublicKey::from_base64(k).is_ok(), "{k}");
+        }
+        let mut distinct = RELEASE_KEYS.to_vec();
+        distinct.sort();
+        distinct.dedup();
+        assert_eq!(distinct.len(), RELEASE_KEYS.len());
     }
 
     #[test]
