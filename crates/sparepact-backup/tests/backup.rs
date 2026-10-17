@@ -896,3 +896,31 @@ fn two_backup_files_that_are_one_name_on_this_disk() {
     assert_eq!((rs.files, rs.not_chosen), (7, 2));
     assert!(rs.choices.iter().any(|c| c.ends_with("/awk/File: not restored; you kept awk/file from the backup")), "{:#?}", rs.choices);
 }
+
+#[cfg(unix)]
+#[test]
+fn two_backup_files_never_replace_the_same_file() {
+    use sparepact_backup::restore::scan_with;
+    let e = env();
+    awkward(&e);
+    let (_, h, _) = backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
+    // `File` and `file` are one name here, and a different `File` is there.
+    write(&e.out, "awk/File", b"mine");
+    let s = scan_with(&e.repo, &e.key, &h, &e.out, Some("awk"), ONTO_WINDOWS).unwrap();
+    let on_disk: Vec<_> = s.conflicts.iter().filter(|c| !c.in_backup).map(|c| c.path.as_str()).collect();
+    assert_eq!(on_disk, ["awk/File", "awk/file"], "{:#?}", s.conflicts);
+    // "Replace them all": only one of them can.
+    let keep = vec![Keep::This; s.conflicts.len()];
+    let rs = restore_choosing(&e.repo, &e.key, &h, &e.out, Some("awk"), &s, &keep).unwrap();
+    assert!(rs.failed.is_empty(), "{:?}", rs.failed);
+    let awk = e.out.join("awk");
+    let mut kept: Vec<_> = fs::read_dir(&awk)
+        .unwrap()
+        .map(|d| d.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n.starts_with("File") || n.starts_with("file"))
+        .map(|n| content(&awk, &n))
+        .collect();
+    kept.sort();
+    assert_eq!(kept, ["content 4 of File", "content 5 of file"], "both backup files are there, the one there replaced");
+    assert!(rs.choices.iter().any(|c| c.contains("kept both: another file of the backup replaces")), "{:#?}", rs.choices);
+}

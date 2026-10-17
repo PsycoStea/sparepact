@@ -21,7 +21,7 @@
 //! restore folder.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File, OpenOptions},
     io::{self, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -264,6 +264,7 @@ fn run<S: BlockStore, I: SnapshotIndex>(
         jobs: BTreeMap::new(),
         stats: RestoreStats::default(),
         dir_meta: Vec::new(),
+        replacing: HashSet::new(),
     };
     if !r.checking() {
         fs::create_dir_all(target)?;
@@ -343,6 +344,8 @@ struct Restorer<'s> {
     jobs: BTreeMap<String, Vec<Job>>,
     stats: RestoreStats,
     dir_meta: Vec<(PathBuf, Entry)>,
+    /// Files being replaced with the backup's: each by one file only.
+    replacing: HashSet<PathBuf>,
 }
 
 impl Restorer<'_> {
@@ -437,11 +440,24 @@ impl Restorer<'_> {
         let mut out = Vec::new();
         for ((e, replace), placed) in wanted.into_iter().zip(plan) {
             // Only the file the user answered about is replaced: if the
-            // folder changed since, both are kept.
+            // folder changed since, both are kept. Two files of the backup
+            // that are one name here can both have been told to replace it:
+            // the first does, the second is kept beside it.
             let target = match &placed {
                 Ok(Placed { clash: Some(Clash::OnDisk(n)), .. }) if replace => Some(dir.join(n)),
                 _ => None,
             };
+            let target = target.filter(|t| {
+                let first = self.replacing.insert(t.clone());
+                if !first {
+                    self.stats.choices.push(format!(
+                        "{}: kept both: another file of the backup replaces {} already",
+                        shown(dir, &e.name),
+                        t.display()
+                    ));
+                }
+                first
+            });
             if let Some(path) = self.create(names, dir, &e, placed, target.is_some()) {
                 out.push((path, e, target));
             }
@@ -680,7 +696,7 @@ fn write_notes(target: &Path, header: &SnapshotHeader, include: Option<&str>, s:
     let mut t = format!("Sparepact restore notes{nl}{nl}");
     t += &format!(
         "Restored {what} from the backup of {} made {} (snapshot {}), on {}.{nl}",
-        header.source,
+        header.source.strip_prefix(r"\\?\").unwrap_or(&header.source),
         utc(header.created),
         header.id,
         utc(now)
