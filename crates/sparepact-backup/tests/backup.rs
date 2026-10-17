@@ -550,10 +550,17 @@ const NFC: &str = "caf\u{e9}.txt";
 const NFD: &str = "cafe\u{301}.txt";
 
 #[cfg(unix)]
-/// Names Linux can create and other disks can't all hold.
-fn awkward(e: &Env) {
+/// Names Linux can create and other disks can't all hold. False where the
+/// source disk itself folds names (a Mac): the test can't make its backup
+/// there, and the lab restores one made on Linux instead.
+#[must_use]
+fn awkward(e: &Env) -> bool {
     for (i, name) in [r"a\b", "a:b", "aux.txt", "x.", "File", "file", NFC, NFD, "plain.txt"].iter().enumerate() {
         write(&e.src, &format!("awk/{name}"), format!("content {i} of {name}").as_bytes());
+    }
+    if fs::read_dir(e.src.join("awk")).unwrap().count() < 9 {
+        eprintln!("this disk folds names, so it can't hold the fixture: skipping");
+        return false;
     }
     // 1960-01-01: before 1970, stored as negative seconds.
     File::options()
@@ -562,6 +569,7 @@ fn awkward(e: &Env) {
         .unwrap()
         .set_modified(UNIX_EPOCH - Duration::from_secs(315_619_200))
         .unwrap();
+    true
 }
 
 #[cfg(unix)]
@@ -573,7 +581,9 @@ fn content(dir: &Path, name: &str) -> String {
 #[test]
 fn awkward_names_restore_unchanged_on_linux() {
     let e = env();
-    awkward(&e);
+    if !awkward(&e) {
+        return;
+    }
     let (_, h, _) = backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
     let rs = restore(&e.repo, &e.key, &h, &e.out, None).unwrap();
     assert!(rs.failed.is_empty() && rs.renamed.is_empty() && rs.warnings.is_empty(), "{rs:?}");
@@ -586,7 +596,9 @@ fn awkward_names_restore_unchanged_on_linux() {
 #[test]
 fn awkward_names_as_if_onto_windows() {
     let e = env();
-    awkward(&e);
+    if !awkward(&e) {
+        return;
+    }
     let (_, h, _) = backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
     let rs = restore_with(&e.repo, &e.key, &h, &e.out, Some("awk"), ONTO_WINDOWS).unwrap();
     assert!(rs.failed.is_empty(), "{:?}", rs.failed);
@@ -613,7 +625,9 @@ fn awkward_names_as_if_onto_windows() {
 #[test]
 fn unicode_forms_as_if_onto_a_mac() {
     let e = env();
-    awkward(&e);
+    if !awkward(&e) {
+        return;
+    }
     let (_, h, _) = backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
     let rs = restore_with(&e.repo, &e.key, &h, &e.out, None, ONTO_MAC).unwrap();
     assert!(rs.failed.is_empty(), "{:?}", rs.failed);
@@ -880,7 +894,9 @@ fn notes_from_an_earlier_restore_are_kept() {
 fn two_backup_files_that_are_one_name_on_this_disk() {
     use sparepact_backup::restore::scan_with;
     let e = env();
-    awkward(&e);
+    if !awkward(&e) {
+        return;
+    }
     let (_, h, _) = backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
     let s = scan_with(&e.repo, &e.key, &h, &e.out, Some("awk"), ONTO_MAC).unwrap();
     let got: Vec<_> = s.conflicts.iter().map(|c| (c.other.as_str(), c.path.as_str(), c.in_backup)).collect();
@@ -902,7 +918,9 @@ fn two_backup_files_that_are_one_name_on_this_disk() {
 fn two_backup_files_never_replace_the_same_file() {
     use sparepact_backup::restore::scan_with;
     let e = env();
-    awkward(&e);
+    if !awkward(&e) {
+        return;
+    }
     let (_, h, _) = backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
     // `File` and `file` are one name here, and a different `File` is there.
     write(&e.out, "awk/File", b"mine");
