@@ -47,11 +47,11 @@ pub const VERSION: &str = match option_env!("SPAREPACT_BUILD_VERSION") {
 
 /// minisign public keys whose signatures are accepted (a new key ships in a
 /// release signed by an old one; docs/research/release-key.md): release
-/// key 1 (no passphrase, dropped once release key 2 signs), release key 2
-/// (passphrase) and the offline spare. The same keys are in
-/// `packaging/keys/` for anyone to check against.
+/// key 2 (passphrase) and the offline spare. Release key 1 (no passphrase)
+/// signed up to 0.2.18 and is no longer trusted (release B). The same keys
+/// are in `packaging/keys/` for anyone to check against, with
+/// `release-1.pub` kept for checking the older releases.
 pub const RELEASE_KEYS: &[&str] = &[
-    "RWQ1I6O5X/M9dTq316/1jWrkagKa31VWQ4GLeMSVqyLzVESu0rdbEJ5N",
     "RWTDkWOHSKNwT+mt73SUqSWbFMnLc8Worf3mK3vc8c71j7TpWT+vIAem",
     "RWR/YyeVM2bqw7x8NF3W6Q+YL6kvX/+gRYqG6Yd6rBYjH02TbPoYCopV",
 ];
@@ -1225,7 +1225,6 @@ mod tests {
     #[test]
     fn release_keys_are_the_published_ones_and_all_valid() {
         let published: Vec<&str> = [
-            include_str!("../../../packaging/keys/release-1.pub"),
             include_str!("../../../packaging/keys/release-2.pub"),
             include_str!("../../../packaging/keys/release-spare.pub"),
         ]
@@ -1241,6 +1240,9 @@ mod tests {
         distinct.sort();
         distinct.dedup();
         assert_eq!(distinct.len(), RELEASE_KEYS.len());
+        // Release B: the unprotected release key 1 signs nothing an agent accepts.
+        let retired = include_str!("../../../packaging/keys/release-1.pub").lines().last().unwrap().trim();
+        assert!(!RELEASE_KEYS.contains(&retired));
     }
 
     #[test]
