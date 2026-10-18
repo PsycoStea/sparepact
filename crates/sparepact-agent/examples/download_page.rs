@@ -104,7 +104,8 @@ fn render(m: &Manifest, dir: &Path, key: &str) -> Result<String> {
         s.push_str("</section>\n");
     }
 
-    // Docker
+    // Docker. email_off stops Cloudflare's email obfuscation turning the example
+    // address into "[email protected]": its decoder script is blocked by the page's CSP.
     write!(
         s,
         r#"<section id="docker"><h2>Docker</h2>
@@ -112,7 +113,7 @@ fn render(m: &Manifest, dir: &Path, key: &str) -> Result<String> {
 <pre>docker run -d --name sparepact --network host --restart unless-stopped \
   -v /your/disk/sparepact:/data {DOCKER_IMAGE}:{v}</pre>
 <p>Set it up with your invite code:</p>
-<pre>docker exec -it sparepact sparepact-agent init --invite SPKT-… --email you@example.com</pre>
+<!--email_off--><pre>docker exec -it sparepact sparepact-agent init --invite SPKT-… --email you@example.com</pre><!--/email_off-->
 <p class="muted">Updates: <code>docker pull {DOCKER_IMAGE}:latest</code>, then recreate the container.</p>
 </section>
 "#
