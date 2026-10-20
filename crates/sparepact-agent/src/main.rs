@@ -24,6 +24,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use sparepact_agent::{
+    account_actions,
     autobackup::{self, FolderConfig},
     donate::{self, LocationChange},
     limits::{self, Lane},
@@ -39,7 +40,6 @@ use sparepact_core::MasterKey;
 use sparepact_protocol::{
     AccountStatus, DeviceList, DeviceRegistration, LeaveStatus, LinkCode, PendingChange, RecoveryCodeSet,
     SetRecoveryCode,
-    change,
 };
 use tracing_subscriber::EnvFilter;
 
@@ -776,11 +776,7 @@ async fn real_main() -> Result<()> {
             let state = State::load(&dir)?;
             let coord = coordinator(&state)?;
             if cancel {
-                let acct: AccountStatus = coord.get("/v0/account").await?;
-                let Some(p) = acct.pending.iter().find(|p| p.kind == change::DELETE_ACCOUNT) else {
-                    bail!("no account deletion is pending");
-                };
-                coord.send_empty::<()>("DELETE", &format!("/v0/pending/{}", p.id), None).await?;
+                account_actions::delete_cancel(&coord).await?;
                 println!("account deletion cancelled");
                 return Ok(());
             }
@@ -790,7 +786,7 @@ async fn real_main() -> Result<()> {
                 println!("To go ahead: sparepact-agent delete-account --yes");
                 return Ok(());
             }
-            let p: PendingChange = coord.send::<(), _>("DELETE", "/v0/account", None).await?;
+            let p = account_actions::delete_start(&coord).await?;
             println!("Your account will be deleted in 7 days. Your donating devices start moving");
             println!("other people's pieces away now. Changed your mind? sparepact-agent delete-account --cancel");
             println!("(change {})", p.id);
@@ -897,21 +893,14 @@ fn location(dir: &Path, cmd: LocationCmd) -> Result<()> {
 async fn leave(dir: &Path, status: bool, cancel: bool, no_wait: bool) -> Result<()> {
     let state = State::load(dir)?;
     let coord = coordinator(&state)?;
-    let path = format!("/v0/devices/{}/leave", state.config.device_id);
-    let show = |s: &LeaveStatus| {
-        println!(
-            "{}: {} pieces ({:.2} GB) still here",
-            if s.leaving_since.is_some() { "leaving" } else { "not leaving" },
-            s.pieces_left,
-            gb(s.bytes_left)
-        )
-    };
+    let id = state.config.device_id.as_str();
+    let show = |s: &LeaveStatus| println!("{}", account_actions::leave_summary(s));
     let first: LeaveStatus = if cancel {
-        coord.send::<(), _>("DELETE", &path, None).await?
+        account_actions::leave_cancel(&coord, id).await?
     } else if status {
-        coord.get(&path).await?
+        account_actions::leave_status(&coord, id).await?
     } else {
-        coord.send::<(), _>("POST", &path, None).await?
+        account_actions::leave_start(&coord, id).await?
     };
     show(&first);
     if cancel || status || no_wait {
@@ -920,7 +909,7 @@ async fn leave(dir: &Path, status: bool, cancel: bool, no_wait: bool) -> Result<
     println!("the Sparepact service moves the pieces; keep it running (Ctrl-C here only stops watching)");
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-        match coord.get::<LeaveStatus>(&path).await {
+        match account_actions::leave_status(&coord, id).await {
             Ok(s) => show(&s),
             Err(e) if format!("{e:#}").contains("unknown or removed device") => {
                 println!("done: this device has left the network");

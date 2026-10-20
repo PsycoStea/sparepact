@@ -313,3 +313,88 @@ async fn restore_conflicts_are_asked_on_the_task_page() {
     req(&app, "POST", "/job/choose", HOST, Some(&cookie), &[("csrf", &csrf), ("cancel", "1")]).await;
     assert_eq!(rx.recv().unwrap(), None);
 }
+
+/// A set-up donate-only device (no master key) whose coordinator can't be reached.
+fn set_up_donor_only(dir: &Path) {
+    let created = AccountCreated { account_id: "a".repeat(32), device_id: "d".repeat(64) };
+    let dev = setup::NewDevice { name: "nas".into(), can_backup: false, donate_bytes: 1_000_000 };
+    let mut cfg = setup::config("http://127.0.0.1:9", &created, &dev.registration(), dev.donate_bytes);
+    cfg.locations = Vec::new();
+    State::create(dir, cfg, &DeviceKey::generate(), None).unwrap();
+}
+
+#[tokio::test]
+async fn leaving_and_deleting_sit_at_the_bottom_of_devices_and_deleting_needs_the_word() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("state");
+    set_up(&dir, true);
+    let (app, secret, _rx) = app(&dir);
+    let cookie = login(&app, &secret).await;
+    let page = r_body(&app, &cookie, "/devices").await;
+    assert!(page.contains("Leave properly") && page.contains("Delete my account"), "{page}");
+    assert!(page.contains(r#"pattern="DELETE""#) && page.contains(r#"name="understood""#));
+    // The device list is unknown (no coordinator): the page doesn't claim "your only device".
+    assert!(!page.contains("only device that backs up"));
+    let csrf = csrf_of(&page);
+
+    // A stale or forged form is refused for every new route.
+    for path in ["/leave", "/leave/cancel", "/delete-account", "/delete-account/cancel"] {
+        let r = req(&app, "POST", path, HOST, Some(&cookie), &[("csrf", "x"), ("word", "DELETE"), ("understood", "1")]).await;
+        assert!(r.body.contains("out of date"), "{path}");
+    }
+
+    // Without the exact word and the tick the server refuses, whatever the page did.
+    for form in [
+        vec![("csrf", csrf.as_str()), ("word", "delete"), ("understood", "1")],
+        vec![("csrf", csrf.as_str()), ("word", "DELETE")],
+        vec![("csrf", csrf.as_str()), ("word", ""), ("understood", "1")],
+        vec![("csrf", csrf.as_str()), ("word", "DELETE ME"), ("understood", "1")],
+    ] {
+        let r = req(&app, "POST", "/delete-account", HOST, Some(&cookie), &form).await;
+        assert_eq!(r.location.as_deref(), Some("/devices"));
+        let page = r_body(&app, &cookie, "/devices").await;
+        assert!(page.contains("Not deleted: type DELETE and tick the box."), "{form:?}");
+    }
+    // The right word gets as far as asking the coordinator (unreachable here): a different refusal.
+    let r = req(&app, "POST", "/delete-account", HOST, Some(&cookie), &[("csrf", &csrf), ("word", "DELETE"), ("understood", "1")]).await;
+    assert_eq!(r.location.as_deref(), Some("/devices"));
+    let page = r_body(&app, &cookie, "/devices").await;
+    assert!(page.contains("Not deleted:") && !page.contains("tick the box."), "{page}");
+
+    // Leaving and cancelling a leave also go to the coordinator and say why they failed.
+    req(&app, "POST", "/leave", HOST, Some(&cookie), &[("csrf", &csrf)]).await;
+    assert!(r_body(&app, &cookie, "/devices").await.contains("Not started:"));
+    req(&app, "POST", "/leave/cancel", HOST, Some(&cookie), &[("csrf", &csrf)]).await;
+    assert!(r_body(&app, &cookie, "/devices").await.contains("Not cancelled:"));
+    req(&app, "POST", "/delete-account/cancel", HOST, Some(&cookie), &[("csrf", &csrf)]).await;
+    assert!(r_body(&app, &cookie, "/devices").await.contains("Not cancelled:"));
+}
+
+#[tokio::test]
+async fn a_donate_only_device_cannot_delete_the_account() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("state");
+    set_up_donor_only(&dir);
+    let (app, secret, _rx) = app(&dir);
+    let cookie = login(&app, &secret).await;
+    let page = r_body(&app, &cookie, "/devices").await;
+    assert!(page.contains("Leave properly"));
+    assert!(!page.contains("Delete my account") && page.contains("use a device that backs up"), "{page}");
+    // Even a hand-made form is refused on the server.
+    let csrf = csrf_of(&page);
+    req(&app, "POST", "/delete-account", HOST, Some(&cookie), &[("csrf", &csrf), ("word", "DELETE"), ("understood", "1")]).await;
+    assert!(r_body(&app, &cookie, "/devices").await.contains("delete your account from a device that backs up"));
+}
+
+#[tokio::test]
+async fn a_device_that_has_left_says_so_instead_of_asking_the_coordinator() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("state");
+    set_up(&dir, true);
+    State::load(&dir).unwrap().mark_left(1_792_000_000).unwrap();
+    let (app, secret, _rx) = app(&dir);
+    let cookie = login(&app, &secret).await;
+    let page = r_body(&app, &cookie, "/devices").await;
+    assert!(page.contains("left the network on 2026-10-1"), "{page}");
+    assert!(!page.contains("Leave properly") && !page.contains("Can&#39;t reach") && !page.contains("Can't reach"));
+}

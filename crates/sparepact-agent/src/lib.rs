@@ -5,6 +5,7 @@
 //! - As a **backup** device, it turns folders into snapshots stored across
 //!   donors ([`netstore`]), and restores them.
 
+pub mod account_actions;
 pub mod app;
 pub mod autobackup;
 pub mod cache;

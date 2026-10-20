@@ -1,0 +1,104 @@
+//! Leaving the network and deleting the account: the coordinator calls and
+//! the plain-words lines, shared by the commands and the app
+//! (docs/research/app-leave-delete.md), so the two can't disagree.
+
+use anyhow::{Result, bail};
+use sparepact_protocol::{AccountStatus, LeaveStatus, PendingChange, change};
+
+use crate::coord::Coordinator;
+
+/// The word the app asks to be typed before it deletes an account.
+pub const DELETE_WORD: &str = "DELETE";
+
+fn leave_path(device_id: &str) -> String {
+    format!("/v0/devices/{device_id}/leave")
+}
+
+/// Starts a proper leave of this device (it stops getting pieces; the
+/// service moves the ones it holds).
+pub async fn leave_start(c: &Coordinator, device_id: &str) -> Result<LeaveStatus> {
+    c.send::<(), _>("POST", &leave_path(device_id), None).await
+}
+
+pub async fn leave_status(c: &Coordinator, device_id: &str) -> Result<LeaveStatus> {
+    c.get(&leave_path(device_id)).await
+}
+
+/// Changes its mind: stay on as a donor.
+pub async fn leave_cancel(c: &Coordinator, device_id: &str) -> Result<LeaveStatus> {
+    c.send::<(), _>("DELETE", &leave_path(device_id), None).await
+}
+
+/// Starts the 7-day countdown to deleting the account.
+pub async fn delete_start(c: &Coordinator) -> Result<PendingChange> {
+    c.send::<(), _>("DELETE", "/v0/account", None).await
+}
+
+/// Cancels the pending account deletion.
+pub async fn delete_cancel(c: &Coordinator) -> Result<()> {
+    let acct: AccountStatus = c.get("/v0/account").await?;
+    let Some(p) = acct.pending.iter().find(|p| p.kind == change::DELETE_ACCOUNT) else {
+        bail!("no account deletion is pending");
+    };
+    c.send_empty::<()>("DELETE", &format!("/v0/pending/{}", p.id), None).await
+}
+
+/// How far a leave has got, in one line.
+pub fn leave_summary(s: &LeaveStatus) -> String {
+    format!(
+        "{}: {} pieces ({:.2} GB) still here",
+        if s.leaving_since.is_some() { "leaving" } else { "not leaving" },
+        s.pieces_left,
+        s.bytes_left as f64 / 1e9
+    )
+}
+
+/// Whether the typed word and the tick box allow deleting the account.
+pub fn delete_confirmed(word: &str, understood: bool) -> bool {
+    understood && word.trim() == DELETE_WORD
+}
+
+/// What leaving means for a device that backs up (none for a donate-only
+/// one). `other_backup_devices` counts the account's other devices that back up.
+pub fn leave_note(can_backup: bool, other_backup_devices: usize) -> Option<&'static str> {
+    if !can_backup {
+        None
+    } else if other_backup_devices == 0 {
+        Some(
+            "This is your only device that backs up. After it leaves nothing runs your backups; \
+             you can still restore with your recovery kit on another computer.",
+        )
+    } else {
+        Some("This device stops backing up. Your other devices and your backups are not affected.")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deleting_needs_the_word_and_the_tick() {
+        assert!(delete_confirmed("DELETE", true));
+        assert!(delete_confirmed("  DELETE ", true));
+        assert!(!delete_confirmed("DELETE", false));
+        assert!(!delete_confirmed("delete", true));
+        assert!(!delete_confirmed("", true));
+        assert!(!delete_confirmed("DELETE ME", true));
+    }
+
+    #[test]
+    fn the_leave_note_depends_on_the_other_backup_devices() {
+        assert_eq!(leave_note(false, 0), None);
+        assert!(leave_note(true, 0).unwrap().contains("only device that backs up"));
+        assert!(leave_note(true, 2).unwrap().contains("Your other devices"));
+    }
+
+    #[test]
+    fn the_summary_reads_like_the_command_always_did() {
+        let s = LeaveStatus { leaving_since: Some(1), pieces_left: 312, bytes_left: 1_234_000_000 };
+        assert_eq!(leave_summary(&s), "leaving: 312 pieces (1.23 GB) still here");
+        let s = LeaveStatus { leaving_since: None, pieces_left: 0, bytes_left: 0 };
+        assert_eq!(leave_summary(&s), "not leaving: 0 pieces (0.00 GB) still here");
+    }
+}

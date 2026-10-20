@@ -17,10 +17,11 @@ use axum::{
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use sparepact_backup::{Conflict, Keep, Kind, Node, SnapshotHeader, TreeReader, restore::utc, restore_choosing, scan};
-use sparepact_protocol::{AccountStatus, DeviceList, LinkCode, PendingChange, RecoveryCodeSet, SetRecoveryCode, change};
+use sparepact_protocol::{AccountStatus, DeviceList, LeaveStatus, LinkCode, PendingChange, RecoveryCodeSet, SetRecoveryCode, change};
 
 use super::{Asking, Ctx, Job, Me, esc, html, see_other, shell, shell_bare};
 use crate::{
+    account_actions,
     autobackup,
     coord::Coordinator,
     donate::{self, LocationChange},
@@ -176,6 +177,16 @@ pub async fn home(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
                 h.push_str(r#"<div class="card warn">This account has no recovery kit yet. Make one under <a href="/devices">Devices</a>: it's the only way back in if every device is lost.</div>"#);
             }
             h.push_str(&pending_rows(&me, &a.pending, &state.config.device_id, t));
+            if let Some(p) = a.pending.iter().find(|p| p.kind == change::DELETE_ACCOUNT) {
+                write!(h, r#"<div class="card"><b class="bad">Your account will be deleted on {} UTC.</b> <a href="/devices">Cancel it</a> if you've changed your mind.</div>"#, when(p.effective_at)).unwrap();
+            }
+            if state.config.left_at.is_none() {
+                if let Ok(list) = coord_get::<DeviceList>(&state, "/v0/devices").await {
+                    if list.devices.iter().any(|d| d.device_id == state.config.device_id && d.leaving_since.is_some()) {
+                        h.push_str(r#"<div class="card warn">This device is leaving the network: its pieces are being moved to other donors. Keep it on. <a href="/devices">Progress</a></div>"#);
+                    }
+                }
+            }
         }
         Err(e) => {
             write!(h, r#"<div class="card warn">Can't reach the coordinator right now ({}). Backups and donating carry on and catch up later.</div>"#, esc(&format!("{e:#}"))).unwrap();
@@ -1210,7 +1221,18 @@ pub async fn devices(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
     let t = now();
     let this = state.config.device_id.clone();
     let mut h = String::from("<h1>Devices</h1>");
+    if let Some(at) = state.config.left_at {
+        // Removed from the account: the coordinator no longer answers this device.
+        write!(
+            h,
+            r#"<div class="card">This device left the network on {} UTC. You can turn Sparepact off or uninstall it. Its pieces were moved to other donors first.</div>"#,
+            when(at)
+        )
+        .unwrap();
+        return page(&me, &state, "Devices", "/devices", &h);
+    }
     let c = csrf_input(&me);
+    let mut devices_list: Option<DeviceList> = None;
     match coord_get::<DeviceList>(&state, "/v0/devices").await {
         Ok(list) => {
             h.push_str(r#"<div class="card"><table><tr><th>Device</th><th>Does</th><th>Last seen</th><th class="num">Uptime</th><th>Serving speed</th><th></th></tr>"#);
@@ -1242,11 +1264,14 @@ pub async fn devices(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
                 .unwrap();
             }
             h.push_str("</table></div>");
+            devices_list = Some(list);
         }
         Err(e) => write!(h, r#"<div class="card warn">Can't reach the coordinator: {}</div>"#, esc(&format!("{e:#}"))).unwrap(),
     }
+    let mut pending: Vec<PendingChange> = Vec::new();
     if let Ok(a) = coord_get::<AccountStatus>(&state, "/v0/account").await {
         h.push_str(&pending_rows(&me, &a.pending, &this, t));
+        pending = a.pending;
     }
     write!(
         h,
@@ -1270,7 +1295,160 @@ pub async fn devices(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
         r#"<h2>Log</h2><div class="card">What Sparepact on this device has been doing, for when something looks wrong: <a href="/log">show the log</a>.</div>"#
     )
     .unwrap();
+    // Only while this device is leaving: how many pieces are still here.
+    let leaving = match devices_list.as_ref().and_then(|l| l.devices.iter().find(|d| d.device_id == this)) {
+        Some(d) if d.leaving_since.is_some() => async {
+            let c = coordinator(&state)?;
+            coord_timeout(tokio::time::timeout(COORD_TIMEOUT, account_actions::leave_status(&c, &this)).await)
+        }
+        .await
+        .ok(),
+        _ => None,
+    };
+    h.push_str(&account_section(&me, &state, devices_list.as_ref(), &pending, leaving.as_ref()));
     page(&me, &state, "Devices", "/devices", &h)
+}
+
+/// "Leave properly" and "Delete the account" (docs/research/app-leave-delete.md).
+/// `leaving` is set while this device is moving its pieces away.
+fn account_section(me: &Me, state: &State, list: Option<&DeviceList>, pending: &[PendingChange], leaving: Option<&LeaveStatus>) -> String {
+    let c = csrf_input(me);
+    let this = &state.config.device_id;
+    let mut h = String::from("<h2>Leave or delete</h2>");
+    // Leave properly.
+    if let Some(s) = leaving {
+        write!(
+            h,
+            r#"<div class="card"><b>This device is leaving.</b> {} Keep this computer on and Sparepact running while its pieces move to other donors. This page refreshes itself.<meta http-equiv="refresh" content="30"><form class="row" method="post" action="/leave/cancel">{c}<button class="plain">Stay on as a donor</button></form></div>"#,
+            esc(&account_actions::leave_summary(s))
+        )
+        .unwrap();
+    } else if list.is_some_and(|l| l.devices.iter().any(|d| d.device_id == *this && d.leaving_since.is_some())) {
+        // Leaving, but the progress call failed this time.
+        write!(
+            h,
+            r#"<div class="card"><b>This device is leaving.</b> Keep it on and Sparepact running while its pieces move to other donors.<form class="row" method="post" action="/leave/cancel">{c}<button class="plain">Stay on as a donor</button></form></div>"#
+        )
+        .unwrap();
+    } else {
+        // Only said when the device list is known: "your only device" must not be a guess.
+        let note = list
+            .and_then(|l| {
+                let others = l.devices.iter().filter(|d| d.can_backup && d.device_id != *this).count();
+                account_actions::leave_note(state.config.can_backup, others)
+            })
+            .map_or(String::new(), |n| format!("<p>{}</p>", esc(n)));
+        write!(
+            h,
+            r#"<div class="card"><p><b>Leave properly.</b> Take this device off the network. Its pieces are copied to other donors first, so nobody loses anything and your credit is kept. This can take a long time (about 9 days per TB over a 10 Mbit/s line). Keep this computer on and Sparepact running until it's done.</p>{note}<form method="post" action="/leave" onsubmit="return confirm('Take this device off the network? Its pieces are moved first, which can take days.')">{c}<button class="plain">Leave properly</button></form></div>"#
+        )
+        .unwrap();
+    }
+    // Delete the account.
+    let deleting = pending.iter().find(|p| p.kind == change::DELETE_ACCOUNT);
+    if let Some(p) = deleting {
+        write!(
+            h,
+            r#"<div class="card"><p><b class="bad">Your account will be deleted on {} UTC</b>, with everything backed up. Until then everything works as normal.</p><form class="row" method="post" action="/delete-account/cancel">{c}<button>Cancel the deletion</button></form></div>"#,
+            when(p.effective_at)
+        )
+        .unwrap();
+    } else if state.config.can_backup {
+        write!(
+            h,
+            r#"<div class="card"><p><b>Delete your account.</b> Deletes your account and everything you have backed up, for good, after 7 days. Until then everything works as normal and any of your devices can cancel. Your donating devices start moving other people's pieces away now.</p><p><a href="/restore">Restore what you want to keep first</a>.</p><form method="post" action="/delete-account">{c}<p><label>Type <b>{w}</b> to confirm: <input name="word" pattern="{w}" required autocomplete="off"></label></p><p><label><input type="checkbox" name="understood" value="1" required> I understand my backups are deleted for good</label></p><button class="plain">Delete my account</button></form></div>"#,
+            w = account_actions::DELETE_WORD
+        )
+        .unwrap();
+    } else {
+        h.push_str(r#"<div class="card muted">To delete your account, use a device that backs up.</div>"#);
+    }
+    h
+}
+
+fn coord_timeout<T>(r: Result<Result<T>, tokio::time::error::Elapsed>) -> Result<T> {
+    r.map_err(|_| anyhow::anyhow!("the coordinator didn't answer in time"))?
+}
+
+pub async fn leave_start(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<CsrfOnly>) -> Response {
+    checked!(ctx, me, f.csrf);
+    let Some(state) = load(&ctx) else { return see_other("/setup") };
+    let r: Result<LeaveStatus> = async {
+        let c = coordinator(&state)?;
+        coord_timeout(tokio::time::timeout(COORD_TIMEOUT, account_actions::leave_start(&c, &state.config.device_id)).await)
+    }
+    .await;
+    ctx.flash(&me, match r {
+        Ok(s) => format!("Leaving has started: {}. Keep this computer on and Sparepact running until it's done.", esc(&account_actions::leave_summary(&s))),
+        Err(e) => format!("Not started: {}", esc(&format!("{e:#}"))),
+    });
+    see_other("/devices")
+}
+
+pub async fn leave_cancel(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<CsrfOnly>) -> Response {
+    checked!(ctx, me, f.csrf);
+    let Some(state) = load(&ctx) else { return see_other("/setup") };
+    let r: Result<LeaveStatus> = async {
+        let c = coordinator(&state)?;
+        coord_timeout(tokio::time::timeout(COORD_TIMEOUT, account_actions::leave_cancel(&c, &state.config.device_id)).await)
+    }
+    .await;
+    ctx.flash(&me, match r {
+        Ok(_) => "This device stays on as a donor.".into(),
+        Err(e) => format!("Not cancelled: {}", esc(&format!("{e:#}"))),
+    });
+    see_other("/devices")
+}
+
+#[derive(Deserialize)]
+pub struct DeleteForm {
+    csrf: String,
+    #[serde(default)]
+    word: String,
+    #[serde(default)]
+    understood: String,
+}
+
+pub async fn delete_account(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<DeleteForm>) -> Response {
+    checked!(ctx, me, f.csrf);
+    let Some(state) = load(&ctx) else { return see_other("/setup") };
+    if !state.config.can_backup {
+        ctx.flash(&me, "Not deleted: delete your account from a device that backs up.".into());
+        return see_other("/devices");
+    }
+    // The page asks for both too; the check that counts is here.
+    if !account_actions::delete_confirmed(&f.word, !f.understood.is_empty()) {
+        ctx.flash(&me, format!("Not deleted: type {} and tick the box.", account_actions::DELETE_WORD));
+        return see_other("/devices");
+    }
+    let r: Result<PendingChange> = async {
+        let c = coordinator(&state)?;
+        coord_timeout(tokio::time::timeout(COORD_TIMEOUT, account_actions::delete_start(&c)).await)
+    }
+    .await;
+    ctx.flash(&me, match r {
+        Ok(p) => format!(
+            "Your account will be deleted on {} UTC, with everything backed up. Until then everything works as normal; you can cancel here or from any of your devices.",
+            when(p.effective_at)
+        ),
+        Err(e) => format!("Not deleted: {}", esc(&format!("{e:#}"))),
+    });
+    see_other("/devices")
+}
+
+pub async fn delete_account_cancel(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<CsrfOnly>) -> Response {
+    checked!(ctx, me, f.csrf);
+    let Some(state) = load(&ctx) else { return see_other("/setup") };
+    let r: Result<()> = async {
+        let c = coordinator(&state)?;
+        coord_timeout(tokio::time::timeout(COORD_TIMEOUT, account_actions::delete_cancel(&c)).await)
+    }
+    .await;
+    ctx.flash(&me, match r {
+        Ok(()) => "The deletion is cancelled. Your account stays.".into(),
+        Err(e) => format!("Not cancelled: {}", esc(&format!("{e:#}"))),
+    });
+    see_other("/devices")
 }
 
 /// How much of `agent.log` the log page shows.
@@ -1356,7 +1534,7 @@ pub async fn device_remove(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<IdF
     checked!(ctx, me, f.csrf);
     let Some(state) = load(&ctx) else { return see_other("/setup") };
     if f.id == state.config.device_id {
-        ctx.flash(&me, "To take this device off the network, use the command line for now (leaving moves its pieces first).".into());
+        ctx.flash(&me, r#"To take this device off the network, use "Leave properly" at the bottom of this page: it moves this device's pieces first."#.into());
         return see_other("/devices");
     }
     let r: Result<Option<PendingChange>> = async {
