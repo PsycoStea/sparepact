@@ -15,6 +15,10 @@ use sparepact_agent::update::{Manifest, RELEASE_KEYS};
 
 const TEMPLATE: &str = include_str!("../../../packaging/download/index.html");
 const DOCKER_IMAGE: &str = "psycostea/sparepact-agent";
+/// Whether the page offers the Docker image. Off since 2026-10-20: the Docker Hub
+/// repository is private, so `docker pull` fails for everyone but the owner.
+/// Turn it back on when the image is public (or hosted somewhere people can pull from).
+const SHOW_DOCKER: bool = false;
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -106,9 +110,10 @@ fn render(m: &Manifest, dir: &Path, key: &str) -> Result<String> {
 
     // Docker. email_off stops Cloudflare's email obfuscation turning the example
     // address into "[email protected]": its decoder script is blocked by the page's CSP.
-    write!(
-        s,
-        r#"<section id="docker"><h2>Docker</h2>
+    if SHOW_DOCKER {
+        write!(
+            s,
+            r#"<section id="docker"><h2>Docker</h2>
 <p>For NAS boxes and servers (x86_64 and arm64), from Docker Hub:</p>
 <pre>docker run -d --name sparepact --network host --restart unless-stopped \
   -v /your/disk/sparepact:/data {DOCKER_IMAGE}:{v}</pre>
@@ -117,7 +122,8 @@ fn render(m: &Manifest, dir: &Path, key: &str) -> Result<String> {
 <p class="muted">Updates: <code>docker pull {DOCKER_IMAGE}:latest</code>, then recreate the container.</p>
 </section>
 "#
-    )?;
+        )?;
+    }
 
     // Checking a download
     if have("SHA256SUMS") && have("SHA256SUMS.minisig") {
