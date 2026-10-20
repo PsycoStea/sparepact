@@ -95,6 +95,7 @@ pub async fn run(dir: PathBuf, opts: ServiceOptions) -> Result<()> {
             continue;
         }
         let state = State::load(&dir)?;
+        let had_left = state.config.left_at.is_some();
         let stop = Arc::new(Notify::new());
         let work = daemon::run(
             &state,
@@ -102,7 +103,16 @@ pub async fn run(dir: PathBuf, opts: ServiceOptions) -> Result<()> {
         );
         tokio::pin!(work);
         let req = tokio::select! {
-            r = &mut work => return r,
+            r = &mut work => {
+                // The device has just left the network: stay up and idle, as at
+                // start-up, so the page can say so (and a service manager doesn't
+                // restart the process in a loop).
+                if !had_left && State::load(&dir).is_ok_and(|s| s.config.left_at.is_some()) {
+                    info!("this device has left the network; the page stays up (the service can be disabled)");
+                    crate::shutdown_signal().await;
+                }
+                return r;
+            }
             req = rx.recv() => req,
         };
         stop.notify_one();

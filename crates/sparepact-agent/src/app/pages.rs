@@ -160,9 +160,11 @@ pub async fn home(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
     let Some(state) = load(&ctx) else { return see_other("/setup") };
     let t = now();
     let mut h = String::from("<h1>Home</h1>");
-    let acct = coord_get::<AccountStatus>(&state, "/v0/account").await;
+    // A device that has left was removed: the coordinator no longer answers it.
+    let acct = if state.config.left_at.is_some() { None } else { Some(coord_get::<AccountStatus>(&state, "/v0/account").await) };
     match &acct {
-        Ok(a) => {
+        None => {}
+        Some(Ok(a)) => {
             if let Some(st) = &a.standing {
                 h.push_str(r#"<div class="card">"#);
                 for line in crate::standing::describe(st, &state.config.device_id, t) {
@@ -188,12 +190,12 @@ pub async fn home(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
                 }
             }
         }
-        Err(e) => {
+        Some(Err(e)) => {
             write!(h, r#"<div class="card warn">Can't reach the coordinator right now ({}). Backups and donating carry on and catch up later.</div>"#, esc(&format!("{e:#}"))).unwrap();
         }
     }
     if state.config.left_at.is_some() {
-        h.push_str(r#"<div class="card warn">This device has left the network.</div>"#);
+        h.push_str(r#"<div class="card warn">This device has left the network. You can turn Sparepact off or uninstall it.</div>"#);
     }
     write!(h, r#"<div class="card">{} <a href="/devices">Updates</a></div>"#, update_lines(&state, t)).unwrap();
     if !state.config.limits.is_default() {
@@ -1319,8 +1321,9 @@ fn account_section(me: &Me, state: &State, list: Option<&DeviceList>, pending: &
     if let Some(s) = leaving {
         write!(
             h,
-            r#"<div class="card"><b>This device is leaving.</b> {} Keep this computer on and Sparepact running while its pieces move to other donors. This page refreshes itself.<meta http-equiv="refresh" content="30"><form class="row" method="post" action="/leave/cancel">{c}<button class="plain">Stay on as a donor</button></form></div>"#,
-            esc(&account_actions::leave_summary(s))
+            r#"<div class="card"><p><b>This device is leaving.</b> {} pieces ({:.2} GB) still to move. Keep this computer on and Sparepact running while its pieces move to other donors. This page refreshes itself.</p><meta http-equiv="refresh" content="30"><form class="row" method="post" action="/leave/cancel">{c}<button class="plain">Stay on as a donor</button></form></div>"#,
+            s.pieces_left,
+            s.bytes_left as f64 / 1e9
         )
         .unwrap();
     } else if list.is_some_and(|l| l.devices.iter().any(|d| d.device_id == *this && d.leaving_since.is_some())) {
@@ -1379,7 +1382,11 @@ pub async fn leave_start(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<CsrfO
     }
     .await;
     ctx.flash(&me, match r {
-        Ok(s) => format!("Leaving has started: {}. Keep this computer on and Sparepact running until it's done.", esc(&account_actions::leave_summary(&s))),
+        Ok(s) => format!(
+            "Leaving has started: {} pieces ({:.2} GB) to move. Keep this computer on and Sparepact running until it's done.",
+            s.pieces_left,
+            s.bytes_left as f64 / 1e9
+        ),
         Err(e) => format!("Not started: {}", esc(&format!("{e:#}"))),
     });
     see_other("/devices")

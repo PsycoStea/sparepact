@@ -397,4 +397,7 @@ async fn a_device_that_has_left_says_so_instead_of_asking_the_coordinator() {
     let page = r_body(&app, &cookie, "/devices").await;
     assert!(page.contains("left the network on 2026-10-1"), "{page}");
     assert!(!page.contains("Leave properly") && !page.contains("Can&#39;t reach") && !page.contains("Can't reach"));
+    // Home doesn't ask the coordinator either (it would say "can't reach" next to "has left").
+    let home = r_body(&app, &cookie, "/").await;
+    assert!(home.contains("This device has left the network.") && !home.contains("reach the coordinator"), "{home}");
 }
