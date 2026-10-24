@@ -26,10 +26,12 @@ fn short(id: &str) -> &str {
 pub fn describe(st: &Standing, this_device: &str, now: i64) -> Vec<String> {
     let stars = "★".repeat(usize::from(st.stars.clamp(1, 5)));
     let mut out = vec![if st.donating {
-        format!(
-            "{stars} (★{} earned, uptime {}%): up to {} backup devices, ratio {}",
-            st.earned, st.uptime_pct, st.backup_device_limit, st.ratio
-        )
+        let uptime = if st.uptime_unknown {
+            "uptime not known yet: new devices count after their first day".to_string()
+        } else {
+            format!("uptime {}%", st.uptime_pct)
+        };
+        format!("{stars} (★{} earned, {uptime}): up to {} backup devices, ratio {}", st.earned, st.backup_device_limit, st.ratio)
     } else {
         format!("{stars} (not donating: donate space to earn stars)")
     }];
@@ -123,11 +125,26 @@ mod tests {
             ..Default::default()
         };
         let lines = describe(&st, "me", 0);
-        assert!(lines[0].starts_with("★ (★1 earned"));
+        assert!(lines[0].starts_with("★ (★1 earned, uptime 80%)"), "{}", lines[0]);
         assert!(lines.iter().any(|l| l.contains("1 strike(s)") && l.contains("30 days")));
         assert!(lines.iter().any(|l| l.contains("device aaaaaaaa")));
         assert!(lines.iter().any(|l| l.contains("new backups are paused")));
         assert!(lines.iter().any(|l| l.starts_with("! this device gets no new pieces until")));
+    }
+
+    #[test]
+    fn unknown_uptime_is_not_shown_as_zero() {
+        let st = Standing { stars: 1, earned: 1, donating: true, uptime_unknown: true, backup_device_limit: 1, ratio: "1:1".into(), ..Default::default() };
+        let line = &describe(&st, "me", 0)[0];
+        assert_eq!(line, "★ (★1 earned, uptime not known yet: new devices count after their first day): up to 1 backup devices, ratio 1:1");
+        // An older coordinator doesn't send the field: the uptime is shown.
+        let old: Standing = serde_json::from_value(serde_json::json!({
+            "stars": 1, "earned": 1, "donating": true, "donating_since": null, "uptime_pct": 0, "strikes": [],
+            "strikes_clear_at": null, "warning": null, "frozen": false, "paused": [], "backup_device_limit": 1, "ratio": "1:1"
+        }))
+        .unwrap();
+        assert!(!old.uptime_unknown);
+        assert!(describe(&old, "me", 0)[0].contains("uptime 0%"));
     }
 
     #[test]

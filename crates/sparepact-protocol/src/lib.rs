@@ -434,7 +434,13 @@ pub struct Standing {
     /// When the account's first donating device joined.
     pub donating_since: Option<i64>,
     /// 30-day uptime of the donating devices, weighted by space offered.
+    /// Devices under a day old aren't counted yet.
     pub uptime_pct: u8,
+    /// No donating device has a known uptime yet (all under a day old):
+    /// `uptime_pct` is 0 but means "not known". Older coordinators don't
+    /// send it (false).
+    #[serde(default)]
+    pub uptime_unknown: bool,
     pub strikes: Vec<Strike>,
     /// When the active strikes wear off, if no new one comes first.
     pub strikes_clear_at: Option<i64>,
