@@ -14,6 +14,7 @@
 pub mod ask;
 pub mod backup;
 mod fsmeta;
+pub mod hold;
 pub mod names;
 pub mod prune;
 pub mod repo;

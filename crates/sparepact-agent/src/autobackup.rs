@@ -17,7 +17,11 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use sparepact_backup::{BackupOptions, BackupStats, Repo, SnapshotHeader, SnapshotRef, backup, prune};
+use sparepact_backup::{
+    BackupOptions, BackupStats, Repo, SnapshotHeader, SnapshotRef, backup,
+    hold::{self, Pending, pending},
+    prune,
+};
 use tracing::{info, warn};
 
 use crate::{
@@ -99,6 +103,18 @@ pub struct FolderStatus {
     /// Last time a stale or failing warning was logged.
     #[serde(default)]
     pub warned_at: Option<i64>,
+    /// Small changes held back by the last automatic run, not backed up yet.
+    #[serde(default)]
+    pub waiting: Option<Waiting>,
+}
+
+/// Small changes an automatic run held back (research/small-changes.md).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Waiting {
+    pub files: u64,
+    pub bytes: u64,
+    /// Backs up by then at the latest.
+    pub by: i64,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -167,6 +183,21 @@ pub struct RunResult {
 
 /// Backs up one folder now (holding the device's backup lock).
 pub async fn run_folder(state: &State, f: &FolderConfig) -> Result<RunResult> {
+    match run_or_hold(state, f, false).await? {
+        Outcome::Done(r) => Ok(*r),
+        Outcome::Held(_) => unreachable!("only held when asked to"),
+    }
+}
+
+/// An automatic run: done, or held back because its changes are small.
+pub enum Outcome {
+    Done(Box<RunResult>),
+    Held(Pending),
+}
+
+/// Backs up one folder, or with `may_hold`, first checks by metadata how much
+/// changed and holds small changes back (research/small-changes.md).
+pub async fn run_or_hold(state: &State, f: &FolderConfig, may_hold: bool) -> Result<Outcome> {
     if !f.path.is_dir() {
         // An unplugged drive or a removed folder is reported, never backed
         // up as empty.
@@ -179,18 +210,28 @@ pub async fn run_folder(state: &State, f: &FolderConfig) -> Result<RunResult> {
     opts.dedup_also = dedup_also(&state.config.folders, &f.path);
     let (repo, result) = tokio::task::spawn_blocking(move || {
         let _lock = lock;
+        if may_hold {
+            match pending(&repo, &key, &folder, &opts) {
+                Ok(p) if hold::hold(&p, now()) => return (repo, Ok(Err(p))),
+                Ok(_) => {}
+                // Can't tell: back up, as before holding existed.
+                Err(e) => warn!(folder = %folder.display(), "checking for small changes: {e:#}"),
+            }
+        }
         let r = backup(&repo, &key, &folder, &opts, now());
         // Blocks may still be uploading (an early return saves no snapshot,
         // so nothing else waited): finish them before reporting.
         let drained = repo.store().wait_uploads();
         let r = r.and_then(|ok| drained.map(|()| ok));
-        (repo, r)
+        (repo, r.map(Ok))
     })
     .await?;
     let net = repo.store().stats();
     ep.close().await;
-    let (snapshot, header, stats) = result?;
-    Ok(RunResult { snapshot, header, stats, net })
+    match result? {
+        Ok((snapshot, header, stats)) => Ok(Outcome::Done(Box::new(RunResult { snapshot, header, stats, net }))),
+        Err(p) => Ok(Outcome::Held(p)),
+    }
 }
 
 /// Prune now, keeping replaced versions for `keep_days`.
@@ -220,6 +261,7 @@ pub fn record(st: &mut FolderStatus, outcome: &Result<RunResult>, t: i64, interv
             st.last_ok = Some(t);
             st.last_error = None;
             st.failures = 0;
+            st.waiting = None;
             st.next_run = Some(t + interval as i64);
             st.last_snapshot = Some(r.snapshot.id.clone());
             st.files = r.stats.files;
@@ -235,6 +277,23 @@ pub fn record(st: &mut FolderStatus, outcome: &Result<RunResult>, t: i64, interv
             st.next_run = Some(t + wait);
         }
     }
+}
+
+/// Records an automatic run that held small changes back: checked, but not
+/// a good backup (`last_ok` stays). It looks again after the interval, or
+/// when the changes are due, whichever comes first.
+pub fn record_held(st: &mut FolderStatus, p: &Pending, t: i64, interval: u64) {
+    st.last_try = Some(t);
+    st.last_error = None;
+    st.failures = 0;
+    let by = p.due_by().unwrap_or(t).max(t + 60);
+    st.next_run = Some((t + interval as i64).min(by));
+    st.waiting = Some(Waiting { files: p.files, bytes: p.bytes, by });
+}
+
+/// Another backup or prune on this device holds the lock: not a failure.
+fn busy<T>(outcome: &Result<T>) -> bool {
+    outcome.as_ref().err().is_some_and(|e| format!("{e:#}").contains("another backup or prune is running"))
 }
 
 /// Common failures in plain words.
@@ -283,8 +342,24 @@ async fn tick(dir: &Path, standing: &SharedStanding) -> Result<()> {
         let due = statuses.folders.get(&key).and_then(|s| s.next_run).is_none_or(|n| n <= t);
         if due {
             info!(folder = %f.path.display(), "automatic backup starting");
-            let outcome = run_folder(&state, f).await;
-            let busy = outcome.as_ref().err().is_some_and(|e| format!("{e:#}").contains("another backup or prune is running"));
+            // A shorter interval than the default asks for frequent backups:
+            // its small changes aren't held.
+            let outcome = match run_or_hold(&state, f, interval >= DEFAULT_INTERVAL_SECS).await {
+                Ok(Outcome::Held(p)) => {
+                    let st = statuses.folders.entry(key.clone()).or_default();
+                    record_held(st, &p, now(), interval);
+                    info!(
+                        folder = %f.path.display(), files = p.files, bytes = p.bytes, removed = p.removed,
+                        "small changes held back (backed up within {} h, or once 4 MB has changed)",
+                        hold::HOLD_SECS / 3600
+                    );
+                    statuses.save(&state)?;
+                    continue;
+                }
+                Ok(Outcome::Done(r)) => Ok(*r),
+                Err(e) => Err(e),
+            };
+            let busy = busy(&outcome);
             let st = statuses.folders.entry(key.clone()).or_default();
             if busy {
                 // A manual run holds the lock: try again shortly, not a failure.
@@ -414,7 +489,16 @@ pub fn set_interval(state: &mut State, minutes: u64) -> Result<()> {
         bail!("choose 15 to 1440 minutes");
     }
     state.config.backup_interval_secs = Some(minutes * 60);
-    state.save_config()
+    state.save_config()?;
+    // A shorter interval applies from the last run, not from when the old
+    // one would have been due.
+    let mut statuses = Statuses::load(state);
+    for st in statuses.folders.values_mut() {
+        if let (Some(next), Some(last)) = (st.next_run, st.last_try) {
+            st.next_run = Some(next.min(last + minutes as i64 * 60));
+        }
+    }
+    statuses.save(state)
 }
 
 /// Backs these folders up now, one after the other, recording each outcome
@@ -424,7 +508,8 @@ pub async fn run_now(state: &State, folders: &[FolderConfig]) -> Vec<(PathBuf, R
     let mut out = Vec::new();
     for f in folders {
         let outcome = run_folder(state, f).await;
-        if state.config.folders.iter().any(|c| c.path == f.path) {
+        // Busy (an automatic run or prune is on): says so, isn't a failure.
+        if !busy(&outcome) && state.config.folders.iter().any(|c| c.path == f.path) {
             let mut statuses = Statuses::load(state);
             record(statuses.folders.entry(folder_key(&f.path)).or_default(), &outcome, now(), interval);
             if let Err(e) = statuses.save(state) {
@@ -434,6 +519,23 @@ pub async fn run_now(state: &State, folders: &[FolderConfig]) -> Vec<(PathBuf, R
         out.push((f.path.clone(), outcome));
     }
     out
+}
+
+/// "waiting: 2 small changes (15 KB), backed up within 3 h 20 min", for
+/// `status` and the app.
+pub fn waiting_line(w: &Waiting, t: i64) -> String {
+    let left = (w.by - t).max(0);
+    let within = if left < 3600 {
+        format!("{} min", (left + 59) / 60)
+    } else {
+        format!("{} h {} min", left / 3600, (left % 3600) / 60)
+    };
+    let size = if w.bytes < 1_000_000 { format!("{} KB", w.bytes.div_ceil(1000)) } else { format!("{:.1} MB", w.bytes as f64 / 1e6) };
+    format!(
+        "waiting: {} small change{} ({size}), backed up within {within}, or sooner if more changes",
+        w.files,
+        if w.files == 1 { "" } else { "s" }
+    )
 }
 
 /// Status lines for `sparepact-agent status`.
@@ -470,6 +572,9 @@ pub fn describe(state: &State, t: i64) -> Vec<String> {
             line.push_str(&format!(", next {}", if n <= t { "now".to_string() } else { format!("in {} min", (n - t + 59) / 60) }));
         }
         out.push(line);
+        if let Some(w) = &st.waiting {
+            out.push(format!("    {}", waiting_line(w, t)));
+        }
         if let Some(e) = &st.last_error {
             out.push(format!("! {}: {e}", f.path.display()));
         }
@@ -494,6 +599,76 @@ mod tests {
         assert_eq!(waits, [300, 900, 3600, 3600]);
         assert_eq!(st.failures, 4);
         assert!(st.last_ok.is_none() && st.last_error.as_deref() == Some("boom"));
+    }
+
+    #[test]
+    fn a_held_run_is_checked_but_not_a_good_backup() {
+        let mut st = FolderStatus { last_ok: Some(500), failures: 2, ..Default::default() };
+        let p = Pending { files: 2, bytes: 15_000, since: Some(1000), ..Default::default() };
+        record_held(&mut st, &p, 2000, 3600);
+        assert_eq!((st.last_ok, st.last_try, st.failures), (Some(500), Some(2000), 0));
+        assert_eq!(st.next_run, Some(5600), "looks again after the interval");
+        assert_eq!(st.waiting, Some(Waiting { files: 2, bytes: 15_000, by: 1000 + hold::HOLD_SECS }));
+        // Due before the next interval: looks again then.
+        record_held(&mut st, &p, 1000 + hold::HOLD_SECS - 600, 3600);
+        assert_eq!(st.next_run, Some(1000 + hold::HOLD_SECS));
+        assert_eq!(
+            waiting_line(st.waiting.as_ref().unwrap(), 1000 + hold::HOLD_SECS - 600),
+            "waiting: 2 small changes (15 KB), backed up within 10 min, or sooner if more changes"
+        );
+        assert_eq!(
+            waiting_line(&Waiting { files: 1, bytes: 120, by: 20_000 }, 7_400),
+            "waiting: 1 small change (1 KB), backed up within 3 h 30 min, or sooner if more changes"
+        );
+        // The backup that follows clears it.
+        let ok: Result<RunResult> = Ok(RunResult {
+            snapshot: SnapshotRef {
+                id: "s".into(),
+                created: 1,
+                source_tag: "t".into(),
+                header: sparepact_backup::NodeRef { block: "b".into(), offset: 0, len: 0, hash: "h".into() },
+            },
+            header: SnapshotHeader {
+                format: 1,
+                id: "s".into(),
+                created: 1,
+                source: "/x".into(),
+                parent: None,
+                root: sparepact_backup::NodeRef { block: "b".into(), offset: 0, len: 0, hash: "h".into() },
+                files: 0,
+                dirs: 0,
+                bytes: 0,
+                skipped: Vec::new(),
+                partial: false,
+            },
+            stats: BackupStats::default(),
+            net: NetStats::default(),
+        });
+        record(&mut st, &ok, 20_000, 3600);
+        assert!(st.waiting.is_none() && st.last_ok == Some(20_000));
+    }
+
+    #[test]
+    fn a_manual_run_that_finds_another_running_is_not_a_failure() {
+        let e: Result<()> = Err(anyhow::anyhow!("another backup or prune is running (123 backup)"));
+        assert!(busy(&e));
+        assert!(!busy(&Err::<(), _>(anyhow::anyhow!("boom"))));
+        assert!(!busy(&Ok(())));
+    }
+
+    #[test]
+    fn a_shorter_interval_applies_from_the_last_run() {
+        let t = tempfile::tempdir().unwrap();
+        let mut state = State::create(t.path(), crate::state::tests::cfg(), &sparepact_protocol::auth::DeviceKey::generate(), None).unwrap();
+        let mut statuses = Statuses::default();
+        statuses.folders.insert("a".into(), FolderStatus { last_try: Some(10_000), next_run: Some(10_000 + 86_400), ..Default::default() });
+        statuses.folders.insert("b".into(), FolderStatus { last_try: Some(10_000), next_run: Some(10_100), ..Default::default() });
+        statuses.save(&state).unwrap();
+        set_interval(&mut state, 30).unwrap();
+        let s = Statuses::load(&state);
+        assert_eq!(s.folders["a"].next_run, Some(10_000 + 1800));
+        assert_eq!(s.folders["b"].next_run, Some(10_100), "an earlier time stays");
+        assert_eq!(state.config.backup_interval_secs, Some(1800));
     }
 
     #[test]

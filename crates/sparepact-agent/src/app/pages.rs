@@ -215,6 +215,10 @@ pub async fn home(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
                 let last = st.last_ok.map_or("never".to_string(), |ok| format!("{} · {} files, {}", ago(t, ok), st.files, size(st.bytes)));
                 let next = st.next_run.map_or("soon".to_string(), |n| if n <= t { "now".into() } else { format!("in {} min", (n - t + 59) / 60) });
                 write!(h, "<tr><td>{}</td><td>{}</td><td>{}</td></tr>", esc(&f.path.display().to_string()), esc(&last), esc(&next)).unwrap();
+                if let Some(w) = &st.waiting {
+                    let line = autobackup::waiting_line(w, t);
+                    write!(h, r#"<tr><td colspan="3" class="muted">{}. <b>Back up now</b> sends them straight away.</td></tr>"#, esc(&line)).unwrap();
+                }
                 if let Some(e) = &st.last_error {
                     write!(h, r#"<tr><td colspan="3" class="warn">{}</td></tr>"#, esc(e)).unwrap();
                 }
@@ -500,7 +504,8 @@ pub async fn folders(AxState(ctx): AxState<Ctx>, me: Me, Query(q): Query<PickQue
 <div class="row"><input type="text" name="skip" placeholder="skip patterns, comma-separated (optional)" style="width:28em"></div>
 <label><input type="checkbox" name="builtin" value="1" checked> leave out junk (caches, temp files, build output)</label>
 <div><button>Add folder</button></div></form>
-<h2>How often</h2><form class="card row" method="post" action="/folders/every">{c}Check every <input type="number" name="minutes" min="15" max="1440" value="{every}" style="width:6em"> minutes; only changes are uploaded. <button class="plain">Save</button></form>"#,
+<h2>How often</h2><form class="card row" method="post" action="/folders/every">{c}Check every <input type="number" name="minutes" min="15" max="1440" value="{every}" style="width:6em"> minutes; only changes are uploaded. <button class="plain">Save</button>
+<p class="muted">Small changes (under 4 MB) wait up to 4 hours, so the network isn't filled with tiny pieces; Back up now sends them straight away. Checking more often than every 60 minutes sends them every time.</p></form>"#,
         c = csrf_input(&me),
         pick = esc(&q.pick),
     )

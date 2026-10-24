@@ -598,7 +598,7 @@ impl Walker<'_> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Same {
+pub(crate) enum Same {
     /// Not read: the parent's entry is kept.
     Unchanged,
     /// Size and modified time match, but the inode or change time doesn't:
@@ -611,7 +611,7 @@ enum Same {
 /// parent snapshot (research/change-detection.md). A parent entry without an
 /// inode and change time (made before they were recorded, or on Windows)
 /// keeps the old rule: size and modified time.
-fn same_file(prev: &Entry, cur: &Entry, size: u64) -> Same {
+pub(crate) fn same_file(prev: &Entry, cur: &Entry, size: u64) -> Same {
     if prev.kind != Kind::File || prev.size != size || (prev.mtime_secs, prev.mtime_nanos) != (cur.mtime_secs, cur.mtime_nanos) {
         return Same::Changed;
     }
@@ -635,7 +635,7 @@ pub(crate) fn hash_file(path: &Path) -> io::Result<blake3::Hash> {
 /// snapshots oldest first: the newest, and if it's partial (an interrupted
 /// run) the last complete one too. Prune always keeps both. Headers that
 /// can't be read go to `unreadable`.
-fn walk_against<S: BlockStore, I: SnapshotIndex>(
+pub(crate) fn walk_against<S: BlockStore, I: SnapshotIndex>(
     repo: &Repo<S, I>,
     key: &MasterKey,
     refs: &[&SnapshotRef],

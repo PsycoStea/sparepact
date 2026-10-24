@@ -595,7 +595,8 @@ async fn real_main() -> Result<()> {
                 }
                 FolderCmd::List => {
                     let every = state.config.backup_interval_secs.unwrap_or(autobackup::DEFAULT_INTERVAL_SECS) / 60;
-                    println!("checked every {every} min; uploads only when something changed");
+                    println!("checked every {every} min; uploads only when something changed{}",
+                        if every >= autobackup::DEFAULT_INTERVAL_SECS / 60 { "; small changes (under 4 MB) wait up to 4 h (`sparepact-agent backup` sends them now)" } else { "" });
                     for f in &state.config.folders {
                         println!("{}", f.path.display());
                         let mut skips = f.skip.clone();
