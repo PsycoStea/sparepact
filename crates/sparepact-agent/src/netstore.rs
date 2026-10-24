@@ -1147,21 +1147,14 @@ impl Inner {
         Ok((footers, raced.ok.iter().map(|(_, n)| n).sum()))
     }
 
-    /// Writes plaintext bytes `*written..plain_end` of a data block to `out`
+    /// Writes plaintext bytes `out.n..plain_end` of a data block to `out`
     /// fetching only the pieces' beginning, in rounds (ranged-fetch.md).
     /// `Ok(false)`: a ranged read doesn't apply (an older coordinator, a tree
     /// block, or the whole block would be about as cheap); nothing charged
-    /// beyond what a whole fetch would be. `written` always says how far
-    /// `out` got, so a fallback can carry on from there.
-    fn read_prefix(
-        &self,
-        key: &MasterKey,
-        block_id: &str,
-        plain_end: u64,
-        out: &mut dyn Write,
-        dir: &Path,
-        written: &mut u64,
-    ) -> Result<bool> {
+    /// beyond what a whole fetch would be. Success or not, `out.n` says how
+    /// far `out` got (a decode can fail after writing part of a round), so a
+    /// fallback carries on from there.
+    fn read_prefix(&self, key: &MasterKey, block_id: &str, plain_end: u64, out: &mut Counted, dir: &Path) -> Result<bool> {
         // How big the pieces are, without tickets or a charge.
         let info: BlockLocation = self.rt.block_on(self.coord.get(&format!("/v0/blocks/{block_id}")))?;
         let payload = info.piece_len.saturating_sub(FOOTER_LEN as u64);
@@ -1188,9 +1181,9 @@ impl Inner {
                 .iter()
                 .map(|&i| File::open(dir.join(format!("p{i:02}.part"))).map(|f| (i, BufReader::new(f))))
                 .collect::<std::io::Result<Vec<_>>>()?;
-            let reached = decode_prefix(key, &footers[0], readers, have, *written, plain_end, out)
+            let skip = out.n;
+            let reached = decode_prefix(key, &footers[0], readers, have, skip, plain_end, out)
                 .with_context(|| format!("rebuilding the start of block {}", &block_id[..8]))?;
-            *written = (*written).max(reached);
             if reached >= plain_end {
                 break;
             }
@@ -1272,6 +1265,25 @@ fn next_end(payload: u64, plain_end: u64, have: u64, reached: u64, rounds: usize
     }
     let end = end.max((have + STRIPE).min(payload));
     if end as f64 >= payload as f64 * RANGE_WORTH { payload } else { end }
+}
+
+/// Counts what reaches `inner`: how far a ranged read really got, even when
+/// a round failed part way.
+struct Counted<'a> {
+    inner: &'a mut dyn Write,
+    n: u64,
+}
+
+impl Write for Counted<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.n += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 /// Passes on what comes after the first `skip` bytes: a whole fetch that
@@ -1364,10 +1376,16 @@ impl BlockStore for NetworkStore {
         if !ranged_fetch() {
             return self.get_block(key, id, out).map(|_| ());
         }
+        // A full block's worth: a ranged read would fetch it all anyway (see
+        // `first_end`), so don't spend the extra coordinator call.
+        if plain_end as f64 >= DEFAULT_BLOCK_LEN as f64 * RANGE_WORTH {
+            return self.get_block(key, id, out).map(|_| ());
+        }
         let block_id = hex::encode(id);
         let dir = self.scratch()?;
-        let mut written = 0;
-        let ranged = self.read_prefix(key, &block_id, plain_end, out, &dir, &mut written);
+        let mut counted = Counted { inner: out, n: 0 };
+        let ranged = self.read_prefix(key, &block_id, plain_end, &mut counted, &dir);
+        let (out, written) = (counted.inner, counted.n);
         let _ = fs::remove_dir_all(&dir);
         match ranged {
             Ok(true) => return Ok(()),
@@ -1586,6 +1604,21 @@ mod tests {
         // Always at least a row more, never past the payload, the whole payload when close.
         assert_eq!(next_end(payload, 1, STRIPE, 0, 2), 2 * STRIPE);
         assert_eq!(next_end(payload, 63 * MB, have, reached, 1), payload);
+    }
+
+    /// A ranged read that failed part way, then the whole block from the
+    /// start: what the writer counted is skipped, so `out` sees each byte once.
+    #[test]
+    fn a_fallback_carries_on_from_what_reached_the_writer() {
+        let block = b"0123456789abcdef";
+        let mut out = Vec::new();
+        let mut counted = Counted { inner: &mut out, n: 0 };
+        counted.write_all(&block[..7]).unwrap(); // then the round failed
+        let (inner, n) = (counted.inner, counted.n);
+        let mut rest = Skip { inner, skip: n };
+        rest.write_all(&block[..10]).unwrap();
+        rest.write_all(&block[10..]).unwrap();
+        assert_eq!(out, block);
     }
 
     #[test]

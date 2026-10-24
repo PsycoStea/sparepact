@@ -491,6 +491,23 @@ mod tests {
         assert!(matches!(r, Err(Error::Decrypt)), "{r:?}");
     }
 
+    /// A wrong byte further in fails only when its segment is reached: what
+    /// was written before the error is a correct start of the block, so a
+    /// caller counting bytes at its writer can carry on from there.
+    #[test]
+    fn a_failure_part_way_leaves_a_correct_start() {
+        let key = MasterKey::generate();
+        let (plain, mut pieces, f) = small_block(&key);
+        let have = 30 * f.stripe_len as u64;
+        // Row 12 of piece 3: sealed byte ~12 x 40,960 + 3 x 4,096, in segment 7.
+        pieces[3][12 * f.stripe_len as usize + 10] ^= 1;
+        let mut out = Vec::new();
+        let r = decode_prefix(&key, &f, prefix_of(&pieces, 0..DATA_SHARDS, have), have, 0, u64::MAX, &mut out);
+        assert!(matches!(r, Err(Error::Decrypt)), "{r:?}");
+        assert!(!out.is_empty(), "segments before the bad one were written");
+        assert_eq!(out, plain[..out.len()]);
+    }
+
     #[test]
     fn prefixes_must_be_whole_stripes_of_ten_pieces() {
         let key = MasterKey::generate();
