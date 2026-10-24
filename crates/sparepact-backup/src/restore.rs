@@ -620,8 +620,9 @@ impl Restorer<'_> {
     fn flush(&mut self) -> Result<()> {
         for (block, mut jobs) in std::mem::take(&mut self.jobs) {
             jobs.sort_by_key(|j| (j.offset, j.file));
+            let needed = jobs.iter().map(Job::end).max().unwrap_or(0);
             let mut d = Dispatcher { jobs, files: &self.batch, pos: 0, first: 0, open: HashMap::new() };
-            self.store.get_block(self.key, &parse_block_id(&block)?, &mut d)?;
+            self.store.get_block_upto(self.key, &parse_block_id(&block)?, needed, &mut d)?;
             d.finish(&block)?;
             self.stats.block_decodes += 1;
         }

@@ -49,11 +49,11 @@ use sparepact_backup::{
     BlockKind, BlockListing, BlockSink, BlockStore, NodeRef, SnapshotIndex, SnapshotRef, store::BlockId,
 };
 use sparepact_core::{
-    BlockInfo, BlockWriter, DecodeReport, EncodeOptions, MasterKey, decode_block,
+    BlockInfo, BlockWriter, DecodeReport, EncodeOptions, MasterKey, decode_block, decode_prefix,
     keys::random_bytes,
-    piece::verify_piece,
+    piece::{FOOTER_LEN, Footer, verify_piece},
     regenerate_pieces,
-    suite::{DATA_SHARDS, TOTAL_SHARDS},
+    suite::{DATA_SHARDS, DEFAULT_BLOCK_LEN, DEFAULT_STRIPE_LEN, SEGMENT_LEN, TAG_LEN, TOTAL_SHARDS},
 };
 use sparepact_protocol::{
     BlockKind as WireKind, BlockList, BlockLocation, CommitBlockRequest, CommittedPiece, DialInfo, HeaderPointer,
@@ -68,7 +68,7 @@ use crate::{
     coord::Coordinator,
     endpoint_addr,
     limits::{Dir, Lane},
-    pieces::{CUT_SHORT_BYTES, PIECE_ALPN, PieceStore, StoreHeader, Transfer, fetch_piece, store_piece},
+    pieces::{CUT_SHORT_BYTES, PIECE_ALPN, PieceStore, StoreHeader, Transfer, fetch_piece, fetch_piece_range, store_piece},
 };
 
 #[derive(Clone, Debug, Default)]
@@ -88,6 +88,11 @@ pub struct NetStats {
     /// cancelled or failed part way.
     pub spares: usize,
     pub cut_short_bytes: u64,
+    /// Blocks a restore read only the start of (ranged-fetch.md): how many,
+    /// the bytes fetched for them, and what fetching them whole would have been.
+    pub ranged_blocks: usize,
+    pub ranged_bytes: u64,
+    pub ranged_whole_bytes: u64,
     pub speeds: Speeds,
 }
 
@@ -972,21 +977,32 @@ impl Inner {
         Ok(len)
     }
 
+    /// Where a block's pieces are, with tickets for this endpoint (charged to
+    /// the download cap): fetch tickets for whole pieces, or range tickets
+    /// for payload bytes `start..end` (ranged-fetch.md).
+    async fn locate(&self, block_id: &str, range: Option<(u64, u64)>) -> Result<BlockLocation> {
+        // Fetch tickets are issued for this endpoint's identity, which donors
+        // check against the connection (exposing-the-coordinator.md D).
+        let fetcher = hex::encode(self.endpoint.id().as_bytes());
+        let mut path = format!("/v0/blocks/{block_id}?fetcher={fetcher}");
+        if let Some((start, end)) = range {
+            path.push_str(&format!("&range={start}-{end}"));
+        }
+        self.coord.get(&path).await.map_err(|e| {
+            // Over the download cap (download-caps.md): the coordinator's
+            // reason is the whole message.
+            match e.downcast_ref::<crate::coord::Refused>() {
+                Some(r) if r.status == 403 => anyhow::Error::new(OverCap(r.msg.clone())),
+                _ => e,
+            }
+        })
+    }
+
     /// Fetches the first 10 verified pieces of a block into `dir`
     /// (fetch-fastest-10.md): the 10 expected soonest, a spare from another
     /// holder for each piece that fails or is late, the rest cancelled.
     async fn download(&self, block_id: &str, dir: &Path) -> Result<(Vec<PathBuf>, WireKind)> {
-        // Fetch tickets are issued for this endpoint's identity, which donors
-        // check against the connection (exposing-the-coordinator.md D).
-        let fetcher = hex::encode(self.endpoint.id().as_bytes());
-        let loc: BlockLocation = self.coord.get(&format!("/v0/blocks/{block_id}?fetcher={fetcher}")).await.map_err(|e| {
-            // Over the download cap (download-caps.md): the coordinator's
-            // reason is the whole message.
-            match e.downcast_ref::<crate::coord::Refused>() {
-                Some(r) if r.status == 403 => anyhow!("{}", r.msg),
-                _ => e,
-            }
-        })?;
+        let loc = self.locate(block_id, None).await?;
         let me = self.local.as_ref().map(|(id, _)| id.as_str());
         let choices = self.choices(&loc.pieces, me);
         let order = fetch_order(&choices);
@@ -1031,6 +1047,250 @@ impl Inner {
         }
         self.stats.lock().unwrap().blocks_fetched += 1;
         Ok((ok, loc.kind))
+    }
+
+    /// Payload bytes `start..end` of one piece appended to `dest` (from this
+    /// device's own store if it holds it), with its footer checked against
+    /// the coordinator's record. Returns the footer and the bytes fetched.
+    #[allow(clippy::too_many_arguments)]
+    async fn fetch_range_one(
+        &self,
+        block_id: &str,
+        p: &PieceLocation,
+        piece_len: u64,
+        (start, end): (u64, u64),
+        dest: &Path,
+        me: Option<&str>,
+        gone: &Mutex<BTreeSet<String>>,
+    ) -> Result<(Footer, u64)> {
+        let (footer, transfer) = if Some(p.device_id.as_str()) == me {
+            let (_, store) = self.local.as_ref().ok_or_else(|| anyhow!("no local pieces"))?;
+            let (footer, file) = store.read_range(block_id, p.index, start, end).await?;
+            let mut out = tokio::fs::OpenOptions::new().create(true).append(true).open(dest).await?;
+            tokio::io::copy(&mut tokio::io::AsyncReadExt::take(file, end - start), &mut out).await?;
+            (footer, None)
+        } else {
+            let conn = self
+                .connection_noting(&p.device_id, &p.dial, Some((gone, "for this block")))
+                .await
+                .map_err(|e| anyhow!("piece {}: {e:#}", p.index))?;
+            let (footer, t) =
+                fetch_piece_range(&conn, block_id, p.index, start, end, p.range_ticket.as_ref(), dest, self.lane).await?;
+            (footer, Some(t))
+        };
+        let footer = Footer::from_bytes(&footer).map_err(|e| anyhow!("piece {}: {e}", p.index))?;
+        if footer.payload_hash.to_hex().as_str() != p.piece_hash
+            || hex::encode(footer.block_id) != block_id
+            || footer.index != p.index
+            || footer.payload_len + FOOTER_LEN as u64 != piece_len
+        {
+            bail!("piece {}: doesn't match the recorded fingerprint", p.index);
+        }
+        if let Some(t) = transfer {
+            self.stats.lock().unwrap().speeds.add(&t);
+            self.holders.lock().unwrap().entry(p.device_id.clone()).or_default().add(&t, Instant::now());
+        }
+        Ok((footer, end - start + FOOTER_LEN as u64))
+    }
+
+    /// One round of a ranged read into `dir`/pNN.part. The first round
+    /// races for the fastest 10 holders like a whole fetch; later rounds
+    /// continue those same 10 pieces (`chosen`), and any failure there ends
+    /// the ranged read. Returns the 10 pieces' footers and the bytes fetched.
+    async fn range_round(
+        &self,
+        block_id: &str,
+        loc: &BlockLocation,
+        range: (u64, u64),
+        chosen: &[u8],
+        dir: &Path,
+    ) -> Result<(Vec<Footer>, u64)> {
+        let me = self.local.as_ref().map(|(id, _)| id.as_str());
+        let gone = Mutex::new(BTreeSet::new());
+        let part = |index: u8| dir.join(format!("p{index:02}.part"));
+        if !chosen.is_empty() {
+            let got = try_join_all(chosen.iter().map(|&index| {
+                let gone = &gone;
+                async move {
+                    let p = loc.pieces.iter().find(|p| p.index == index).ok_or_else(|| anyhow!("piece {index}: no holder now"))?;
+                    self.fetch_range_one(block_id, p, loc.piece_len, range, &part(index), me, gone).await
+                }
+            }))
+            .await?;
+            let bytes = got.iter().map(|(_, n)| n).sum();
+            return Ok((got.into_iter().map(|(f, _)| f).collect(), bytes));
+        }
+        let choices = self.choices(&loc.pieces, me);
+        let order = fetch_order(&choices);
+        let footers = Mutex::new(Vec::new());
+        let fetch = |i: usize| {
+            let p = &loc.pieces[i];
+            let (gone, footers) = (&gone, &footers);
+            async move {
+                let dest = part(p.index);
+                let r = self.fetch_range_one(block_id, p, loc.piece_len, range, &dest, me, gone).await;
+                (i, r.map(|(f, n)| {
+                    footers.lock().unwrap().push(f);
+                    (dest, n)
+                }))
+            }
+        };
+        let raced = race(&order, &choices, first_fetches(), fetch, |d| self.note_trouble(d)).await;
+        let mut footers = footers.into_inner().unwrap();
+        // Only the 10 kept (a late one can arrive alongside the 10th).
+        let kept: HashSet<PathBuf> = raced.ok.iter().map(|(p, _)| p.clone()).collect();
+        footers.retain(|f| kept.contains(&part(f.index)));
+        self.stats.lock().unwrap().spares += raced.spares;
+        if footers.len() < DATA_SHARDS {
+            bail!("only {} of 16 pieces answered a range fetch ({})", footers.len(), raced.errors.join("; "));
+        }
+        Ok((footers, raced.ok.iter().map(|(_, n)| n).sum()))
+    }
+
+    /// Writes plaintext bytes `*written..plain_end` of a data block to `out`
+    /// fetching only the pieces' beginning, in rounds (ranged-fetch.md).
+    /// `Ok(false)`: a ranged read doesn't apply (an older coordinator, a tree
+    /// block, or the whole block would be about as cheap); nothing charged
+    /// beyond what a whole fetch would be. `written` always says how far
+    /// `out` got, so a fallback can carry on from there.
+    fn read_prefix(
+        &self,
+        key: &MasterKey,
+        block_id: &str,
+        plain_end: u64,
+        out: &mut dyn Write,
+        dir: &Path,
+        written: &mut u64,
+    ) -> Result<bool> {
+        // How big the pieces are, without tickets or a charge.
+        let info: BlockLocation = self.rt.block_on(self.coord.get(&format!("/v0/blocks/{block_id}")))?;
+        let payload = info.piece_len.saturating_sub(FOOTER_LEN as u64);
+        if info.kind != WireKind::Data || payload == 0 {
+            return Ok(false);
+        }
+        let Some(mut end) = first_end(payload, plain_end) else { return Ok(false) };
+        let (mut have, mut chosen, mut fetched, mut rounds) = (0u64, Vec::<u8>::new(), 0u64, 0);
+        loop {
+            let loc = self.rt.block_on(self.locate(block_id, Some((have, end))))?;
+            if loc.range != Some([have, end]) {
+                // An older coordinator: it handed out whole-piece tickets.
+                return Ok(false);
+            }
+            let (footers, bytes) = self.rt.block_on(self.range_round(block_id, &loc, (have, end), &chosen, dir))?;
+            fetched += bytes;
+            rounds += 1;
+            if footers.iter().any(|f| !f.same_block(&footers[0])) {
+                bail!("the pieces' footers describe different blocks");
+            }
+            chosen = footers.iter().map(|f| f.index).collect();
+            have = end;
+            let readers = chosen
+                .iter()
+                .map(|&i| File::open(dir.join(format!("p{i:02}.part"))).map(|f| (i, BufReader::new(f))))
+                .collect::<std::io::Result<Vec<_>>>()?;
+            let reached = decode_prefix(key, &footers[0], readers, have, *written, plain_end, out)
+                .with_context(|| format!("rebuilding the start of block {}", &block_id[..8]))?;
+            *written = (*written).max(reached);
+            if reached >= plain_end {
+                break;
+            }
+            if have >= payload {
+                bail!("block {} ends at {reached} but files need bytes up to {plain_end}", &block_id[..8]);
+            }
+            end = next_end(payload, plain_end, have, reached, rounds);
+        }
+        let mut s = self.stats.lock().unwrap();
+        s.blocks_fetched += 1;
+        s.pieces_down += DATA_SHARDS;
+        s.bytes_down += fetched;
+        s.ranged_blocks += 1;
+        s.ranged_bytes += fetched;
+        s.ranged_whole_bytes += info.piece_len * DATA_SHARDS as u64;
+        Ok(true)
+    }
+}
+
+/// The coordinator refused a fetch over the download cap; its reason is the
+/// whole message.
+#[derive(Debug)]
+struct OverCap(String);
+
+impl std::fmt::Display for OverCap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for OverCap {}
+
+/// Lab knob `SPAREPACT_LAB_FETCH=whole`: restores fetch whole pieces, as
+/// before ranged reads, to compare.
+fn ranged_fetch() -> bool {
+    std::env::var("SPAREPACT_LAB_FETCH").ok().as_deref() != Some("whole")
+}
+
+/// Ranged reads use whole stripe rows (`decode_prefix`): every block is
+/// written with the default stripe length.
+const STRIPE: u64 = DEFAULT_STRIPE_LEN as u64;
+
+/// Below this share of the payload a range is worth it; above, a ranged
+/// read fetches the whole payload in its last round (or a whole fetch).
+const RANGE_WORTH: f64 = 0.9;
+
+/// Payload bytes per piece that hold `compressed` bytes of the zstd
+/// stream: whole 64 KB segments with their tags, in whole stripe rows. As
+/// the measurements in ranged-fetch.md computed it.
+fn per_piece(compressed: u64, payload: u64) -> u64 {
+    let sealed = compressed.div_ceil(SEGMENT_LEN as u64).max(1) * (SEGMENT_LEN + TAG_LEN) as u64;
+    (sealed.div_ceil(DATA_SHARDS as u64 * STRIPE) * STRIPE).min(payload)
+}
+
+/// Round 1 of a ranged read (ranged-fetch.md): payload bytes per piece to
+/// reach plaintext `plain_end`, guessing the block compressed evenly and is
+/// a full 64 MB, plus a stripe row. `None` when that's most of the piece
+/// anyway: fetch it whole.
+fn first_end(payload: u64, plain_end: u64) -> Option<u64> {
+    let sealed = payload * DATA_SHARDS as u64;
+    let guess = (plain_end as f64 * sealed as f64 / DEFAULT_BLOCK_LEN as f64) as u64;
+    let end = per_piece(guess + DATA_SHARDS as u64 * STRIPE, payload);
+    (end < (payload as f64 * RANGE_WORTH) as u64).then_some(end)
+}
+
+/// The end for the round after `rounds` rounds reached plaintext `reached`
+/// with `have` payload bytes per piece. After round 1: the compression it
+/// saw, +15% and a row. After that: a bound that always reaches
+/// `plain_end` (zstd never grows data by more than a block of 128 KB plus
+/// 3 bytes per block). Always at least a row more; the whole payload once
+/// that's nearly all of it.
+fn next_end(payload: u64, plain_end: u64, have: u64, reached: u64, rounds: usize) -> u64 {
+    let bound = per_piece(plain_end + 128 * 1024 + plain_end / (128 * 1024) * 3 + 64, payload);
+    let mut end = bound;
+    if rounds == 1 && reached > 0 {
+        let seen = (have * DATA_SHARDS as u64) as f64 / reached as f64;
+        let guess = (plain_end as f64 * seen * 1.15) as u64;
+        end = per_piece(guess + DATA_SHARDS as u64 * STRIPE, payload).min(bound);
+    }
+    let end = end.max((have + STRIPE).min(payload));
+    if end as f64 >= payload as f64 * RANGE_WORTH { payload } else { end }
+}
+
+/// Passes on what comes after the first `skip` bytes: a whole fetch that
+/// carries on where a ranged read stopped.
+struct Skip<'a> {
+    inner: &'a mut dyn Write,
+    skip: u64,
+}
+
+impl Write for Skip<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let drop = self.skip.min(buf.len() as u64) as usize;
+        self.skip -= drop as u64;
+        self.inner.write_all(&buf[drop..])?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
     }
 }
 
@@ -1098,6 +1358,26 @@ impl BlockStore for NetworkStore {
         })();
         let _ = fs::remove_dir_all(&dir);
         result
+    }
+
+    fn get_block_upto(&self, key: &MasterKey, id: &BlockId, plain_end: u64, out: &mut dyn Write) -> Result<()> {
+        if !ranged_fetch() {
+            return self.get_block(key, id, out).map(|_| ());
+        }
+        let block_id = hex::encode(id);
+        let dir = self.scratch()?;
+        let mut written = 0;
+        let ranged = self.read_prefix(key, &block_id, plain_end, out, &dir, &mut written);
+        let _ = fs::remove_dir_all(&dir);
+        match ranged {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(e) if e.is::<OverCap>() => return Err(e),
+            // A wrong byte in a piece, a holder gone between rounds, an
+            // unknown request at an older donor: whole pieces, checked by hash.
+            Err(e) => warn!("block {}: reading only its start failed ({e:#}); fetching it whole", &block_id[..8]),
+        }
+        self.get_block(key, id, &mut Skip { inner: out, skip: written }).map(|_| ())
     }
 
     fn delete_block(&self, id: &BlockId) -> Result<()> {
@@ -1270,6 +1550,53 @@ impl SnapshotIndex for CoordIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const MB: u64 = 1 << 20;
+
+    /// Round 1 guesses from the block's average compression as a full 64 MB
+    /// block, plus a row; most of the piece means a whole fetch.
+    #[test]
+    fn first_round_guesses_from_the_blocks_compression() {
+        // A 64 MB block that compressed 3x: payload ~2.2 MB per piece.
+        let payload = 64 * MB / 3 / 10;
+        // The row of margin spills into a second row once AEAD tags are added.
+        assert_eq!(first_end(payload, 4096), Some(2 * STRIPE), "a file at the start");
+        let mid = first_end(payload, 32 * MB).unwrap();
+        assert_eq!(mid % STRIPE, 0);
+        assert!(mid >= payload / 2 && mid <= payload / 2 + 3 * STRIPE, "{mid} for half the block");
+        assert_eq!(first_end(payload, 62 * MB), None, "near the end: fetch it whole");
+        assert_eq!(first_end(STRIPE, 1), None, "a one-row piece: nothing to save");
+    }
+
+    #[test]
+    fn later_rounds_use_what_round_one_saw_then_a_bound() {
+        let payload = 64 * MB / 10; // incompressible block
+        let plain_end = 20 * MB;
+        let have = 3 * MB / 10 / STRIPE * STRIPE; // round 1 thought it compressed ~6x
+        let reached = 3 * MB;
+        let r2 = next_end(payload, plain_end, have, reached, 1);
+        assert_eq!(r2 % STRIPE, 0);
+        let seen = (plain_end as f64 * (have * 10) as f64 / reached as f64 * 1.15 / 10.0) as u64;
+        assert!(r2 >= seen && r2 <= seen + 3 * STRIPE, "{r2} vs {seen}");
+        // The bound: enough even for incompressible data, every segment's tag included.
+        let r3 = next_end(payload, plain_end, r2, plain_end - 1, 2);
+        let sealed = plain_end.div_ceil(SEGMENT_LEN as u64) * (SEGMENT_LEN + TAG_LEN) as u64;
+        assert!(r3 * 10 >= sealed && r3 >= r2, "{r3}");
+        assert_eq!(next_end(payload, plain_end, have, 0, 1), r3.max(next_end(payload, plain_end, have, 0, 2)), "nothing reached: the bound");
+        // Always at least a row more, never past the payload, the whole payload when close.
+        assert_eq!(next_end(payload, 1, STRIPE, 0, 2), 2 * STRIPE);
+        assert_eq!(next_end(payload, 63 * MB, have, reached, 1), payload);
+    }
+
+    #[test]
+    fn skip_drops_what_was_already_written() {
+        let mut out = Vec::new();
+        let mut s = Skip { inner: &mut out, skip: 5 };
+        s.write_all(b"abc").unwrap();
+        s.write_all(b"defgh").unwrap();
+        s.write_all(b"ij").unwrap();
+        assert_eq!(out, b"fghij");
+    }
 
     fn target(index: u8, device: &str) -> PieceTarget {
         PieceTarget {

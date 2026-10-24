@@ -44,6 +44,14 @@ pub trait BlockStore {
     fn begin_block(&self, key: &MasterKey, opts: &EncodeOptions, kind: BlockKind) -> Result<Box<dyn BlockSink + '_>>;
     /// Rebuilds a block from its stored pieces and streams the plaintext to `out`.
     fn get_block(&self, key: &MasterKey, id: &BlockId, out: &mut dyn Write) -> Result<DecodeReport>;
+    /// Streams the block's plaintext to `out` at least up to `plain_end`,
+    /// for a reader that needs no more. A network store fetches only the
+    /// pieces' beginning when that's enough (docs/research/ranged-fetch.md);
+    /// by default the whole block is rebuilt.
+    fn get_block_upto(&self, key: &MasterKey, id: &BlockId, plain_end: u64, out: &mut dyn Write) -> Result<()> {
+        let _ = plain_end;
+        self.get_block(key, id, out).map(|_| ())
+    }
     fn delete_block(&self, id: &BlockId) -> Result<()>;
     fn list_blocks(&self) -> Result<Vec<BlockListing>>;
 

@@ -6,10 +6,10 @@ use iroh::{Endpoint, endpoint::Connection};
 use sparepact_agent::{
     device_endpoint,
     locations::LocationConfig,
-    pieces::{PIECE_ALPN, PieceStore, StoreHeader, fetch_piece, store_piece},
+    pieces::{PIECE_ALPN, PieceStore, StoreHeader, fetch_piece, fetch_piece_range, store_piece},
     limits::Lane,
 };
-use sparepact_core::{EncodeOptions, MasterKey, encode_block, suite::TOTAL_SHARDS};
+use sparepact_core::{EncodeOptions, MasterKey, encode_block, piece::FOOTER_LEN, suite::TOTAL_SHARDS};
 use sparepact_protocol::{
     Ticket,
     auth::{DeviceKey, verify_receipt},
@@ -141,6 +141,50 @@ async fn store_receipt_fetch_and_delete() {
             .to_string()
             .contains("not held")
     );
+}
+
+/// Ranged fetch (ranged-fetch.md): the footer plus exactly the bytes the
+/// range ticket names, appended round after round; nothing outside it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_range_ticket_fetches_that_range_only() {
+    let t = tempfile::tempdir().unwrap();
+    let d = donor(t.path(), 10_000_000).await;
+    let (block, hs) = pieces(t.path());
+    let (ep, conn) = owner_conn(&d).await;
+    store_piece(&conn, &d.ticketed(&hs[5]), &t.path().join("p05.piece"), Lane::Free).await.unwrap();
+    let whole = std::fs::read(t.path().join("p05.piece")).unwrap();
+    let payload = whole.len() as u64 - FOOTER_LEN as u64;
+    let fetcher = hex::encode(ep.id().as_bytes());
+    let ticket = |s, e| d.coord.sign_fetch_range_ticket(&block, 5, &d.id, &fetcher, s, e, now() + 600);
+
+    let back = t.path().join("part");
+    for (s, e) in [(0, 1000), (1000, 4096), (4096, payload)] {
+        let (footer, transfer) =
+            fetch_piece_range(&conn, &block, 5, s, e, Some(&ticket(s, e)), &back, Lane::Free).await.unwrap();
+        assert_eq!(footer[..], whole[payload as usize..]);
+        assert_eq!(transfer.bytes, FOOTER_LEN as u64 + e - s);
+        assert_eq!(std::fs::read(&back).unwrap(), whole[..e as usize]);
+    }
+
+    let refused = |e: anyhow::Error| e.to_string();
+    // The ticket's range and no other.
+    let r = fetch_piece_range(&conn, &block, 5, 0, 2000, Some(&ticket(0, 1000)), &back, Lane::Free).await;
+    assert!(refused(r.unwrap_err()).contains("range ticket refused"));
+    // A whole-piece fetch ticket isn't a range ticket, and a range ticket
+    // can't fetch the whole piece.
+    let f = d.fetch_ticket(&block, 5, &ep);
+    let r = fetch_piece_range(&conn, &block, 5, 0, 1000, Some(&f), &back, Lane::Free).await;
+    assert!(refused(r.unwrap_err()).contains("range ticket refused"));
+    let r = fetch_piece(&conn, &block, 5, Some(&ticket(0, payload)), &t.path().join("whole"), Lane::Free).await;
+    assert!(refused(r.unwrap_err()).contains("fetch ticket refused"));
+    // Nothing past the payload (the footer isn't payload), and a ticket is needed.
+    let r = fetch_piece_range(&conn, &block, 5, 0, payload + 1, Some(&ticket(0, payload + 1)), &back, Lane::Free).await;
+    assert!(refused(r.unwrap_err()).contains("outside the piece"));
+    let r = fetch_piece_range(&conn, &block, 5, 0, 1000, None, &back, Lane::Free).await;
+    assert!(refused(r.unwrap_err()).contains("no range ticket"));
+    // A piece not held here.
+    let r = fetch_piece_range(&conn, &block, 6, 0, 10, Some(&d.coord.sign_fetch_range_ticket(&block, 6, &d.id, &fetcher, 0, 10, now() + 600)), &back, Lane::Free).await;
+    assert!(refused(r.unwrap_err()).contains("not held"));
 }
 
 #[tokio::test(flavor = "multi_thread")]

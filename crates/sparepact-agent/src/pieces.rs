@@ -8,6 +8,9 @@
 //! response: reply length (u32 LE) | reply JSON | [piece bytes for FETCH]
 //! ```
 //!
+//! FETCH_RANGE (docs/research/ranged-fetch.md) answers with the piece's
+//! footer, then payload bytes `start..end`, under a range ticket.
+//!
 //! A donor streams an incoming piece to a temp file, checks it fully
 //! (`verify_piece`: footer, payload hash, length) against what the owner
 //! claimed, and only then moves it into place and signs a receipt. Storing
@@ -31,10 +34,14 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail};
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use sparepact_core::{keys::random_bytes, piece::verify_piece, suite::TOTAL_SHARDS};
+use sparepact_core::{
+    keys::random_bytes,
+    piece::{FOOTER_LEN, verify_piece},
+    suite::TOTAL_SHARDS,
+};
 use sparepact_protocol::{
     HeldPiece, Ticket,
-    auth::{DeviceKey, verify_fetch_ticket, verify_store_ticket},
+    auth::{DeviceKey, verify_fetch_range_ticket, verify_fetch_ticket, verify_store_ticket},
     is_hex_id,
 };
 
@@ -50,6 +57,7 @@ use tokio::{
 pub const PIECE_ALPN: &[u8] = b"sparepact/piece/0";
 const OP_STORE: u8 = 1;
 const OP_FETCH: u8 = 2;
+const OP_FETCH_RANGE: u8 = 3;
 const MAX_FRAME: usize = 64 * 1024;
 const MAX_PIECE: u64 = 1 << 30;
 
@@ -71,6 +79,18 @@ struct FetchHeader {
     block_id: String,
     index: u8,
     /// The coordinator's permission for the connected endpoint to fetch it.
+    #[serde(default)]
+    ticket: Option<Ticket>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct FetchRangeHeader {
+    block_id: String,
+    index: u8,
+    /// Payload bytes `start..end` (the footer always comes too).
+    start: u64,
+    end: u64,
+    /// The coordinator's range ticket for exactly this range.
     #[serde(default)]
     ticket: Option<Ticket>,
 }
@@ -432,6 +452,11 @@ impl PieceStore {
                 self.fetch(&h, send, remote).await?;
                 Ok(None)
             }
+            OP_FETCH_RANGE => {
+                let h: FetchRangeHeader = read_frame(recv).await?;
+                self.fetch_range(&h, send, remote).await?;
+                Ok(None)
+            }
             other => bail!("unknown op {other}"),
         }
     }
@@ -562,6 +587,62 @@ impl PieceStore {
         send.finish()?;
         Ok(())
     }
+
+    async fn fetch_range(&self, h: &FetchRangeHeader, send: &mut SendStream, remote: &str) -> Result<()> {
+        check_addr(&h.block_id, h.index)?;
+        let refuse = |why: String| Reply { error: Some(why), ..Default::default() };
+        let allowed = self.ticket_key().and_then(|coord| match coord {
+            None => Ok(()),
+            Some(coord) => h.ticket.as_ref().map_or(Err("no range ticket from the coordinator".to_string()), |t| {
+                verify_fetch_range_ticket(&coord, &h.block_id, h.index, &self.key.device_id(), remote, h.start, h.end, t, now())
+                    .map_err(|e| format!("range ticket refused: {e}"))
+            }),
+        });
+        let reply = match allowed {
+            Err(why) => Err(refuse(why)),
+            Ok(()) => match self.read_range(&h.block_id, h.index, h.start, h.end).await {
+                Ok(r) => Ok(r),
+                Err(e) => Err(refuse(format!("{e:#}"))),
+            },
+        };
+        let (footer, mut file) = match reply {
+            Ok(r) => r,
+            Err(r) => {
+                write_frame(send, &r).await?;
+                send.finish()?;
+                return Ok(());
+            }
+        };
+        write_frame(send, &Reply { len: Some(FOOTER_LEN as u64 + h.end - h.start), ..Default::default() }).await?;
+        send.write_all(&footer).await?;
+        let mut left = h.end - h.start;
+        let mut buf = vec![0u8; 64 * 1024];
+        while left > 0 {
+            let want = left.min(buf.len() as u64) as usize;
+            file.read_exact(&mut buf[..want]).await?;
+            limits::take(Dir::Up, Lane::Others, want).await;
+            send.write_all(&buf[..want]).await?;
+            left -= want as u64;
+        }
+        send.finish()?;
+        Ok(())
+    }
+
+    /// A held piece's footer, and its file positioned at payload byte `start`.
+    pub async fn read_range(&self, block_id: &str, index: u8, start: u64, end: u64) -> Result<([u8; FOOTER_LEN], fs::File)> {
+        use tokio::io::AsyncSeekExt;
+        let Some((path, len)) = self.locate(block_id, index)? else { bail!("piece not held here") };
+        let payload = len.checked_sub(FOOTER_LEN as u64).context("piece too short")?;
+        if start > end || end > payload {
+            bail!("range {start}..{end} is outside the piece ({payload} bytes)");
+        }
+        let mut file = fs::File::open(&path).await.map_err(|_| anyhow!("piece not held here"))?;
+        let mut footer = [0u8; FOOTER_LEN];
+        file.seek(std::io::SeekFrom::Start(payload)).await?;
+        file.read_exact(&mut footer).await?;
+        file.seek(std::io::SeekFrom::Start(start)).await?;
+        Ok((footer, file))
+    }
 }
 
 async fn drain(recv: &mut RecvStream) {
@@ -647,6 +728,56 @@ pub async fn fetch_piece(
     let transfer = flight.done(conn, Dir::Down, lane, len);
     file.sync_all().await?;
     Ok(transfer)
+}
+
+/// Owner side: fetch payload bytes `start..end` of a piece under a range
+/// ticket, appending them to `dest`. Returns the piece's footer (unchecked:
+/// the caller compares it with the coordinator's record) and the transfer.
+#[allow(clippy::too_many_arguments)]
+pub async fn fetch_piece_range(
+    conn: &Connection,
+    block_id: &str,
+    index: u8,
+    start: u64,
+    end: u64,
+    ticket: Option<&Ticket>,
+    dest: &Path,
+    lane: Lane,
+) -> Result<([u8; FOOTER_LEN], Transfer)> {
+    let mut flight = Flight::start(conn, Dir::Down).fetching(conn, lane);
+    let (mut send, mut recv) = conn.open_bi().await?;
+    send.write_all(&[OP_FETCH_RANGE]).await?;
+    let h = FetchRangeHeader { block_id: block_id.to_string(), index, start, end, ticket: ticket.cloned() };
+    write_frame(&mut send, &h).await?;
+    send.finish()?;
+    let reply: Reply = read_frame(&mut recv).await.map_err(|e| anyhow!("piece {index}: no answer to a range fetch ({e:#})"))?;
+    if let Some(e) = reply.error {
+        bail!("piece {index}: {e}");
+    }
+    let len = reply.len.context("donor sent no length")?;
+    if len != FOOTER_LEN as u64 + end - start {
+        bail!("piece {index}: donor announced {len} bytes for a range of {}", end - start);
+    }
+    let mut footer = [0u8; FOOTER_LEN];
+    recv.read_exact(&mut footer).await.map_err(|e| anyhow!("piece {index}: {e}"))?;
+    let mut file = fs::OpenOptions::new().create(true).append(true).open(dest).await?;
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut got = FOOTER_LEN as u64;
+    while let Some(n) = recv.read(&mut buf).await? {
+        got += n as u64;
+        if got > len {
+            bail!("piece {index}: more data than announced");
+        }
+        file.write_all(&buf[..n]).await?;
+        flight.progress(n);
+        limits::take(Dir::Down, lane, n).await;
+    }
+    if got != len {
+        bail!("piece {index}: stream ended early ({got} of {len} bytes)");
+    }
+    let transfer = flight.done(conn, Dir::Down, lane, len);
+    file.sync_all().await?;
+    Ok((footer, transfer))
 }
 
 fn now() -> i64 {

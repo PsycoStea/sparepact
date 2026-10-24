@@ -99,6 +99,24 @@ impl DeviceKey {
         crate::Ticket { expires, signature: hex::encode(self.0.sign(&msg).to_bytes()) }
     }
 
+    /// The coordinator's ticket allowing `fetcher` to fetch payload bytes
+    /// `start..end` of this piece from `holder` (docs/research/ranged-fetch.md).
+    /// A different message from a fetch ticket, so it never allows the whole piece.
+    #[allow(clippy::too_many_arguments)] // one per field the ticket covers
+    pub fn sign_fetch_range_ticket(
+        &self,
+        block_id: &str,
+        index: u8,
+        holder: &str,
+        fetcher: &str,
+        start: u64,
+        end: u64,
+        expires: i64,
+    ) -> crate::Ticket {
+        let msg = fetch_range_ticket_message(block_id, index, holder, fetcher, start, end, expires);
+        crate::Ticket { expires, signature: hex::encode(self.0.sign(&msg).to_bytes()) }
+    }
+
     /// A donor's receipt for a piece it now holds.
     pub fn sign_receipt(&self, block_id: &str, index: u8, piece_hash: &str, piece_len: u64) -> String {
         hex::encode(self.0.sign(&receipt_message(block_id, index, piece_hash, piece_len)).to_bytes())
@@ -138,6 +156,19 @@ pub fn store_ticket_message(
 
 pub fn fetch_ticket_message(block_id: &str, index: u8, holder: &str, fetcher: &str, expires: i64) -> Vec<u8> {
     format!("sparepact-v0-fetch-ticket\n{block_id}\n{index}\n{holder}\n{fetcher}\n{expires}").into_bytes()
+}
+
+pub fn fetch_range_ticket_message(
+    block_id: &str,
+    index: u8,
+    holder: &str,
+    fetcher: &str,
+    start: u64,
+    end: u64,
+    expires: i64,
+) -> Vec<u8> {
+    format!("sparepact-v0-fetch-range-ticket\n{block_id}\n{index}\n{holder}\n{fetcher}\n{start}\n{end}\n{expires}")
+        .into_bytes()
 }
 
 /// Checks a store ticket against the coordinator's key and what is actually
@@ -180,6 +211,29 @@ pub fn verify_fetch_ticket(
     let sig = parse_signature(&ticket.signature).ok_or(AuthError::BadSignature)?;
     key.verify_strict(&fetch_ticket_message(block_id, index, holder, fetcher, ticket.expires), &sig)
         .map_err(|_| AuthError::BadSignature)
+}
+
+/// Checks a range ticket: payload bytes `start..end` of this piece, held
+/// here, for the endpoint that is actually connected, before it expires.
+#[allow(clippy::too_many_arguments)] // one per field the ticket covers
+pub fn verify_fetch_range_ticket(
+    coordinator_key: &str,
+    block_id: &str,
+    index: u8,
+    holder: &str,
+    fetcher: &str,
+    start: u64,
+    end: u64,
+    ticket: &crate::Ticket,
+    now: i64,
+) -> Result<(), AuthError> {
+    if ticket.expires < now {
+        return Err(AuthError::Expired);
+    }
+    let key = parse_device_id(coordinator_key)?;
+    let sig = parse_signature(&ticket.signature).ok_or(AuthError::BadSignature)?;
+    let msg = fetch_range_ticket_message(block_id, index, holder, fetcher, start, end, ticket.expires);
+    key.verify_strict(&msg, &sig).map_err(|_| AuthError::BadSignature)
 }
 
 pub fn parse_device_id(device_id: &str) -> Result<VerifyingKey, AuthError> {
@@ -346,5 +400,25 @@ mod tests {
         assert_eq!(verify_fetch_ticket(&k, &b, 3, "donor", "someone-else", &f, 400), Err(AuthError::BadSignature));
         // A store ticket is not a fetch ticket.
         assert_eq!(verify_fetch_ticket(&k, &b, 3, "donor", "fetcher", &t, 400), Err(AuthError::BadSignature));
+
+        let r = coord.sign_fetch_range_ticket(&b, 3, "donor", "fetcher", 0, 65536, 500);
+        assert_eq!(verify_fetch_range_ticket(&k, &b, 3, "donor", "fetcher", 0, 65536, &r, 400), Ok(()));
+        assert_eq!(verify_fetch_range_ticket(&k, &b, 3, "donor", "fetcher", 0, 65536, &r, 501), Err(AuthError::Expired));
+        for (idx, holder, fetcher, start, end) in [
+            (4, "donor", "fetcher", 0, 65536),
+            (3, "other", "fetcher", 0, 65536),
+            (3, "donor", "someone-else", 0, 65536),
+            (3, "donor", "fetcher", 1, 65536),
+            (3, "donor", "fetcher", 0, 65537),
+        ] {
+            assert_eq!(
+                verify_fetch_range_ticket(&k, &b, idx, holder, fetcher, start, end, &r, 400),
+                Err(AuthError::BadSignature)
+            );
+        }
+        // A range ticket never fetches the whole piece, and a fetch ticket is
+        // not a range ticket.
+        assert_eq!(verify_fetch_ticket(&k, &b, 3, "donor", "fetcher", &r, 400), Err(AuthError::BadSignature));
+        assert_eq!(verify_fetch_range_ticket(&k, &b, 3, "donor", "fetcher", 0, 65536, &f, 400), Err(AuthError::BadSignature));
     }
 }

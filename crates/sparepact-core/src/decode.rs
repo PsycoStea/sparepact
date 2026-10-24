@@ -57,6 +57,88 @@ pub fn decode_block<R: Read + Seek, W: Write>(master: &MasterKey, pieces: Vec<R>
     Ok(DecodeReport { block_id, plain_len, used: used.iter().map(|&i| i as u8).collect(), missing, rejected })
 }
 
+/// Rebuilds the start of a block from the first `have` payload bytes of 10
+/// of its pieces (a ranged fetch, docs/research/ranged-fetch.md) and writes
+/// plaintext bytes `skip..plain_end` to `out`, so a caller fetching in rounds
+/// passes what it already wrote as `skip` and `out` sees each byte once.
+///
+/// `have` is a whole number of stripes, or the whole payload. A prefix can't
+/// be checked against the payload hash: the caller checks `footer` against
+/// the coordinator's record, and a wrong byte in the pieces surfaces as
+/// [`Error::Decrypt`] (every segment carries its own tag).
+///
+/// Returns how far the plaintext got, at most `plain_end`. Less means the
+/// prefix ran out (fetch more), or, with the whole payload, that the block
+/// is shorter.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_prefix<R: Read, W: Write + ?Sized>(
+    master: &MasterKey,
+    footer: &Footer,
+    readers: Vec<(u8, R)>,
+    have: u64,
+    skip: u64,
+    plain_end: u64,
+    out: &mut W,
+) -> Result<u64> {
+    let mut indices: Vec<u8> = readers.iter().map(|(i, _)| *i).collect();
+    indices.sort_unstable();
+    indices.dedup();
+    if readers.len() != DATA_SHARDS || indices.len() != DATA_SHARDS || indices.iter().any(|&i| i as usize >= TOTAL_SHARDS) {
+        return Err(Error::Options(format!("need {DATA_SHARDS} distinct pieces")));
+    }
+    let stripe = footer.stripe_len as u64;
+    if have > footer.payload_len || (have < footer.payload_len && have % stripe != 0) {
+        return Err(Error::Options("a prefix must be whole stripes or the whole payload".into()));
+    }
+    // What the prefix holds: whole stripe rows of ciphertext.
+    let mut avail = footer.clone();
+    if have < footer.payload_len {
+        avail.sealed_len = have / stripe * DATA_SHARDS as u64 * stripe;
+    }
+
+    let buf_len = (footer.stripe_len as usize).max(8 * 1024);
+    let mut readers: Vec<(usize, BufReader<R>)> =
+        readers.into_iter().map(|(i, r)| (i as usize, BufReader::with_capacity(buf_len, r))).collect();
+    readers.sort_by_key(|(i, _)| *i);
+    let cipher = XChaCha20Poly1305::new(&master.block_key(&footer.block_id));
+    let unstriper = Unstriper::new(readers, &avail);
+    let mut opener =
+        Opener::new(cipher, &footer.nonce_prefix, aad(&footer.block_id), unstriper, footer.sealed_len);
+    opener.avail_left = avail.sealed_len;
+    let mut zstd = zstd::stream::read::Decoder::new(opener)?;
+
+    let (mut pos, mut buf) = (0u64, vec![0u8; 64 * 1024]);
+    while pos < plain_end {
+        let want = (plain_end - pos).min(buf.len() as u64) as usize;
+        let n = match zstd.read(&mut buf[..want]) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.get_ref().is_some_and(|inner| inner.is::<PrefixEnd>()) => break,
+            Err(e) => return Err(from_io(e)),
+        };
+        let end = pos + n as u64;
+        if end > skip {
+            let from = skip.saturating_sub(pos) as usize;
+            out.write_all(&buf[from..n])?;
+        }
+        pos = end;
+    }
+    out.flush()?;
+    Ok(pos)
+}
+
+/// Carried through zstd's reader when a prefix runs out (see [`decode_prefix`]).
+#[derive(Debug)]
+struct PrefixEnd;
+
+impl std::fmt::Display for PrefixEnd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("end of the fetched prefix")
+    }
+}
+
+impl std::error::Error for PrefixEnd {}
+
 /// A block's verified pieces, by index.
 pub(crate) struct Gathered<R> {
     pub block_id: [u8; 16],
@@ -204,6 +286,9 @@ pub(crate) struct Opener<R: Read> {
     inner: R,
     aad: [u8; 17],
     remaining: u64,
+    /// Sealed bytes `inner` can supply: less than `remaining` for a prefix,
+    /// which ends before a segment that isn't wholly there.
+    avail_left: u64,
     seg: Vec<u8>,
     plain: Vec<u8>,
     pos: usize,
@@ -222,6 +307,7 @@ impl<R: Read> Opener<R> {
             inner,
             aad,
             remaining: sealed_len,
+            avail_left: sealed_len,
             seg: Vec::with_capacity(SEGMENT_LEN + TAG_LEN),
             plain: Vec::new(),
             pos: 0,
@@ -238,9 +324,13 @@ impl<R: Read> Opener<R> {
         if n < TAG_LEN {
             return Err(io::Error::other(DecryptFailed));
         }
+        if n as u64 > self.avail_left {
+            return Err(io::Error::other(PrefixEnd));
+        }
         self.seg.resize(n, 0);
         self.inner.read_exact(&mut self.seg)?;
         self.remaining -= n as u64;
+        self.avail_left -= n as u64;
 
         let payload = Payload { msg: &self.seg, aad: &self.aad };
         let result = if last {
@@ -308,6 +398,109 @@ mod tests {
             opener.read_to_end(&mut back).unwrap();
             assert_eq!(back, data, "length {n}");
         }
+    }
+
+    /// A block of ~3.5 MB (compressible text with incompressible runs) in
+    /// small stripes, so prefixes cross many stripe rows and AEAD segments.
+    fn small_block(key: &MasterKey) -> (Vec<u8>, Vec<Vec<u8>>, Footer) {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut noise = |n: usize| -> Vec<u8> {
+            (0..n)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    x as u8
+                })
+                .collect()
+        };
+        let mut plain = Vec::new();
+        for i in 0..40_000u32 {
+            plain.extend_from_slice(format!("line {i} of a test file, fairly compressible\n").as_bytes());
+            if i % 4_000 == 0 {
+                plain.extend(noise(150_000 + i as usize));
+            }
+        }
+        let opts = crate::EncodeOptions { stripe_len: 4096, ..Default::default() };
+        let (_, pieces) = crate::encode_block(key, &mut &plain[..], vec![Vec::new(); TOTAL_SHARDS], &opts).unwrap();
+        let tail: [u8; crate::piece::FOOTER_LEN] = pieces[0][pieces[0].len() - crate::piece::FOOTER_LEN..].try_into().unwrap();
+        (plain, pieces, Footer::from_bytes(&tail).unwrap())
+    }
+
+    fn prefix_of(pieces: &[Vec<u8>], indices: impl Iterator<Item = usize>, have: u64) -> Vec<(u8, &[u8])> {
+        indices.map(|i| (i as u8, &pieces[i][..have as usize])).collect()
+    }
+
+    /// Every prefix decodes to exactly the start of the block, further for
+    /// longer prefixes, and the whole payload to all of it; with data pieces
+    /// and with parity in their place.
+    #[test]
+    fn prefixes_decode_to_the_start_of_the_block() {
+        let key = MasterKey::generate();
+        let (plain, pieces, f) = small_block(&key);
+        assert!(f.payload_len > 40 * f.stripe_len as u64, "the test needs many stripe rows");
+        for lost in [0usize, 6] {
+            let mut last = 0;
+            let mut have = 0;
+            loop {
+                let have_now = have.min(f.payload_len);
+                let mut out = Vec::new();
+                let got = decode_prefix(&key, &f, prefix_of(&pieces, lost..lost + DATA_SHARDS, have_now), have_now, 0, u64::MAX, &mut out)
+                    .unwrap();
+                assert_eq!(out, plain[..got as usize], "have {have_now}, lost {lost}");
+                assert!(got >= last, "longer prefixes reach further");
+                last = got;
+                if have_now == f.payload_len {
+                    assert_eq!(got, plain.len() as u64);
+                    break;
+                }
+                have += 3 * f.stripe_len as u64;
+            }
+        }
+    }
+
+    /// Rounds: each round decodes from the start and writes only what's new,
+    /// stopping at `plain_end`.
+    #[test]
+    fn rounds_write_each_byte_once() {
+        let key = MasterKey::generate();
+        let (plain, pieces, f) = small_block(&key);
+        let stripe = f.stripe_len as u64;
+        let plain_end = plain.len() as u64 * 2 / 3;
+        let (mut out, mut done, mut have) = (Vec::new(), 0u64, 0u64);
+        while done < plain_end {
+            have = (have + 7 * stripe).min(f.payload_len);
+            done = decode_prefix(&key, &f, prefix_of(&pieces, 0..DATA_SHARDS, have), have, done, plain_end, &mut out).unwrap();
+        }
+        assert_eq!(done, plain_end);
+        assert_eq!(out, plain[..plain_end as usize]);
+        assert!(have < f.payload_len, "two thirds of the block needs less than the whole payload");
+    }
+
+    /// A wrong byte in a prefix can't come out as plaintext.
+    #[test]
+    fn a_tampered_prefix_fails_to_decrypt() {
+        let key = MasterKey::generate();
+        let (_, mut pieces, f) = small_block(&key);
+        let have = 20 * f.stripe_len as u64;
+        pieces[3][100] ^= 1;
+        let r = decode_prefix(&key, &f, prefix_of(&pieces, 0..DATA_SHARDS, have), have, 0, u64::MAX, &mut Vec::new());
+        assert!(matches!(r, Err(Error::Decrypt)), "{r:?}");
+        // Also through a parity rebuild.
+        let r = decode_prefix(&key, &f, prefix_of(&pieces, 3..13, have), have, 0, u64::MAX, &mut Vec::new());
+        assert!(matches!(r, Err(Error::Decrypt)), "{r:?}");
+    }
+
+    #[test]
+    fn prefixes_must_be_whole_stripes_of_ten_pieces() {
+        let key = MasterKey::generate();
+        let (_, pieces, f) = small_block(&key);
+        let odd = f.stripe_len as u64 + 2;
+        assert!(decode_prefix(&key, &f, prefix_of(&pieces, 0..DATA_SHARDS, odd), odd, 0, 1, &mut Vec::new()).is_err());
+        let s = f.stripe_len as u64;
+        assert!(decode_prefix(&key, &f, prefix_of(&pieces, 0..9, s), s, 0, 1, &mut Vec::new()).is_err());
+        let twice: Vec<(u8, &[u8])> = (0..10).map(|i| ((i % 9) as u8, &pieces[i][..s as usize])).collect();
+        assert!(decode_prefix(&key, &f, twice, s, 0, 1, &mut Vec::new()).is_err());
     }
 
     /// Stripe boundaries: every sealed length from 0 to several stripes,

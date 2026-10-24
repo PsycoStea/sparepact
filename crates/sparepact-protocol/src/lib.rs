@@ -593,6 +593,11 @@ pub struct BlockLocation {
     pub piece_len: u64,
     pub created_at: i64,
     pub pieces: Vec<PieceLocation>,
+    /// Payload bytes `[start, end)` of each piece that the pieces'
+    /// `range_ticket`s allow (asked for with `&range=start-end`,
+    /// docs/research/ranged-fetch.md). Older coordinators never send one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range: Option<[u64; 2]>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -606,6 +611,10 @@ pub struct PieceLocation {
     /// from its holder; the holder refuses without it.
     #[serde(default)]
     pub fetch_ticket: Option<Ticket>,
+    /// With a ranged request: lets the fetcher fetch `BlockLocation::range`
+    /// of this piece only. `fetch_ticket` is then absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range_ticket: Option<Ticket>,
     /// How fast this holder served pieces to the fetching device before
     /// (else to anyone), in kbps: a hint for choosing which 10 pieces to
     /// fetch first (fetch-fastest-10.md). Absent: not measured yet.
