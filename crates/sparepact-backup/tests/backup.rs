@@ -10,6 +10,7 @@ use sparepact_backup::{
     backup::skip_matches, prune, restore, store::parse_block_id, walk,
 };
 use sparepact_core::{EncodeOptions, MasterKey, suite::PARITY_SHARDS};
+use sparepact_backup::{names::Rules, restore::restore_batched};
 
 /// "Now" for each test. Real time, because prune compares block ages (from
 /// the block store) against the `now` it is given.
@@ -513,10 +514,46 @@ fn many_files_restore_in_batches() {
         write(&e.src, &format!("many/d{:02}/f{i:05}.txt", i % 50), format!("{i}").as_bytes());
     }
     let (_, h, _) = backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
-    let rs = restore(&e.repo, &e.key, &h, &e.out, None).unwrap();
+    // Small batches, so the restore crosses batch boundaries.
+    fs::create_dir_all(&e.out).unwrap();
+    let rs = restore_batched(&e.repo, &e.key, &h, &e.out, None, Rules::probe(&e.out), 2048).unwrap();
     assert!(rs.failed.is_empty());
     assert_eq!(rs.verified, 5_106);
     assert_eq!(tree(&e.src), tree(&e.out));
+}
+
+/// After incremental backups, a block holds files from all over the folder:
+/// a full restore must still rebuild each data block once (it rebuilt them
+/// once per batch, up to 2.7x, with batches of ~2,000 files).
+#[test]
+fn a_full_restore_rebuilds_each_block_once_after_incremental_backups() {
+    let e = env();
+    for i in 0..3_000 {
+        write(&e.src, &format!("many/d{:02}/f{i:05}.txt", i % 30), format!("file {i}").as_bytes());
+    }
+    backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
+    // Ten hourly runs, each changing 100 files spread over every folder.
+    let mut h = None;
+    for run in 1..=10 {
+        for i in (run..3_000).step_by(30) {
+            write(&e.src, &format!("many/d{:02}/f{i:05}.txt", i % 30), format!("file {i} run {run}").as_bytes());
+        }
+        h = Some(backup(&e.repo, &e.key, &e.src, &opts(), t0() + run as i64 * 3600).unwrap().1);
+    }
+    let h = h.unwrap();
+    let blocks: std::collections::HashSet<String> =
+        listing(&e, &h).values().flat_map(|en| en.extents.iter().map(|x| x.block.clone())).collect();
+    let rs = restore(&e.repo, &e.key, &h, &e.out, None).unwrap();
+    assert!(rs.failed.is_empty(), "{:?}", rs.failed);
+    assert_eq!(rs.block_decodes, blocks.len(), "each of {} data blocks once", blocks.len());
+    assert_eq!(tree(&e.src), tree(&e.out));
+
+    // With small batches the same restore rebuilds blocks again: the case
+    // this guards against.
+    let again = e.out.join("../out-small");
+    fs::create_dir_all(&again).unwrap();
+    let rs = restore_batched(&e.repo, &e.key, &h, &again, None, Rules::probe(&again), 512).unwrap();
+    assert!(rs.block_decodes > blocks.len(), "{} decodes for {} blocks", rs.block_decodes, blocks.len());
 }
 
 // ---- Automatic backups: skip list and checkpoints (docs/research/automatic-backups.md) ----
@@ -624,7 +661,7 @@ fn an_interrupted_backup_resumes_from_its_checkpoint() {
 // macOS runs are in the lab.
 
 #[cfg(unix)]
-use sparepact_backup::{names::Rules, restore::restore_with};
+use sparepact_backup::restore::restore_with;
 
 #[cfg(unix)]
 const ONTO_WINDOWS: Rules = Rules { windows: true, fold_case: true, fold_unicode: false };

@@ -39,7 +39,12 @@ use crate::{
     tree::{ATTRS_KEPT, Entry, Kind, Node, NodeRef, SnapshotHeader, TreeReader},
 };
 
-const BATCH_FILES: usize = 2048;
+/// About 0.45 KB of memory per queued file (measured 2026-10-24: +32 MB for
+/// 70,000 files). A restore of up to this many files rebuilds each data block
+/// once; with smaller batches, a block holding files from all over the folder
+/// (as incremental backups make) was rebuilt once per batch, up to 2.7x
+/// (research/efficiency.md).
+const BATCH_FILES: usize = 65_536;
 
 /// Written into the restore folder when a restore renamed, skipped or chose
 /// anything (numbered if one is there already).
@@ -188,7 +193,23 @@ pub fn restore_with<S: BlockStore, I: SnapshotIndex>(
     include: Option<&str>,
     rules: Rules,
 ) -> Result<RestoreStats> {
-    run(repo, key, header, target, include, rules, Mode::Restore { answers: HashMap::new(), known: None }).map(|(s, _)| s)
+    restore_batched(repo, key, header, target, include, rules, BATCH_FILES)
+}
+
+/// [`restore_with`] with batches of about `batch_files` files instead of
+/// [`BATCH_FILES`], so tests can cross batch boundaries with few files.
+#[doc(hidden)]
+pub fn restore_batched<S: BlockStore, I: SnapshotIndex>(
+    repo: &Repo<S, I>,
+    key: &MasterKey,
+    header: &SnapshotHeader,
+    target: &Path,
+    include: Option<&str>,
+    rules: Rules,
+    batch_files: usize,
+) -> Result<RestoreStats> {
+    let mode = Mode::Restore { answers: HashMap::new(), known: None };
+    run(repo, key, header, target, include, rules, mode, batch_files).map(|(s, _)| s)
 }
 
 /// Finds the conflicts restoring into `target` would meet, writing nothing
@@ -222,7 +243,7 @@ pub fn scan_with<S: BlockStore, I: SnapshotIndex>(
         // Nothing there, and no two names of the backup can be one name.
         return Ok(Scan { conflicts: Vec::new(), rules, same: HashMap::new() });
     }
-    let (_, check) = run(repo, key, header, target, include, rules, Mode::Check(Check::default()))?;
+    let (_, check) = run(repo, key, header, target, include, rules, Mode::Check(Check::default()), BATCH_FILES)?;
     let check = check.expect("a check returns what it found");
     Ok(Scan { conflicts: check.conflicts, rules, same: check.same })
 }
@@ -242,7 +263,7 @@ pub fn restore_choosing<S: BlockStore, I: SnapshotIndex>(
 ) -> Result<RestoreStats> {
     let answers = scan.conflicts.iter().zip(keep).map(|(c, k)| (c.path.clone(), (*k, c.clone()))).collect();
     let mode = Mode::Restore { answers, known: Some(scan.same.clone()) };
-    run(repo, key, header, target, include, scan.rules, mode).map(|(s, _)| s)
+    run(repo, key, header, target, include, scan.rules, mode, BATCH_FILES).map(|(s, _)| s)
 }
 
 #[derive(Default)]
@@ -262,6 +283,7 @@ enum Mode {
     },
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run<S: BlockStore, I: SnapshotIndex>(
     repo: &Repo<S, I>,
     key: &MasterKey,
@@ -270,6 +292,7 @@ fn run<S: BlockStore, I: SnapshotIndex>(
     include: Option<&str>,
     rules: Rules,
     mode: Mode,
+    batch_files: usize,
 ) -> Result<(RestoreStats, Option<Check>)> {
     let store: &dyn BlockStore = repo.store();
     let mut reader = TreeReader::new(store, key);
@@ -283,6 +306,7 @@ fn run<S: BlockStore, I: SnapshotIndex>(
         stats: RestoreStats::default(),
         dir_meta: Vec::new(),
         replacing: HashSet::new(),
+        batch_files: batch_files.max(1),
     };
     if !r.checking() {
         fs::create_dir_all(target)?;
@@ -367,6 +391,8 @@ struct Restorer<'s> {
     dir_meta: Vec<(PathBuf, Entry)>,
     /// Files being replaced with the backup's: each by one file only.
     replacing: HashSet<PathBuf>,
+    /// Files per batch (about): [`BATCH_FILES`] outside tests.
+    batch_files: usize,
 }
 
 impl Restorer<'_> {
@@ -574,7 +600,7 @@ impl Restorer<'_> {
             return Ok(());
         }
         let new_block = e.extents.first().is_some_and(|x| !self.jobs.contains_key(&x.block));
-        if self.batch.len() >= 4 * BATCH_FILES || (self.batch.len() >= BATCH_FILES && new_block) {
+        if self.batch.len() >= 4 * self.batch_files || (self.batch.len() >= self.batch_files && new_block) {
             self.flush()?;
         }
         let (fi, mut file_offset) = (self.batch.len(), 0);
