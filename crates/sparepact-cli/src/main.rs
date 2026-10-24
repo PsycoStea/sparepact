@@ -131,8 +131,9 @@ fn main() -> Result<()> {
             }
             println!("  {} files ({:.1} MB), {} folders, {} skipped ({} online-only)", s.files, mb(s.bytes), s.dirs, s.skipped, s.online_only);
             println!(
-                "  {} unchanged, {} deduplicated, {} packed ({:.1} MB into {} new data block(s))",
+                "  {} unchanged{}, {} deduplicated, {} packed ({:.1} MB into {} new data block(s))",
                 s.unchanged,
+                if s.rechecked > 0 { format!(", {} read again to check ({} same content)", s.rechecked, s.rechecked_same) } else { String::new() },
                 s.deduplicated,
                 s.packed_files,
                 mb(s.packed_bytes),

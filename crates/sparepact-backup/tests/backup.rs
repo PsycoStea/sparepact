@@ -409,6 +409,60 @@ fn unreadable_previous_snapshot_falls_back_to_a_full_backup() {
     assert_eq!(tree(&e.src), tree(&e.out));
 }
 
+/// Rewrites `rel` with `data` (same size) and puts its modified time back,
+/// as `rsync -t`, `cp -p` or `touch -r` would.
+fn rewrite_keeping_mtime(root: &Path, rel: &str, data: &[u8]) {
+    let p = root.join(rel);
+    let before = fs::metadata(&p).unwrap();
+    assert_eq!(before.len(), data.len() as u64);
+    fs::write(&p, data).unwrap();
+    File::options().write(true).open(&p).unwrap().set_modified(before.modified().unwrap()).unwrap();
+    assert_eq!(fs::metadata(&p).unwrap().modified().unwrap(), before.modified().unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn same_size_rewrite_with_the_old_modified_time_is_backed_up() {
+    let e = env();
+    backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
+    rewrite_keeping_mtime(&e.src, "docs/a.txt", b"THE QUICK BROWN FOX JUMPS OVER THE LAZY DOG\n");
+    rewrite_keeping_mtime(&e.src, "photos/big.bin", &random(300_000, 2));
+
+    let (_, _, s) = backup(&e.repo, &e.key, &e.src, &opts(), t0() + 60).unwrap();
+    assert_eq!((s.rechecked, s.rechecked_same), (2, 0));
+    assert_eq!(s.packed_files, 2);
+    restore_latest(&e, &e.out);
+    assert_eq!(tree(&e.src), tree(&e.out));
+}
+
+/// Only the change time moves (a `chmod`): every file is read again, but
+/// nothing is stored again, small files included (they aren't deduplicated).
+#[cfg(unix)]
+#[test]
+fn chmod_reads_files_again_but_stores_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let e = env();
+    let o = BackupOptions { dedup_min_size: 16 * 1024, ..opts() };
+    backup(&e.repo, &e.key, &e.src, &o, t0()).unwrap();
+    let blocks = e.repo.store().list_blocks().unwrap().len();
+    for i in 0..100 {
+        fs::set_permissions(e.src.join(format!("small/f{i:03}.txt")), fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let (_, _, s2) = backup(&e.repo, &e.key, &e.src, &o, t0() + 60).unwrap();
+    assert_eq!((s2.rechecked, s2.rechecked_same), (100, 100));
+    assert_eq!((s2.packed_files, s2.packed_bytes, s2.new_data_blocks), (0, 0, 0));
+    assert_eq!(s2.unchanged, 6);
+    let tree_blocks = e.repo.store().list_blocks().unwrap().len() - blocks;
+    assert!(tree_blocks > 0, "the small/ folder node changes (modes and change times)");
+
+    // The new change times were recorded: the next run reads nothing.
+    let (_, _, s3) = backup(&e.repo, &e.key, &e.src, &o, t0() + 120).unwrap();
+    assert_eq!((s3.rechecked, s3.unchanged, s3.tree_bytes_written), (0, 106, 0));
+    restore_latest(&e, &e.out);
+    assert_eq!(tree(&e.src), tree(&e.out));
+}
+
 #[cfg(unix)]
 #[test]
 fn symlinks_are_reported_not_followed() {

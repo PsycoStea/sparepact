@@ -992,6 +992,8 @@ mod tests {
             mtime_nanos: 5,
             mode: None,
             attrs: None,
+            ino: None,
+            ctime_ns: None,
             size: 0,
             hash: String::new(),
             extents: Vec::new(),

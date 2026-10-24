@@ -25,7 +25,7 @@ use anyhow::{Context, Result, bail};
 use sparepact_core::{EncodeOptions, MasterKey, keys::random_bytes, suite::DEFAULT_BLOCK_LEN};
 
 use crate::{
-    fsmeta::{attrs, mode, mtime, online_only},
+    fsmeta::{attrs, ino_ctime, mode, mtime, online_only},
     repo::SnapshotIndex,
     repo::{Repo, SnapshotRef, source_tag},
     store::{BlockKind, BlockSink, BlockStore},
@@ -132,8 +132,15 @@ pub struct BackupStats {
     pub skipped: usize,
     /// Of `skipped`: files whose content is only in a cloud service.
     pub online_only: usize,
-    /// Same size and modified time as the parent snapshot: not read at all.
+    /// Same size, modified time, inode and change time as the parent
+    /// snapshot (size and modified time where those aren't recorded): not
+    /// read at all.
     pub unchanged: u64,
+    /// Same size and modified time but another inode or change time: read
+    /// again to compare content.
+    pub rechecked: u64,
+    /// Of `rechecked`: same content after all, the parent's bytes reused.
+    pub rechecked_same: u64,
     /// Content already stored (parent snapshot or earlier in this run).
     pub deduplicated: u64,
     /// Files whose bytes went into new data blocks.
@@ -364,6 +371,7 @@ impl Walker<'_> {
                 }
             };
             let (mtime_secs, mtime_nanos) = mtime(&meta);
+            let (ino, ctime_ns) = ino_ctime(&meta);
             let base = Entry {
                 name: name.to_string(),
                 kind: Kind::File,
@@ -371,6 +379,8 @@ impl Walker<'_> {
                 mtime_nanos,
                 mode: mode(&meta),
                 attrs: attrs(&meta),
+                ino,
+                ctime_ns,
                 size: 0,
                 hash: String::new(),
                 extents: Vec::new(),
@@ -381,20 +391,48 @@ impl Walker<'_> {
 
             if ft.is_dir() {
                 let prev_subs = previous_dirs.get(name).cloned().unwrap_or_default();
-                let dir_meta = Entry { kind: Kind::Dir, ..base.clone() };
-                let sub = self.walk_dir(&path, &child_rel, &prev_subs, Some(dir_meta))?;
+                // Folders keep neither: their change time moves with every
+                // file added or removed, and their node is compared anyway.
+                let dir_meta = Entry { kind: Kind::Dir, ino: None, ctime_ns: None, ..base.clone() };
+                let sub = self.walk_dir(&path, &child_rel, &prev_subs, Some(dir_meta.clone()))?;
                 self.stats.dirs += 1;
-                self.push(Entry { kind: Kind::Dir, subtree: Some(sub), ..base });
+                self.push(Entry { subtree: Some(sub), ..dir_meta });
             } else if ft.is_file() {
-                if let Some(p) = prev
-                    && p.kind == Kind::File
-                    && p.size == meta.len()
-                    && (p.mtime_secs, p.mtime_nanos) == (mtime_secs, mtime_nanos)
+                let mut same = prev.map_or(Same::Changed, |p| same_file(p, &base, meta.len()));
+                // Checking an online-only file would download it, and a cloud
+                // service evicting one moves its change time (macOS flags):
+                // size and modified time decide, as before.
+                if same == Same::Recheck && online_only(&meta) {
+                    same = Same::Unchanged;
+                }
+                if same == Same::Unchanged
+                    && let Some(p) = prev
                 {
                     self.stats.unchanged += 1;
                     self.count_file(p.size);
                     self.push(Entry { hash: p.hash.clone(), size: p.size, extents: p.extents.clone(), ..base });
                     continue;
+                }
+                // Read it again; the same content keeps the parent's bytes
+                // (small files aren't deduplicated, so `store_file` would
+                // pack them again).
+                if same == Same::Recheck
+                    && let Some(p) = prev
+                {
+                    self.stats.rechecked += 1;
+                    match hash_file(&path) {
+                        Ok(h) if h.to_hex().as_str() == p.hash => {
+                            self.stats.rechecked_same += 1;
+                            self.count_file(p.size);
+                            self.push(Entry { hash: p.hash.clone(), size: p.size, extents: p.extents.clone(), ..base });
+                            continue;
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            self.skipped.push(format!("{child_rel}: {e}"));
+                            continue;
+                        }
+                    }
                 }
                 // Reading it would download it (the user's choice, 2026-10-17:
                 // skip and say so). Unchanged since the last backup, it was
@@ -515,6 +553,30 @@ impl Walker<'_> {
         }
         Ok((hash.to_hex().to_string(), read, extents))
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Same {
+    /// Not read: the parent's entry is kept.
+    Unchanged,
+    /// Size and modified time match, but the inode or change time doesn't:
+    /// read and compare with the parent's hash.
+    Recheck,
+    Changed,
+}
+
+/// How a file on disk (`cur`, `size`) compares with the same name in the
+/// parent snapshot (research/change-detection.md). A parent entry without an
+/// inode and change time (made before they were recorded, or on Windows)
+/// keeps the old rule: size and modified time.
+fn same_file(prev: &Entry, cur: &Entry, size: u64) -> Same {
+    if prev.kind != Kind::File || prev.size != size || (prev.mtime_secs, prev.mtime_nanos) != (cur.mtime_secs, cur.mtime_nanos) {
+        return Same::Changed;
+    }
+    if prev.ino.is_none() && prev.ctime_ns.is_none() {
+        return Same::Unchanged;
+    }
+    if (prev.ino, prev.ctime_ns) == (cur.ino, cur.ctime_ns) { Same::Unchanged } else { Same::Recheck }
 }
 
 fn display(rel: &str) -> &str {
@@ -668,5 +730,47 @@ impl<'s> DataPacker<'s> {
             self.blocks_written += 1;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(size: u64, mtime: i64, ino: Option<u64>, ctime_ns: Option<i64>) -> Entry {
+        Entry {
+            name: "f".into(),
+            kind: Kind::File,
+            mtime_secs: mtime,
+            mtime_nanos: 7,
+            mode: None,
+            attrs: None,
+            ino,
+            ctime_ns,
+            size,
+            hash: String::new(),
+            extents: Vec::new(),
+            subtree: None,
+        }
+    }
+
+    #[test]
+    fn same_file_decisions() {
+        let now = file(10, 100, Some(5), Some(900));
+        // All four match: not read.
+        assert_eq!(same_file(&now, &now, 10), Same::Unchanged);
+        // Size or modified time differ: changed, whatever the rest says.
+        assert_eq!(same_file(&now, &now, 11), Same::Changed);
+        assert_eq!(same_file(&file(10, 99, Some(5), Some(900)), &now, 10), Same::Changed);
+        // Only the change time or the inode moved: read again.
+        assert_eq!(same_file(&file(10, 100, Some(5), Some(800)), &now, 10), Same::Recheck);
+        assert_eq!(same_file(&file(10, 100, Some(6), Some(900)), &now, 10), Same::Recheck);
+        // A parent from before this version (or Windows): the old rule, so the
+        // first backup after the update reads nothing extra.
+        assert_eq!(same_file(&file(10, 100, None, None), &now, 10), Same::Unchanged);
+        // Recorded in the parent but not available now: read again.
+        assert_eq!(same_file(&now, &file(10, 100, None, None), 10), Same::Recheck);
+        // A folder in the parent under a file's name: changed.
+        assert_eq!(same_file(&Entry { kind: Kind::Dir, ..now.clone() }, &now, 10), Same::Changed);
     }
 }

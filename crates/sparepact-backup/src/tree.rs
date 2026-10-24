@@ -61,6 +61,15 @@ pub struct Entry {
     /// agents ignore the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attrs: Option<u32>,
+    /// Files: inode number, where the platform gives one (Linux, macOS).
+    /// With `ctime_ns`, lets the next backup notice a rewrite that kept the
+    /// size and modified time (research/change-detection.md). Older agents
+    /// ignore the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ino: Option<u64>,
+    /// Files: change time (status change), nanoseconds since 1970.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ctime_ns: Option<i64>,
     /// Files: size in bytes.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub size: u64,

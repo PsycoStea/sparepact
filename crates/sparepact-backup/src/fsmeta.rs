@@ -12,6 +12,20 @@ pub(crate) fn mtime(meta: &Metadata) -> (i64, u32) {
     }
 }
 
+/// Inode number and change time (nanoseconds since 1970), where the
+/// platform gives them from the metadata already read: Linux and macOS.
+#[cfg(unix)]
+pub(crate) fn ino_ctime(meta: &Metadata) -> (Option<u64>, Option<i64>) {
+    use std::os::unix::fs::MetadataExt;
+    (Some(meta.ino()), Some(meta.ctime().saturating_mul(1_000_000_000).saturating_add(meta.ctime_nsec())))
+}
+
+/// Windows: not yet (research/change-detection.md, decided 2026-10-24).
+#[cfg(not(unix))]
+pub(crate) fn ino_ctime(_: &Metadata) -> (Option<u64>, Option<i64>) {
+    (None, None)
+}
+
 #[cfg(unix)]
 pub(crate) fn mode(meta: &Metadata) -> Option<u32> {
     use std::os::unix::fs::PermissionsExt;
