@@ -411,6 +411,7 @@ fn unreadable_previous_snapshot_falls_back_to_a_full_backup() {
 
 /// Rewrites `rel` with `data` (same size) and puts its modified time back,
 /// as `rsync -t`, `cp -p` or `touch -r` would.
+#[cfg(unix)]
 fn rewrite_keeping_mtime(root: &Path, rel: &str, data: &[u8]) {
     let p = root.join(rel);
     let before = fs::metadata(&p).unwrap();
