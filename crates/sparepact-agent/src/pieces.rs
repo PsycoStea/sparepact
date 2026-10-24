@@ -752,6 +752,9 @@ pub async fn fetch_piece_range(
     send.finish()?;
     let reply: Reply = read_frame(&mut recv).await.map_err(|e| anyhow!("piece {index}: no answer to a range fetch ({e:#})"))?;
     if let Some(e) = reply.error {
+        if e == format!("unknown op {OP_FETCH_RANGE}") {
+            bail!("piece {index}: its holder runs an older version that only sends whole pieces");
+        }
         bail!("piece {index}: {e}");
     }
     let len = reply.len.context("donor sent no length")?;
