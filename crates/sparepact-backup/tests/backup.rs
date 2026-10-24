@@ -464,6 +464,37 @@ fn chmod_reads_files_again_but_stores_nothing() {
     assert_eq!(tree(&e.src), tree(&e.out));
 }
 
+/// A `chmod 000` moves the change time and makes the file unreadable: it
+/// stays in the snapshot as before (0.2.20 kept it without reading), with a
+/// warning, and is checked again once readable.
+#[cfg(unix)]
+#[test]
+fn unreadable_file_on_recheck_keeps_the_previous_version() {
+    use std::os::unix::fs::PermissionsExt;
+    let e = env();
+    backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
+    let p = e.src.join("docs/notes.md");
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read(&p).is_ok() {
+        return; // running as root: permissions don't stop the read
+    }
+
+    let (_, h2, s2) = backup(&e.repo, &e.key, &e.src, &opts(), t0() + 60).unwrap();
+    assert_eq!((s2.rechecked, s2.rechecked_same, s2.packed_files, s2.skipped), (1, 0, 0, 0));
+    assert_eq!(s2.warnings.len(), 1, "{:?}", s2.warnings);
+    assert!(s2.warnings[0].starts_with("docs/notes.md: couldn't read it to check for changes"));
+    let kept = &listing(&e, &h2)["docs/notes.md"];
+    assert_eq!(kept.size, fs::metadata(&p).unwrap().len());
+    assert_eq!(kept.mode, Some(0o000));
+
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+    let (_, _, s3) = backup(&e.repo, &e.key, &e.src, &opts(), t0() + 120).unwrap();
+    assert_eq!((s3.rechecked, s3.rechecked_same, s3.packed_files), (1, 1, 0));
+    assert!(s3.warnings.is_empty());
+    restore_latest(&e, &e.out);
+    assert_eq!(tree(&e.src), tree(&e.out));
+}
+
 #[cfg(unix)]
 #[test]
 fn symlinks_are_reported_not_followed() {

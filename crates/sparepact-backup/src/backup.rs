@@ -428,8 +428,28 @@ impl Walker<'_> {
                             continue;
                         }
                         Ok(_) => {}
-                        Err(e) => {
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {
                             self.skipped.push(format!("{child_rel}: {e}"));
+                            continue;
+                        }
+                        // Unreadable now (e.g. a `chmod 000`, the change that
+                        // moved its change time): 0.2.20 kept it without
+                        // reading, so keep the previous version, with the
+                        // parent's inode and change time so the next backup
+                        // checks again.
+                        Err(e) => {
+                            self.stats.warnings.push(format!(
+                                "{child_rel}: couldn't read it to check for changes ({e}); kept the previous version"
+                            ));
+                            self.count_file(p.size);
+                            self.push(Entry {
+                                hash: p.hash.clone(),
+                                size: p.size,
+                                extents: p.extents.clone(),
+                                ino: p.ino,
+                                ctime_ns: p.ctime_ns,
+                                ..base
+                            });
                             continue;
                         }
                     }
