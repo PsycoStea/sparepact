@@ -3,11 +3,13 @@
 //! last snapshot says how much changed and since when, so a folder with a
 //! few small edits can wait instead of writing two tiny blocks.
 //!
-//! The walk reads no file contents and keeps no state of its own: how long
-//! a change has waited comes from the changed files' modified times, and
-//! for removals from the last snapshot's creation. Either can only be older
-//! than the real change, so a wrong time makes the folder back up sooner,
-//! never later.
+//! The walk reads no file contents and keeps no state of its own. How long
+//! a change has waited is counted from the last snapshot (every pending
+//! change happened after it), or from the device's last good run when the
+//! caller knows it ([`Pending::confirmed_at`]). Both are no later than the
+//! first change still pending, so a folder backs up within the hold limit of
+//! it, or sooner. (Files' modified times can't say this: a file saved every
+//! hour always looks new, and would be held for as long as it's edited.)
 
 use std::{
     collections::{HashMap, HashSet},
@@ -42,13 +44,22 @@ pub struct Pending {
     pub bytes: u64,
     /// Entries of the last snapshot that are gone (or now left out).
     pub removed: u64,
-    /// When the oldest pending change happened, as far as can be told.
+    /// Folders that are new, or whose modified time, mode or attributes
+    /// changed (a backup writes those into the snapshot too).
+    pub folders: u64,
+    /// No later than the first pending change: the last snapshot's creation.
     pub since: Option<i64>,
 }
 
 impl Pending {
     pub fn is_empty(&self) -> bool {
-        self.files == 0 && self.removed == 0
+        self.files == 0 && self.removed == 0 && self.folders == 0
+    }
+
+    /// With the folder's last good run on this device (it checked and found
+    /// or backed up everything until then): counts from it when it's later.
+    pub fn confirmed_at(self, last_ok: Option<i64>) -> Self {
+        Self { since: self.since.map(|s| last_ok.map_or(s, |ok| s.max(ok))), ..self }
     }
 
     /// When a held folder backs up at the latest.
@@ -63,8 +74,7 @@ pub fn hold(p: &Pending, now: i64) -> bool {
     if p.must_run || p.is_empty() || p.bytes >= HOLD_BYTES {
         return false;
     }
-    // A modified time in the future is wrong, so it can't say how long the
-    // change has waited: back up.
+    // A start in the future means the clock moved back: back up.
     p.since.is_some_and(|s| s <= now && now - s < HOLD_SECS)
 }
 
@@ -96,14 +106,17 @@ pub fn pending<S: BlockStore, I: SnapshotIndex>(
     if opts.builtin_skips {
         skips.extend(BUILTIN_SKIPS.iter().map(|s| s.to_string()));
     }
-    let mut w = Walk { reader: TreeReader::new(repo.store(), key), skips, p };
+    // Files the last backup couldn't read stay out of the tree, so they'd
+    // look new every time; they're listed as "path: reason".
+    let unreadable: HashSet<String> = h.skipped.iter().filter_map(|s| s.split_once(": ")).map(|(p, _)| p.to_string()).collect();
+    let mut w = Walk { reader: TreeReader::new(repo.store(), key), skips, unreadable, p };
     // An unreadable last snapshot means the backup does a full run.
     if w.dir(&source, "", Some(&h.root)).is_err() {
         return Ok(Pending { must_run: true, ..Pending::default() });
     }
     let mut p = w.p;
-    if p.removed > 0 {
-        p.since = Some(p.since.map_or(r.created, |s| s.min(r.created)));
+    if !p.is_empty() {
+        p.since = Some(r.created);
     }
     Ok(p)
 }
@@ -111,6 +124,7 @@ pub fn pending<S: BlockStore, I: SnapshotIndex>(
 struct Walk<'s> {
     reader: TreeReader<'s>,
     skips: Vec<String>,
+    unreadable: HashSet<String>,
     p: Pending,
 }
 
@@ -134,10 +148,21 @@ impl Walk<'_> {
             let ft = meta.file_type();
             if ft.is_dir() {
                 here.insert(name.to_string());
-                let sub = prev.filter(|p| p.kind == Kind::Dir).and_then(|p| p.subtree.clone());
+                let prev = prev.filter(|p| p.kind == Kind::Dir);
+                // What a backup stores for a folder (backup.rs `dir_meta`).
+                let (mtime_secs, mtime_nanos) = mtime(&meta);
+                if prev.is_none_or(|p| {
+                    (p.mtime_secs, p.mtime_nanos, p.mode, p.attrs) != (mtime_secs, mtime_nanos, mode(&meta), attrs(&meta))
+                }) {
+                    self.p.folders += 1;
+                }
+                let sub = prev.and_then(|p| p.subtree.clone());
                 self.dir(&path, &child_rel, sub.as_ref())?;
             } else if ft.is_file() {
                 here.insert(name.to_string());
+                if prev.is_none() && self.unreadable.contains(&child_rel) {
+                    continue;
+                }
                 let (mtime_secs, mtime_nanos) = mtime(&meta);
                 let (ino, ctime_ns) = ino_ctime(&meta);
                 let cur = Entry {
@@ -162,7 +187,6 @@ impl Walk<'_> {
                 }
                 self.p.files += 1;
                 self.p.bytes += meta.len();
-                self.p.since = Some(self.p.since.map_or(mtime_secs, |s| s.min(mtime_secs)));
             }
         }
         self.p.removed += before.keys().filter(|n| !here.contains(**n)).count() as u64;
@@ -173,6 +197,22 @@ impl Walk<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_saved_every_hour_still_backs_up_within_four_hours() {
+        // since is the last snapshot, not the file's (ever newer) save time;
+        // the device's last good run moves it later, never past a change.
+        let snap = 1_000_000;
+        let p = small(snap);
+        assert!(hold(&p, snap + 3 * 3600));
+        assert!(!hold(&p, snap + HOLD_SECS));
+        let p = small(snap).confirmed_at(Some(snap + 3600));
+        assert_eq!(p.since, Some(snap + 3600));
+        assert!(hold(&p, snap + HOLD_SECS));
+        assert!(!hold(&p, snap + 3600 + HOLD_SECS));
+        assert_eq!(small(snap).confirmed_at(Some(snap - 10)).since, Some(snap), "an older last run changes nothing");
+        assert_eq!(small(snap).confirmed_at(None).since, Some(snap));
+    }
 
     fn small(since: i64) -> Pending {
         Pending { files: 1, bytes: 120, since: Some(since), ..Default::default() }
@@ -193,7 +233,7 @@ mod tests {
         let now = 1_000_000;
         assert!(!hold(&Pending::default(), now), "nothing changed: the run writes nothing");
         assert!(!hold(&Pending { must_run: true, ..small(now - 60) }, now));
-        assert!(!hold(&small(now + 3600), now), "a modified time in the future");
+        assert!(!hold(&small(now + 3600), now), "the clock moved back");
         assert!(!hold(&Pending { since: None, ..small(now) }, now));
     }
 }

@@ -113,6 +113,9 @@ pub struct FolderStatus {
 pub struct Waiting {
     pub files: u64,
     pub bytes: u64,
+    /// Removed files and folders, and folders whose details changed.
+    #[serde(default)]
+    pub other: u64,
     /// Backs up by then at the latest.
     pub by: i64,
 }
@@ -183,7 +186,7 @@ pub struct RunResult {
 
 /// Backs up one folder now (holding the device's backup lock).
 pub async fn run_folder(state: &State, f: &FolderConfig) -> Result<RunResult> {
-    match run_or_hold(state, f, false).await? {
+    match run_or_hold(state, f, false, None).await? {
         Outcome::Done(r) => Ok(*r),
         Outcome::Held(_) => unreachable!("only held when asked to"),
     }
@@ -197,14 +200,17 @@ pub enum Outcome {
 
 /// Backs up one folder, or with `may_hold`, first checks by metadata how much
 /// changed and holds small changes back (research/small-changes.md).
-pub async fn run_or_hold(state: &State, f: &FolderConfig, may_hold: bool) -> Result<Outcome> {
+/// `confirmed`: the folder's last good run here (`last_ok`), which no
+/// pending change can be older than.
+pub async fn run_or_hold(state: &State, f: &FolderConfig, may_hold: bool, confirmed: Option<i64>) -> Result<Outcome> {
     if !f.path.is_dir() {
         // An unplugged drive or a removed folder is reported, never backed
         // up as empty.
         bail!("folder not found: {} (missing or on a drive that isn't connected)", f.path.display());
     }
-    let (repo, ep) = open_repo(state, Lane::Own).await?;
+    // The lock first: a busy one returns before any connection is opened.
     let lock = state.lock("backup")?;
+    let (repo, ep) = open_repo(state, Lane::Own).await?;
     let key = state.master_key()?;
     let (folder, mut opts) = (f.path.clone(), options(f));
     opts.dedup_also = dedup_also(&state.config.folders, &f.path);
@@ -212,8 +218,12 @@ pub async fn run_or_hold(state: &State, f: &FolderConfig, may_hold: bool) -> Res
         let _lock = lock;
         if may_hold {
             match pending(&repo, &key, &folder, &opts) {
-                Ok(p) if hold::hold(&p, now()) => return (repo, Ok(Err(p))),
-                Ok(_) => {}
+                Ok(p) => {
+                    let p = p.confirmed_at(confirmed);
+                    if hold::hold(&p, now()) {
+                        return (repo, Ok(Err(p)));
+                    }
+                }
                 // Can't tell: back up, as before holding existed.
                 Err(e) => warn!(folder = %folder.display(), "checking for small changes: {e:#}"),
             }
@@ -236,8 +246,8 @@ pub async fn run_or_hold(state: &State, f: &FolderConfig, may_hold: bool) -> Res
 
 /// Prune now, keeping replaced versions for `keep_days`.
 pub async fn prune_now(state: &State, keep_days: i64) -> Result<sparepact_backup::PruneStats> {
-    let (repo, ep) = open_repo(state, Lane::Own).await?;
     let lock = state.lock("prune")?;
+    let (repo, ep) = open_repo(state, Lane::Own).await?;
     let key = state.master_key()?;
     let p = tokio::task::spawn_blocking(move || {
         let _lock = lock;
@@ -273,6 +283,7 @@ pub fn record(st: &mut FolderStatus, outcome: &Result<RunResult>, t: i64, interv
         Err(e) => {
             st.last_error = Some(plain(e));
             st.failures += 1;
+            st.waiting = None;
             let wait = RETRY_SECS.get(st.failures as usize - 1).copied().unwrap_or(3600);
             st.next_run = Some(t + wait);
         }
@@ -288,7 +299,7 @@ pub fn record_held(st: &mut FolderStatus, p: &Pending, t: i64, interval: u64) {
     st.failures = 0;
     let by = p.due_by().unwrap_or(t).max(t + 60);
     st.next_run = Some((t + interval as i64).min(by));
-    st.waiting = Some(Waiting { files: p.files, bytes: p.bytes, by });
+    st.waiting = Some(Waiting { files: p.files, bytes: p.bytes, other: p.removed + p.folders, by });
 }
 
 /// Another backup or prune on this device holds the lock: not a failure.
@@ -307,7 +318,7 @@ pub fn plain(e: &anyhow::Error) -> String {
     } else if s.contains("placed") && s.contains("of") || s.contains("503") {
         format!("not enough donors online to store the backup right now ({s})")
     } else if s.contains("another backup or prune is running") {
-        "another backup or cleanup was running; will try again".into()
+        "another backup or cleanup was running on this device; try again in a few minutes".into()
     } else {
         s
     }
@@ -335,16 +346,19 @@ async fn tick(dir: &Path, standing: &SharedStanding) -> Result<()> {
     let interval = state.config.backup_interval_secs.unwrap_or(DEFAULT_INTERVAL_SECS);
     let mut statuses = Statuses::load(&state);
     statuses.folders.retain(|k, _| state.config.folders.iter().any(|f| folder_key(&f.path) == *k));
+    // Also done when it's set, but this pass's save would undo that.
+    apply_interval(&mut statuses, interval);
     let mut ran = false;
     for f in &state.config.folders {
         let key = folder_key(&f.path);
         let t = now();
         let due = statuses.folders.get(&key).and_then(|s| s.next_run).is_none_or(|n| n <= t);
         if due {
-            info!(folder = %f.path.display(), "automatic backup starting");
+            info!(folder = %f.path.display(), "automatic backup: checking for changes");
             // A shorter interval than the default asks for frequent backups:
             // its small changes aren't held.
-            let outcome = match run_or_hold(&state, f, interval >= DEFAULT_INTERVAL_SECS).await {
+            let confirmed = statuses.folders.get(&key).and_then(|s| s.last_ok);
+            let outcome = match run_or_hold(&state, f, interval >= DEFAULT_INTERVAL_SECS, confirmed).await {
                 Ok(Outcome::Held(p)) => {
                     let st = statuses.folders.entry(key.clone()).or_default();
                     record_held(st, &p, now(), interval);
@@ -490,15 +504,19 @@ pub fn set_interval(state: &mut State, minutes: u64) -> Result<()> {
     }
     state.config.backup_interval_secs = Some(minutes * 60);
     state.save_config()?;
-    // A shorter interval applies from the last run, not from when the old
-    // one would have been due.
     let mut statuses = Statuses::load(state);
+    apply_interval(&mut statuses, minutes * 60);
+    statuses.save(state)
+}
+
+/// A shorter interval applies from each folder's last run, not from when
+/// the old one would have been due.
+fn apply_interval(statuses: &mut Statuses, interval: u64) {
     for st in statuses.folders.values_mut() {
         if let (Some(next), Some(last)) = (st.next_run, st.last_try) {
-            st.next_run = Some(next.min(last + minutes as i64 * 60));
+            st.next_run = Some(next.min(last + interval as i64));
         }
     }
-    statuses.save(state)
 }
 
 /// Backs these folders up now, one after the other, recording each outcome
@@ -533,8 +551,8 @@ pub fn waiting_line(w: &Waiting, t: i64) -> String {
     let size = if w.bytes < 1_000_000 { format!("{} KB", w.bytes.div_ceil(1000)) } else { format!("{:.1} MB", w.bytes as f64 / 1e6) };
     format!(
         "waiting: {} small change{} ({size}), backed up within {within}, or sooner if more changes",
-        w.files,
-        if w.files == 1 { "" } else { "s" }
+        w.files + w.other,
+        if w.files + w.other == 1 { "" } else { "s" }
     )
 }
 
@@ -608,7 +626,7 @@ mod tests {
         record_held(&mut st, &p, 2000, 3600);
         assert_eq!((st.last_ok, st.last_try, st.failures), (Some(500), Some(2000), 0));
         assert_eq!(st.next_run, Some(5600), "looks again after the interval");
-        assert_eq!(st.waiting, Some(Waiting { files: 2, bytes: 15_000, by: 1000 + hold::HOLD_SECS }));
+        assert_eq!(st.waiting, Some(Waiting { files: 2, bytes: 15_000, other: 0, by: 1000 + hold::HOLD_SECS }));
         // Due before the next interval: looks again then.
         record_held(&mut st, &p, 1000 + hold::HOLD_SECS - 600, 3600);
         assert_eq!(st.next_run, Some(1000 + hold::HOLD_SECS));
@@ -617,7 +635,7 @@ mod tests {
             "waiting: 2 small changes (15 KB), backed up within 10 min, or sooner if more changes"
         );
         assert_eq!(
-            waiting_line(&Waiting { files: 1, bytes: 120, by: 20_000 }, 7_400),
+            waiting_line(&Waiting { files: 1, bytes: 120, other: 0, by: 20_000 }, 7_400),
             "waiting: 1 small change (1 KB), backed up within 3 h 30 min, or sooner if more changes"
         );
         // The backup that follows clears it.
@@ -713,6 +731,6 @@ mod tests {
         let e = anyhow::anyhow!("coordinator: POST /v0/placements -> 403: new backups are paused: this account has a strike");
         assert!(plain(&e).starts_with("new backups are paused"));
         let e = anyhow::anyhow!("another backup or prune is running (123 backup)");
-        assert!(plain(&e).contains("will try again"));
+        assert!(plain(&e).contains("try again in a few minutes"));
     }
 }

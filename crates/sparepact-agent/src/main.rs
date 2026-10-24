@@ -615,7 +615,7 @@ async fn real_main() -> Result<()> {
                 }
                 FolderCmd::Every { minutes } => {
                     autobackup::set_interval(&mut state, minutes)?;
-                    println!("folders are checked every {minutes} min (applies from the next run)");
+                    println!("folders are checked every {minutes} min (counted from each folder's last check)");
                 }
             }
         }

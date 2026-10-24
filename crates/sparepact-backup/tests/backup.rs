@@ -1235,7 +1235,7 @@ fn a_move_is_uploaded_again_when_the_old_folder_runs_first() {
 
 #[test]
 fn pending_says_what_a_backup_would_pick_up() {
-    use sparepact_backup::hold::{HOLD_SECS, hold, pending};
+    use sparepact_backup::hold::{HOLD_BYTES, HOLD_SECS, hold, pending};
     let e = env();
     let p = pending(&e.repo, &e.key, &e.src, &opts()).unwrap();
     assert!(p.must_run, "no snapshot yet: a first backup never waits");
@@ -1244,40 +1244,48 @@ fn pending_says_what_a_backup_would_pick_up() {
     let p = pending(&e.repo, &e.key, &e.src, &opts()).unwrap();
     assert!(p.is_empty() && !p.must_run, "{p:?}");
 
-    // A small edit, made now: held for up to 4 hours.
+    // A small edit and a new folder: held for up to 4 hours from the last
+    // snapshot, whatever the files' modified times say.
     write(&e.src, "docs/a.txt", b"edited!");
-    let edited = 2_000_000_000;
-    touch(&e.src.join("docs/a.txt"), edited as u64);
     write(&e.src, "new/n.txt", b"new file");
-    touch(&e.src.join("new/n.txt"), edited as u64 + 60);
+    touch(&e.src.join("new/n.txt"), 2_000_000_000);
     let p = pending(&e.repo, &e.key, &e.src, &opts()).unwrap();
-    assert_eq!((p.files, p.bytes, p.removed, p.since), (2, 15, 0, Some(edited)));
-    assert!(hold(&p, edited + 600));
-    assert!(!hold(&p, edited + HOLD_SECS));
+    assert_eq!((p.files, p.bytes, p.removed, p.folders, p.since), (2, 15, 0, 1, Some(t0)));
+    assert!(hold(&p, t0 + 600));
+    assert!(!hold(&p, t0 + HOLD_SECS));
 
-    // A removal is timed from the last snapshot.
+    // Saved again later: still counted from the snapshot.
+    write(&e.src, "docs/a.txt", b"edited again");
+    assert_eq!(pending(&e.repo, &e.key, &e.src, &opts()).unwrap().since, Some(t0));
+
     fs::remove_file(e.src.join("empty.txt")).unwrap();
     let p = pending(&e.repo, &e.key, &e.src, &opts()).unwrap();
-    assert_eq!((p.files, p.removed, p.since), (2, 1, Some(t0)));
+    assert_eq!((p.files, p.removed), (2, 1));
 
     // A big change goes at once; the backup then leaves nothing pending.
     write(&e.src, "photos/big2.bin", &random(4_000_000, 3));
     let p = pending(&e.repo, &e.key, &e.src, &opts()).unwrap();
-    assert!(!hold(&p, edited + 600), "{p:?}");
+    assert!(p.bytes >= HOLD_BYTES && !hold(&p, p.since.unwrap() + 60), "{p:?}");
     backup(&e.repo, &e.key, &e.src, &opts(), t0 + 60).unwrap();
-    assert!(pending(&e.repo, &e.key, &e.src, &opts()).unwrap().is_empty());
+    let p = pending(&e.repo, &e.key, &e.src, &opts()).unwrap();
+    assert!(p.is_empty(), "{p:?}");
 }
 
+/// A backup writes a folder's new modified time into the snapshot, so a
+/// left-out file appearing still changes its folder; and a file with a new
+/// inode but the same size and time is read again, so it counts.
 #[test]
-fn pending_ignores_left_out_files_and_unchanged_rechecks() {
+fn pending_counts_folder_changes_and_rechecks_but_not_left_out_files() {
     use sparepact_backup::hold::pending;
     let e = env();
     let o = BackupOptions { skip: vec!["*.tmp".into()], ..opts() };
     backup(&e.repo, &e.key, &e.src, &o, t0()).unwrap();
     write(&e.src, "docs/scratch.tmp", b"left out");
+    let p = pending(&e.repo, &e.key, &e.src, &o).unwrap();
+    assert_eq!((p.files, p.folders), (0, 1), "{p:?}");
+    backup(&e.repo, &e.key, &e.src, &o, t0() + 60).unwrap();
     assert!(pending(&e.repo, &e.key, &e.src, &o).unwrap().is_empty());
-    // Same size and modified time, a new inode: counted (a backup reads it
-    // again), as an upper bound.
+
     let data = fs::read(e.src.join("docs/notes.md")).unwrap();
     let m = fs::metadata(e.src.join("docs/notes.md")).unwrap().modified().unwrap();
     fs::remove_file(e.src.join("docs/notes.md")).unwrap();
@@ -1287,6 +1295,44 @@ fn pending_ignores_left_out_files_and_unchanged_rechecks() {
     if cfg!(unix) {
         assert_eq!((p.files, p.bytes), (1, data.len() as u64));
     } else {
-        assert!(p.is_empty());
+        assert_eq!(p.files, 0);
     }
+}
+
+#[test]
+fn an_interrupted_or_unreadable_last_snapshot_never_waits() {
+    use sparepact_backup::hold::pending;
+    let e = env();
+    // Checkpoints, then the final snapshot lost: the latest is partial.
+    let o = BackupOptions { checkpoint_bytes: 1, ..opts() };
+    let (r, _, s) = backup(&e.repo, &e.key, &e.src, &o, t0()).unwrap();
+    assert!(s.checkpoints > 0);
+    e.repo.delete_snapshot(&r).unwrap();
+    assert!(pending(&e.repo, &e.key, &e.src, &o).unwrap().must_run);
+
+    let e = env();
+    let (r, _, _) = backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
+    e.repo.store().delete_block(&parse_block_id(&r.header.block).unwrap()).unwrap();
+    assert!(pending(&e.repo, &e.key, &e.src, &opts()).unwrap().must_run);
+}
+
+/// A file the backup couldn't read stays out of the tree; it mustn't look
+/// new to every check (the folder would never be held).
+#[cfg(unix)]
+#[test]
+fn a_file_the_backup_could_not_read_is_not_pending() {
+    use std::os::unix::fs::PermissionsExt;
+    use sparepact_backup::hold::pending;
+    let e = env();
+    let p = e.src.join("docs/locked.bin");
+    fs::write(&p, b"secret").unwrap();
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read(&p).is_ok() {
+        return; // running as root
+    }
+    let (_, h, _) = backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
+    assert!(h.skipped.iter().any(|s| s.starts_with("docs/locked.bin: ")), "{:?}", h.skipped);
+    let pend = pending(&e.repo, &e.key, &e.src, &opts()).unwrap();
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(pend.is_empty(), "{pend:?}");
 }
