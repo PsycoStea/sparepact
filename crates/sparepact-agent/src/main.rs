@@ -564,6 +564,13 @@ async fn real_main() -> Result<()> {
                     mb(s.packed_bytes),
                     if s.checkpoints > 0 { format!(", {} checkpoint(s)", s.checkpoints) } else { String::new() }
                 );
+                if s.deduplicated_other > 0 {
+                    println!(
+                        "  {} file(s) ({:.1} MB) already stored in another folder, not uploaded again",
+                        s.deduplicated_other,
+                        mb(s.deduplicated_other_bytes)
+                    );
+                }
                 print_net(&r.net);
             }
             if failed > 0 {

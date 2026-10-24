@@ -1124,3 +1124,109 @@ fn a_read_only_file_from_the_backup_can_replace_one() {
         fs::set_permissions(&f, p).unwrap();
     }
 }
+
+// Account dedup (research/account-dedup.md): this device's other folders'
+// latest snapshots are searched too.
+
+/// A second folder next to `e.src`, and options that look in `e.src` too.
+fn second_folder(e: &Env) -> (PathBuf, BackupOptions) {
+    let b = e._tmp.path().join("b");
+    fs::create_dir_all(&b).unwrap();
+    (b.canonicalize().unwrap(), BackupOptions { dedup_also: vec![e.src.canonicalize().unwrap()], ..opts() })
+}
+
+#[test]
+fn a_copy_in_another_folder_is_not_uploaded_again() {
+    let e = env();
+    backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
+    let (b, also) = second_folder(&e);
+    fs::copy(e.src.join("photos/big.bin"), b.join("big.bin")).unwrap();
+    write(&b, "new.bin", &random(5_000, 21));
+
+    // Without the other folder, the copy is packed again.
+    let alone = Repo::open(e._tmp.path().join("repo2")).unwrap();
+    backup(&alone, &e.key, &e.src, &opts(), t0()).unwrap();
+    let (_, _, s) = backup(&alone, &e.key, &b, &opts(), t0() + 60).unwrap();
+    assert_eq!((s.packed_bytes, s.deduplicated_other), (305_000, 0));
+
+    let (_, h, s) = backup(&e.repo, &e.key, &b, &also, t0() + 60).unwrap();
+    assert_eq!(s.packed_bytes, 5_000);
+    assert_eq!((s.deduplicated, s.deduplicated_other, s.deduplicated_other_bytes), (1, 1, 300_000));
+    let rs = restore(&e.repo, &e.key, &h, &e.out, None).unwrap();
+    assert!(rs.failed.is_empty(), "{:?}", rs.failed);
+    assert_eq!(tree(&b), tree(&e.out));
+}
+
+/// A file moved to another folder points into the first folder's block.
+/// When the first folder's next backup no longer has it and its old
+/// snapshot is pruned (even at once, when trimming), the block stays.
+#[test]
+fn a_moved_file_keeps_its_block_after_the_old_folder_is_pruned() {
+    let e = env();
+    let t0 = t0();
+    backup(&e.repo, &e.key, &e.src, &opts(), t0).unwrap();
+    let (b, also) = second_folder(&e);
+    fs::rename(e.src.join("photos/big.bin"), b.join("big.bin")).unwrap();
+    let (_, hb, s) = backup(&e.repo, &e.key, &b, &also, t0 + 60).unwrap();
+    assert_eq!((s.packed_bytes, s.deduplicated_other), (0, 1));
+    let also_b = BackupOptions { dedup_also: vec![b.clone()], ..opts() };
+    backup(&e.repo, &e.key, &e.src, &also_b, t0 + 120).unwrap();
+
+    let p = prune(&e.repo, &e.key, 0, t0 + 365 * DAY).unwrap();
+    assert_eq!((p.snapshots_removed, p.snapshots_kept), (1, 2));
+    let rs = restore(&e.repo, &e.key, &hb, &e.out.join("b"), None).unwrap();
+    assert!(rs.failed.is_empty(), "{:?}", rs.failed);
+    assert_eq!(tree(&b), tree(&e.out.join("b")));
+    restore_latest(&e, &e.out.join("a"));
+    assert_eq!(tree(&e.src), tree(&e.out.join("a")));
+}
+
+#[test]
+fn content_in_the_folder_itself_is_not_counted_as_another_folders() {
+    let e = env();
+    backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
+    let (b, also) = second_folder(&e);
+    fs::copy(e.src.join("photos/big.bin"), b.join("big.bin")).unwrap();
+    backup(&e.repo, &e.key, &b, &also, t0() + 60).unwrap();
+    fs::copy(b.join("big.bin"), b.join("big2.bin")).unwrap();
+    let (_, _, s) = backup(&e.repo, &e.key, &b, &also, t0() + 120).unwrap();
+    assert_eq!((s.packed_bytes, s.deduplicated, s.deduplicated_other), (0, 1, 0));
+}
+
+#[test]
+fn an_unreadable_other_folder_only_warns() {
+    let e = env();
+    let (ra, _, _) = backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
+    e.repo.store().delete_block(&parse_block_id(&ra.header.block).unwrap()).unwrap();
+    let (b, also) = second_folder(&e);
+    fs::copy(e.src.join("photos/big.bin"), b.join("big.bin")).unwrap();
+    let (_, h, s) = backup(&e.repo, &e.key, &b, &also, t0() + 60).unwrap();
+    assert_eq!((s.packed_bytes, s.deduplicated_other), (300_000, 0));
+    assert!(s.warnings.iter().any(|w| w.contains("not looking for copies in it")), "{:?}", s.warnings);
+    let rs = restore(&e.repo, &e.key, &h, &e.out, None).unwrap();
+    assert!(rs.failed.is_empty(), "{:?}", rs.failed);
+}
+
+#[test]
+fn a_folder_listed_as_its_own_other_folder_changes_nothing() {
+    let e = env();
+    let own = BackupOptions { dedup_also: vec![e.src.canonicalize().unwrap()], ..opts() };
+    backup(&e.repo, &e.key, &e.src, &own, t0()).unwrap();
+    fs::copy(e.src.join("photos/big.bin"), e.src.join("photos/big2.bin")).unwrap();
+    let (_, _, s) = backup(&e.repo, &e.key, &e.src, &own, t0() + 60).unwrap();
+    assert_eq!((s.packed_bytes, s.deduplicated, s.deduplicated_other), (0, 1, 0));
+}
+
+/// The limit of looking only at latest snapshots: a move from A to B, when A
+/// is backed up first, is no longer in A's latest snapshot when B runs.
+#[test]
+fn a_move_is_uploaded_again_when_the_old_folder_runs_first() {
+    let e = env();
+    backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
+    let (b, also) = second_folder(&e);
+    fs::rename(e.src.join("photos/big.bin"), b.join("big.bin")).unwrap();
+    let also_b = BackupOptions { dedup_also: vec![b.clone()], ..opts() };
+    backup(&e.repo, &e.key, &e.src, &also_b, t0() + 60).unwrap();
+    let (_, _, s) = backup(&e.repo, &e.key, &b, &also, t0() + 120).unwrap();
+    assert_eq!((s.packed_bytes, s.deduplicated_other), (300_000, 0));
+}

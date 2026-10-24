@@ -72,6 +72,13 @@ pub fn options(f: &FolderConfig) -> BackupOptions {
     }
 }
 
+/// The folders whose latest snapshot a backup of `path` looks in for
+/// content already stored (research/account-dedup.md): this device's other
+/// folders. Only this device snapshots them, under the same lock.
+pub fn dedup_also(folders: &[FolderConfig], path: &Path) -> Vec<PathBuf> {
+    folders.iter().filter(|f| f.path != path).map(|f| f.path.clone()).collect()
+}
+
 /// What happened to a folder's backups (in `backups.json`, by path).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct FolderStatus {
@@ -168,7 +175,8 @@ pub async fn run_folder(state: &State, f: &FolderConfig) -> Result<RunResult> {
     let (repo, ep) = open_repo(state, Lane::Own).await?;
     let lock = state.lock("backup")?;
     let key = state.master_key()?;
-    let (folder, opts) = (f.path.clone(), options(f));
+    let (folder, mut opts) = (f.path.clone(), options(f));
+    opts.dedup_also = dedup_also(&state.config.folders, &f.path);
     let (repo, result) = tokio::task::spawn_blocking(move || {
         let _lock = lock;
         let r = backup(&repo, &key, &folder, &opts, now());
@@ -290,6 +298,7 @@ async fn tick(dir: &Path, standing: &SharedStanding) -> Result<()> {
                     info!(
                         folder = %f.path.display(), snapshot = %r.snapshot.id, files = r.stats.files,
                         packed_bytes = r.stats.packed_bytes, excluded = r.stats.excluded, checkpoints = r.stats.checkpoints,
+                        from_other_folders = r.stats.deduplicated_other,
                         "automatic backup done"
                     );
                     if r.net.pieces_replaced > 0 {
@@ -485,6 +494,18 @@ mod tests {
         assert_eq!(waits, [300, 900, 3600, 3600]);
         assert_eq!(st.failures, 4);
         assert!(st.last_ok.is_none() && st.last_error.as_deref() == Some("boom"));
+    }
+
+    #[test]
+    fn a_folder_looks_in_this_devices_other_folders() {
+        let f = |p: &str| FolderConfig { path: PathBuf::from(p), skip: Vec::new(), builtin_skips: true };
+        let folders = [f("/home/me/Documents"), f("/home/me/Photos"), f("/mnt/usb/Archive")];
+        assert_eq!(
+            dedup_also(&folders, Path::new("/home/me/Photos")),
+            [PathBuf::from("/home/me/Documents"), PathBuf::from("/mnt/usb/Archive")]
+        );
+        // A one-off backup of a folder not in the list looks in all of them.
+        assert_eq!(dedup_also(&folders, Path::new("/tmp/once")).len(), 3);
     }
 
     #[test]

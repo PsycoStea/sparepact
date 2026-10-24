@@ -17,7 +17,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs::{self, File},
     io::{self, Read},
-    path::Path,
+    path::{Path, PathBuf},
     time::Instant,
 };
 
@@ -50,6 +50,11 @@ pub struct BackupOptions {
     pub checkpoint_bytes: u64,
     /// ...or after this many seconds with new bytes (0: never).
     pub checkpoint_secs: u64,
+    /// Other folders whose latest snapshot is searched for content too
+    /// (research/account-dedup.md): this device's other backed-up folders.
+    /// Only folders nobody else snapshots belong here, so their latest
+    /// snapshot, which prune always keeps, can't be replaced mid-run.
+    pub dedup_also: Vec<PathBuf>,
 }
 
 impl Default for BackupOptions {
@@ -63,6 +68,7 @@ impl Default for BackupOptions {
             builtin_skips: false,
             checkpoint_bytes: 0,
             checkpoint_secs: 0,
+            dedup_also: Vec::new(),
         }
     }
 }
@@ -143,6 +149,10 @@ pub struct BackupStats {
     pub rechecked_same: u64,
     /// Content already stored (parent snapshot or earlier in this run).
     pub deduplicated: u64,
+    /// Of `deduplicated`: found in another folder's latest snapshot
+    /// ([`BackupOptions::dedup_also`]), and the bytes not uploaded again.
+    pub deduplicated_other: u64,
+    pub deduplicated_other_bytes: u64,
     /// Files whose bytes went into new data blocks.
     pub packed_files: u64,
     pub packed_bytes: u64,
@@ -181,36 +191,44 @@ pub fn backup<S: BlockStore, I: SnapshotIndex>(
     let mut stats = BackupStats::default();
 
     // An unreadable parent (e.g. its tree block's pieces were lost) must never
-    // block backups: fall back to a full backup without it. The newest
-    // snapshot comes first; if it's partial (an interrupted run), the last
-    // complete one is walked against too.
+    // block backups: fall back to a full backup without it.
     let mut reader = TreeReader::new(store, key);
-    let mut parents: Vec<(SnapshotRef, SnapshotHeader)> = Vec::new();
-    let mine: Vec<SnapshotRef> = repo.snapshots()?.into_iter().filter(|r| r.source_tag == tag).collect();
-    for r in mine.iter().rev().take(50) {
-        match repo.load_header(key, r) {
-            Ok(h) => {
-                let partial = h.partial;
-                if parents.is_empty() || !partial {
-                    parents.push((r.clone(), h));
-                }
-                if !partial {
-                    break;
-                }
-            }
-            Err(e) => {
-                stats.warnings.push(format!("previous snapshot {} unreadable ({e:#}); doing a full backup", r.id))
-            }
-        }
-    }
+    let all = repo.snapshots()?;
+    let mine: Vec<&SnapshotRef> = all.iter().filter(|r| r.source_tag == tag).collect();
+    let mut parents = walk_against(repo, key, &mine, &mut |r, e| {
+        stats.warnings.push(format!("previous snapshot {} unreadable ({e:#}); doing a full backup", r.id))
+    });
     let mut index = DedupIndex::default();
-    parents.retain(|(_, h)| match index.load_parent(&mut reader, &h.root, opts.dedup_min_size) {
+    parents.retain(|(_, h)| match index.load_parent(&mut reader, &h.root, opts.dedup_min_size, false) {
         Ok(()) => true,
         Err(e) => {
             stats.warnings.push(format!("previous snapshot's file list unreadable ({e:#}); not using it"));
             false
         }
     });
+    // Content in this device's other folders (research/account-dedup.md).
+    // Their own folder's entries win on the same content, so a hit counts
+    // as from another folder only when it is.
+    index.others_from = Some(index.parent_nodes.len() as u32);
+    for other in &opts.dedup_also {
+        let t = source_tag(key, &other.to_string_lossy());
+        if t == tag {
+            continue;
+        }
+        let theirs: Vec<&SnapshotRef> = all.iter().filter(|r| r.source_tag == t).collect();
+        let found = walk_against(repo, key, &theirs, &mut |r, e| {
+            stats.warnings.push(format!("{}: snapshot {} unreadable ({e:#}); not looking for copies in it", other.display(), r.id))
+        });
+        for (r, h) in found {
+            if let Err(e) = index.load_parent(&mut reader, &h.root, opts.dedup_min_size, true) {
+                stats.warnings.push(format!(
+                    "{}: snapshot {}'s file list unreadable ({e:#}); not looking for copies in it",
+                    other.display(),
+                    r.id
+                ));
+            }
+        }
+    }
     let created = std::cell::Cell::new(parents.first().map_or(now, |(r, _)| now.max(r.created + 1)));
 
     let mut skips: Vec<String> = opts.skip.clone();
@@ -559,8 +577,12 @@ impl Walker<'_> {
         let min = self.opts.dedup_min_size;
         if size >= min && self.index.sizes.contains(&size) {
             let hash = hash_file(path)?;
-            if let Some(extents) = self.index.lookup(&hash, size, &mut self.reader)? {
+            if let Some((extents, other)) = self.index.lookup(&hash, size, &mut self.reader)? {
                 self.stats.deduplicated += 1;
+                if other {
+                    self.stats.deduplicated_other += 1;
+                    self.stats.deduplicated_other_bytes += size;
+                }
                 return Ok((hash.to_hex().to_string(), size, extents));
             }
         }
@@ -609,6 +631,34 @@ pub(crate) fn hash_file(path: &Path) -> io::Result<blake3::Hash> {
     Ok(h.finalize())
 }
 
+/// The snapshots a folder's next run walks against, given that folder's
+/// snapshots oldest first: the newest, and if it's partial (an interrupted
+/// run) the last complete one too. Prune always keeps both. Headers that
+/// can't be read go to `unreadable`.
+fn walk_against<S: BlockStore, I: SnapshotIndex>(
+    repo: &Repo<S, I>,
+    key: &MasterKey,
+    refs: &[&SnapshotRef],
+    unreadable: &mut dyn FnMut(&SnapshotRef, anyhow::Error),
+) -> Vec<(SnapshotRef, SnapshotHeader)> {
+    let mut found: Vec<(SnapshotRef, SnapshotHeader)> = Vec::new();
+    for r in refs.iter().rev().take(50) {
+        match repo.load_header(key, r) {
+            Ok(h) => {
+                let partial = h.partial;
+                if found.is_empty() || !partial {
+                    found.push(((*r).clone(), h));
+                }
+                if !partial {
+                    break;
+                }
+            }
+            Err(e) => unreadable(r, e),
+        }
+    }
+    found
+}
+
 /// Content seen before, keyed by the first 16 bytes of its hash. Only files
 /// of at least `dedup_min_size` are tracked, keeping this small.
 #[derive(Default)]
@@ -616,17 +666,27 @@ struct DedupIndex {
     sizes: HashSet<u64>,
     by_hash: HashMap<[u8; 16], Seen>,
     parent_nodes: Vec<NodeRef>,
+    /// Nodes from this one on belong to other folders.
+    others_from: Option<u32>,
 }
 
 enum Seen {
     /// Entry `entry` of parent node `node`: read lazily on a hit.
     Parent { node: u32, entry: u32 },
-    /// Packed earlier in this run.
-    Run { size: u64, hash: blake3::Hash, extents: Vec<Extent> },
+    /// Packed earlier in this run (boxed: most entries are `Parent`).
+    Run(Box<RunSeen>),
+}
+
+struct RunSeen {
+    size: u64,
+    hash: blake3::Hash,
+    extents: Vec<Extent>,
 }
 
 impl DedupIndex {
-    fn load_parent(&mut self, reader: &mut TreeReader, root: &NodeRef, min: u64) -> Result<()> {
+    /// Adds the files under `root`. `other`: another folder's snapshot,
+    /// whose entries never replace one already known.
+    fn load_parent(&mut self, reader: &mut TreeReader, root: &NodeRef, min: u64, other: bool) -> Result<()> {
         let mut visited = HashSet::new();
         let mut stack = vec![root.clone()];
         while let Some(r) = stack.pop() {
@@ -642,7 +702,12 @@ impl DedupIndex {
                     Kind::File if e.size >= min && e.size > 0 => {
                         if let Some(p) = prefix(&e.hash) {
                             self.sizes.insert(e.size);
-                            self.by_hash.insert(p, Seen::Parent { node: idx, entry: i as u32 });
+                            let seen = Seen::Parent { node: idx, entry: i as u32 };
+                            if other {
+                                self.by_hash.entry(p).or_insert(seen);
+                            } else {
+                                self.by_hash.insert(p, seen);
+                            }
                         }
                     }
                     Kind::File => {}
@@ -656,20 +721,23 @@ impl DedupIndex {
         let mut p = [0u8; 16];
         p.copy_from_slice(&hash.as_bytes()[..16]);
         self.sizes.insert(size);
-        self.by_hash.insert(p, Seen::Run { size, hash, extents });
+        self.by_hash.insert(p, Seen::Run(Box::new(RunSeen { size, hash, extents })));
     }
 
-    fn lookup(&self, hash: &blake3::Hash, size: u64, reader: &mut TreeReader) -> Result<Option<Vec<Extent>>> {
+    /// The extents of stored content with this hash and size, and whether
+    /// they were found in another folder.
+    fn lookup(&self, hash: &blake3::Hash, size: u64, reader: &mut TreeReader) -> Result<Option<(Vec<Extent>, bool)>> {
         let mut p = [0u8; 16];
         p.copy_from_slice(&hash.as_bytes()[..16]);
         match self.by_hash.get(&p) {
-            Some(Seen::Run { size: s, hash: h, extents }) if *s == size && h == hash => Ok(Some(extents.clone())),
+            Some(Seen::Run(r)) if r.size == size && r.hash == *hash => Ok(Some((r.extents.clone(), false))),
             Some(Seen::Parent { node, entry }) => {
                 let n: Node = reader.read(&self.parent_nodes[*node as usize])?;
+                let other = self.others_from.is_some_and(|f| *node >= f);
                 Ok(n.entries
                     .get(*entry as usize)
                     .filter(|e| e.size == size && e.hash == hash.to_hex().as_str())
-                    .map(|e| e.extents.clone()))
+                    .map(|e| (e.extents.clone(), other)))
             }
             _ => Ok(None),
         }
