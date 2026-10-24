@@ -299,7 +299,10 @@ pub fn record_held(st: &mut FolderStatus, p: &Pending, t: i64, interval: u64) {
     st.failures = 0;
     let by = p.due_by().unwrap_or(t).max(t + 60);
     st.next_run = Some((t + interval as i64).min(by));
-    st.waiting = Some(Waiting { files: p.files, bytes: p.bytes, other: p.removed + p.folders, by });
+    // A file added or removed also changes its folder: folders count only
+    // when nothing else changed.
+    let folders = if p.files + p.removed == 0 { p.folders } else { 0 };
+    st.waiting = Some(Waiting { files: p.files, bytes: p.bytes, other: p.removed + folders, by });
 }
 
 /// Another backup or prune on this device holds the lock: not a failure.
@@ -363,7 +366,7 @@ async fn tick(dir: &Path, standing: &SharedStanding) -> Result<()> {
                     let st = statuses.folders.entry(key.clone()).or_default();
                     record_held(st, &p, now(), interval);
                     info!(
-                        folder = %f.path.display(), files = p.files, bytes = p.bytes, removed = p.removed,
+                        folder = %f.path.display(), files = p.files, bytes = p.bytes, removed = p.removed, folders = p.folders,
                         "small changes held back (backed up within {} h, or once 4 MB has changed)",
                         hold::HOLD_SECS / 3600
                     );
@@ -638,6 +641,12 @@ mod tests {
             waiting_line(&Waiting { files: 1, bytes: 120, other: 0, by: 20_000 }, 7_400),
             "waiting: 1 small change (1 KB), backed up within 3 h 30 min, or sooner if more changes"
         );
+        // A removal inside a subfolder changes the subfolder too: one change.
+        let mut st2 = FolderStatus::default();
+        record_held(&mut st2, &Pending { removed: 1, folders: 1, since: Some(1000), ..Default::default() }, 2000, 3600);
+        assert_eq!(st2.waiting.as_ref().map(|w| w.files + w.other), Some(1));
+        record_held(&mut st2, &Pending { folders: 2, since: Some(1000), ..Default::default() }, 2000, 3600);
+        assert_eq!(st2.waiting.as_ref().map(|w| w.files + w.other), Some(2), "folder-only changes count");
         // The backup that follows clears it.
         let ok: Result<RunResult> = Ok(RunResult {
             snapshot: SnapshotRef {
