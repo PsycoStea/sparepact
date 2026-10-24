@@ -263,12 +263,14 @@ pub fn keep_days(stars: u8) -> i64 {
     if stars >= 3 { 30 } else { 14 }
 }
 
-/// Records a run's outcome and when the next one is due.
-pub fn record(st: &mut FolderStatus, outcome: &Result<RunResult>, t: i64, interval: u64) {
+/// Records a run's outcome and when the next one is due. A good run counts
+/// from when it `started`: a change made while it ran may not be in it, and
+/// small changes are held counting from `last_ok` (research/small-changes.md).
+pub fn record(st: &mut FolderStatus, outcome: &Result<RunResult>, started: i64, t: i64, interval: u64) {
     st.last_try = Some(t);
     match outcome {
         Ok(r) => {
-            st.last_ok = Some(t);
+            st.last_ok = Some(started.min(t));
             st.last_error = None;
             st.failures = 0;
             st.waiting = None;
@@ -382,7 +384,7 @@ async fn tick(dir: &Path, standing: &SharedStanding) -> Result<()> {
                 // A manual run holds the lock: try again shortly, not a failure.
                 st.next_run = Some(now() + 120);
             } else {
-                record(st, &outcome, now(), interval);
+                record(st, &outcome, t, now(), interval);
                 ran |= outcome.is_ok();
             }
             match &outcome {
@@ -528,11 +530,12 @@ pub async fn run_now(state: &State, folders: &[FolderConfig]) -> Vec<(PathBuf, R
     let interval = state.config.backup_interval_secs.unwrap_or(DEFAULT_INTERVAL_SECS);
     let mut out = Vec::new();
     for f in folders {
+        let started = now();
         let outcome = run_folder(state, f).await;
         // Busy (an automatic run or prune is on): says so, isn't a failure.
         if !busy(&outcome) && state.config.folders.iter().any(|c| c.path == f.path) {
             let mut statuses = Statuses::load(state);
-            record(statuses.folders.entry(folder_key(&f.path)).or_default(), &outcome, now(), interval);
+            record(statuses.folders.entry(folder_key(&f.path)).or_default(), &outcome, started, now(), interval);
             if let Err(e) = statuses.save(state) {
                 warn!("saving backup status: {e:#}");
             }
@@ -613,7 +616,7 @@ mod tests {
         let err: Result<RunResult> = Err(anyhow::anyhow!("boom"));
         let waits: Vec<i64> = (0..4)
             .map(|_| {
-                record(&mut st, &err, 1000, 3600);
+                record(&mut st, &err, 1000, 1000, 3600);
                 st.next_run.unwrap() - 1000
             })
             .collect();
@@ -671,8 +674,12 @@ mod tests {
             stats: BackupStats::default(),
             net: NetStats::default(),
         });
-        record(&mut st, &ok, 20_000, 3600);
+        record(&mut st, &ok, 20_000, 20_000, 3600);
         assert!(st.waiting.is_none() && st.last_ok == Some(20_000));
+        // A three-hour run counts from its start (a change made while it ran
+        // may not be in it); the next run is timed from its end.
+        record(&mut st, &ok, 30_000, 30_000 + 3 * 3600, 3600);
+        assert_eq!((st.last_ok, st.next_run), (Some(30_000), Some(30_000 + 4 * 3600)));
     }
 
     #[test]
