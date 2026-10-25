@@ -1448,6 +1448,11 @@ impl BlockStore for NetworkStore {
         if !frame_fetch() {
             return self.get_block_upto(key, id, plain_end, &mut Skip { inner: out, skip: from.p });
         }
+        // Most of a full block (a big restore): fetch it whole, without the
+        // extra coordinator call, as `get_block_upto` does.
+        if plain_end.saturating_sub(from.p) as f64 >= DEFAULT_BLOCK_LEN as f64 * RANGE_WORTH {
+            return self.get_block(key, id, &mut Skip { inner: out, skip: from.p }).map(|_| ());
+        }
         let block_id = hex::encode(id);
         let dir = self.scratch()?;
         let mut counted = Counted { inner: out, n: 0 };

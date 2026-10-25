@@ -999,7 +999,7 @@ fn print_net(s: &sparepact_agent::netstore::NetStats) {
     }
     if s.ranged_blocks > 0 {
         println!(
-            "  {} block(s) read only as far as needed: {:.1} MB instead of {:.1} MB",
+            "  {} block(s) read only in the part needed: {:.1} MB instead of {:.1} MB",
             s.ranged_blocks,
             mb(s.ranged_bytes),
             mb(s.ranged_whole_bytes)
