@@ -806,12 +806,12 @@ async fn real_main() -> Result<()> {
             let lock = state.lock("prune")?;
             let key = state.master_key()?;
             let opts = sparepact_agent::autobackup::repack_options(&state, &key);
+            let waits = sparepact_agent::autobackup::repack_waits_for(&state).await;
             let (p, r) = tokio::task::spawn_blocking(move || {
                 let _lock = lock;
                 let p = prune(&net.repo, &key, keep_days * 86_400, now())?;
-                let r = sparepact_backup::repack(&net.repo, &key, &opts, now());
-                let drained = net.repo.store().wait_uploads();
-                anyhow::Ok((p, r.and_then(|s| drained.map(|()| s))))
+                let r = sparepact_agent::autobackup::run_repack(&net.repo, &key, &opts, waits);
+                anyhow::Ok((p, r))
             })
             .await??;
             println!(

@@ -207,7 +207,7 @@ fn a_folder_with_a_snapshot_this_device_didnt_write_is_left_alone() {
         prune(&repo, &e.key, 14 * DAY, t + 16 * DAY).unwrap();
         let before = blocks(&repo);
         let s = repack(&repo, &e.key, &repack_opts(&e.key, &e.src), t + 16 * DAY).unwrap();
-        assert_eq!(s.skipped.as_deref(), Some("no block is mostly empty"), "{other:?}");
+        assert_eq!(s.skipped.as_deref(), Some("no folder has only this device's snapshots yet"), "{other:?}");
         assert_eq!(blocks(&repo), before);
     }
 }
@@ -436,4 +436,140 @@ fn blocks_without_frame_records_are_read_from_their_start_and_repacked_with_them
     let out = e.tmp.path().join("out");
     e.restore_all(&repo, &out);
     assert_eq!(files(&out.join(&r.id)), files(&e.src));
+}
+
+/// The same path backed up on two devices: a device's backup never copies
+/// from the other's snapshots, whose blocks the other's repack may delete.
+#[test]
+fn a_backup_never_copies_from_another_devices_snapshots() {
+    let e = env();
+    let repo = e.repo();
+    let t = t0();
+    let (_, ha, _) = backup(&repo, &e.key, &e.src, &opts(Some(DEV)), t).unwrap();
+    let (_, hb, sb) = backup(&repo, &e.key, &e.src, &opts(Some("dev-two")), t + 1).unwrap();
+    assert!(sb.new_snapshot && sb.new_data_blocks > 0, "uploaded again, not found in the other's: {sb:?}");
+    let blocks_of = |root| {
+        let mut out = HashSet::new();
+        walk(&mut TreeReader::new(repo.store(), &e.key), root, &mut |_, en| {
+            out.extend(en.extents.iter().map(|x| x.block.clone()));
+        })
+        .unwrap();
+        out
+    };
+    assert!(blocks_of(&ha.root).is_disjoint(&blocks_of(&hb.root)));
+    // An unmarked snapshot (an older agent) is still a parent: no device
+    // there repacks it.
+    let (_, _, sc) = backup(&repo, &e.key, &e.src, &opts(None), t + 2).unwrap();
+    assert!(!sc.new_snapshot, "{sc:?}");
+}
+
+#[test]
+fn a_run_that_would_go_over_the_allowance_is_skipped() {
+    let e = env();
+    let repo = e.repo();
+    let t = t0();
+    e.heavy_delete(&repo, Some(DEV), t);
+    let before = blocks(&repo);
+    let o = RepackOptions { headroom: Some(1000), ..repack_opts(&e.key, &e.src) };
+    let s = repack(&repo, &e.key, &o, t + 16 * DAY).unwrap();
+    assert_eq!(s.skipped.as_deref(), Some("it would go over the storage allowance"));
+    assert_eq!(blocks(&repo), before);
+}
+
+/// A file whose head is in a mostly-empty block and whose tail is in a full
+/// one: the head moves, the tail stays, and the whole file is checked.
+#[test]
+fn a_file_across_a_repacked_and_a_kept_block_moves_its_part() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("a.bin"), random(60 * 1024, 1)).unwrap();
+    fs::write(src.join("b.bin"), random(20 * 1024, 2)).unwrap();
+    fs::write(src.join("c.bin"), random(100 * 1024, 3)).unwrap();
+    let e = Env { src, key: MasterKey::generate(), tmp };
+    let repo = e.repo();
+    let t = t0();
+    backup(&repo, &e.key, &e.src, &opts(Some(DEV)), t).unwrap();
+    fs::remove_file(e.src.join("a.bin")).unwrap();
+    backup(&repo, &e.key, &e.src, &opts(Some(DEV)), t + DAY).unwrap();
+    prune(&repo, &e.key, 14 * DAY, t + 16 * DAY).unwrap();
+    let r = repo.snapshots().unwrap().remove(0);
+    let h = repo.load_header(&e.key, &r).unwrap();
+    let mut b_blocks = Vec::new();
+    walk(&mut TreeReader::new(repo.store(), &e.key), &h.root, &mut |p, en| {
+        if p == "b.bin" {
+            b_blocks = en.extents.iter().map(|x| x.block.clone()).collect();
+        }
+    })
+    .unwrap();
+    assert_eq!(b_blocks.len(), 2, "b.bin spans two blocks");
+
+    let s = repack(&repo, &e.key, &repack_opts(&e.key, &e.src), t + 16 * DAY).unwrap();
+    assert_eq!((s.skipped.as_deref(), s.blocks_repacked), (None, 1), "{s:?}");
+    let h = repo.load_header(&e.key, &repo.snapshots().unwrap()[0]).unwrap();
+    walk(&mut TreeReader::new(repo.store(), &e.key), &h.root, &mut |p, en| {
+        if p == "b.bin" {
+            assert_ne!(en.extents[0].block, b_blocks[0], "the head moved");
+            assert_eq!(en.extents.last().unwrap().block, b_blocks[1], "the tail stayed");
+        }
+    })
+    .unwrap();
+    let out = e.tmp.path().join("out");
+    e.restore_all(&repo, &out);
+    assert_eq!(files(&out.join(&r.id)), files(&e.src));
+}
+
+/// Swaps that fail for another reason than a gone snapshot: the run stops
+/// there, and blocks still used are kept.
+struct FailSecond {
+    inner: LocalIndex,
+    swaps: Cell<u32>,
+}
+
+impl SnapshotIndex for FailSecond {
+    fn list(&self) -> Result<Vec<SnapshotRef>> {
+        self.inner.list()
+    }
+    fn save(&self, r: &SnapshotRef) -> Result<()> {
+        self.inner.save(r)
+    }
+    fn delete(&self, r: &SnapshotRef) -> Result<()> {
+        self.inner.delete(r)
+    }
+    fn swap(&self, r: &SnapshotRef, header: &NodeRef) -> Result<()> {
+        let n = self.swaps.get() + 1;
+        self.swaps.set(n);
+        // The probe, then one real swap; the next one fails.
+        if n == 3 {
+            anyhow::bail!("409 the snapshot points at another header now");
+        }
+        self.inner.swap(r, header)
+    }
+}
+
+#[test]
+fn a_swap_that_fails_stops_the_run_and_keeps_what_is_used() {
+    let e = env();
+    let root = e.tmp.path().join("repo");
+    let t = t0();
+    let plain = Repo::open(&root).unwrap();
+    backup(&plain, &e.key, &e.src, &opts(Some(DEV)), t).unwrap();
+    delete_most(&e.src);
+    backup(&plain, &e.key, &e.src, &opts(Some(DEV)), t + DAY).unwrap();
+    fs::write(e.src.join("d0/new.bin"), random(1000, 99)).unwrap();
+    backup(&plain, &e.key, &e.src, &opts(Some(DEV)), t + 20 * DAY).unwrap();
+    prune(&plain, &e.key, 14 * DAY, t + 16 * DAY).unwrap();
+    let snaps = plain.snapshots().unwrap();
+    assert_eq!(snaps.len(), 2);
+    let repo = Repo::new(
+        LocalStore::open(root.join("blocks")).unwrap(),
+        FailSecond { inner: LocalIndex::open(root.join("snapshots")).unwrap(), swaps: Cell::new(0) },
+    );
+    let s = repack(&repo, &e.key, &repack_opts(&e.key, &e.src), t + 20 * DAY).unwrap();
+    assert_eq!(s.snapshots_swapped, 1, "{s:?}");
+    assert_eq!(s.warnings.len(), 1, "{s:?}");
+    assert_eq!(s.blocks_repacked, 0, "the unswapped snapshot still uses the old data blocks: {s:?}");
+    let out = e.tmp.path().join("out");
+    e.restore_all(&repo, &out);
+    assert_eq!(files(&out.join(&snaps[1].id)), files(&e.src));
 }

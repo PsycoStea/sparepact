@@ -203,7 +203,8 @@ pub fn backup<S: BlockStore, I: SnapshotIndex>(
     let mut reader = TreeReader::new(store, key);
     let all = repo.snapshots()?;
     let mine: Vec<&SnapshotRef> = all.iter().filter(|r| r.source_tag == tag).collect();
-    let mut parents = walk_against(repo, key, &mine, &mut |r, e| {
+    let me = opts.device.as_deref();
+    let mut parents = walk_against(repo, key, &mine, me, &mut |r, e| {
         stats.warnings.push(format!("previous snapshot {} unreadable ({e:#}); doing a full backup", r.id))
     });
     let mut index = DedupIndex::default();
@@ -224,7 +225,7 @@ pub fn backup<S: BlockStore, I: SnapshotIndex>(
             continue;
         }
         let theirs: Vec<&SnapshotRef> = all.iter().filter(|r| r.source_tag == t).collect();
-        let found = walk_against(repo, key, &theirs, &mut |r, e| {
+        let found = walk_against(repo, key, &theirs, me, &mut |r, e| {
             stats.warnings.push(format!("{}: snapshot {} unreadable ({e:#}); not looking for copies in it", other.display(), r.id))
         });
         for (r, h) in found {
@@ -647,15 +648,21 @@ pub(crate) fn hash_file(path: &Path) -> io::Result<blake3::Hash> {
 /// snapshots oldest first: the newest, and if it's partial (an interrupted
 /// run) the last complete one too. Prune always keeps both. Headers that
 /// can't be read go to `unreadable`.
+///
+/// Snapshots another device wrote (the same path backed up there) are
+/// passed over when this device is known: its repack may delete their
+/// blocks while this run copies from them (research/repack.md).
 pub(crate) fn walk_against<S: BlockStore, I: SnapshotIndex>(
     repo: &Repo<S, I>,
     key: &MasterKey,
     refs: &[&SnapshotRef],
+    me: Option<&str>,
     unreadable: &mut dyn FnMut(&SnapshotRef, anyhow::Error),
 ) -> Vec<(SnapshotRef, SnapshotHeader)> {
     let mut found: Vec<(SnapshotRef, SnapshotHeader)> = Vec::new();
     for r in refs.iter().rev().take(50) {
         match repo.load_header(key, r) {
+            Ok(h) if me.is_some() && h.device.is_some() && h.device.as_deref() != me => {}
             Ok(h) => {
                 let partial = h.partial;
                 if found.is_empty() || !partial {

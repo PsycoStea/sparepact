@@ -219,10 +219,18 @@ impl Uploads {
         let tasks = std::mem::take(&mut *self.tasks.lock().unwrap());
         self.rt.block_on(async {
             for t in tasks {
-                let _ = t.await;
+                self.joined(t.await);
             }
         });
         self.check()
+    }
+
+    /// An upload task that panicked or was cancelled failed too: its block
+    /// may never have been committed (repack deletes the blocks it replaces).
+    fn joined(&self, r: std::result::Result<(), tokio::task::JoinError>) {
+        if let Err(e) = r {
+            self.failed.lock().unwrap().get_or_insert_with(|| format!("a block upload stopped: {e}"));
+        }
     }
 }
 
@@ -1569,8 +1577,13 @@ impl BlockSink for NetSink<'_> {
             }
         });
         let mut tasks = uploads.tasks.lock().unwrap();
-        tasks.retain(|t| !t.is_finished());
-        tasks.push(task);
+        let (done, mut running): (Vec<_>, Vec<_>) = std::mem::take(&mut *tasks).into_iter().partition(|t| t.is_finished());
+        running.push(task);
+        *tasks = running;
+        drop(tasks);
+        for t in done {
+            uploads.joined(store.rt.block_on(t));
+        }
         Ok(info)
     }
 }
@@ -1670,6 +1683,13 @@ impl SnapshotIndex for CoordIndex {
             Err(e) if e.downcast_ref::<crate::coord::Refused>().is_some_and(|x| x.status == 404) => Err(SnapshotGone.into()),
             Err(e) if e.downcast_ref::<crate::coord::Refused>().is_some_and(|x| x.status == 405) => {
                 Err(e.context("the coordinator is older than this agent"))
+            }
+            // A retry after a lost reply finds its own swap done.
+            Err(e) if e.downcast_ref::<crate::coord::Refused>().is_some_and(|x| x.status == 409) => {
+                match self.list()?.into_iter().find(|s| s.id == r.id) {
+                    Some(now) if now.header == *header => Ok(()),
+                    _ => Err(e),
+                }
             }
             r => r,
         }

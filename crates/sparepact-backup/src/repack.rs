@@ -52,6 +52,10 @@ pub struct RepackOptions {
     /// A file bigger than this that also has bytes in blocks not being
     /// repacked keeps its blocks (checking it means reading all of it).
     pub max_mixed_file: u64,
+    /// What the account may still store, its repack allowance included
+    /// (`None`: unknown, not checked). A run that would upload more is
+    /// skipped rather than refused halfway.
+    pub headroom: Option<u64>,
 }
 
 impl RepackOptions {
@@ -66,6 +70,7 @@ impl RepackOptions {
             encode: b.encode,
             gain: 2,
             max_mixed_file: b.block_len,
+            headroom: None,
         }
     }
 }
@@ -157,6 +162,9 @@ pub fn repack<S: BlockStore, I: SnapshotIndex>(
     opts: &RepackOptions,
     now: i64,
 ) -> Result<RepackStats> {
+    if opts.tags.is_empty() {
+        return Ok(RepackStats::skip("this device backs up no folders"));
+    }
     let store: &dyn BlockStore = repo.store();
     let listed = store.list_blocks()?;
     if listed.iter().any(|b| b.piece_len.is_none()) {
@@ -180,6 +188,9 @@ pub fn repack<S: BlockStore, I: SnapshotIndex>(
         if h.device.as_deref() != Some(opts.device.as_str()) {
             eligible.remove(r.source_tag.as_str());
         }
+    }
+    if eligible.is_empty() {
+        return Ok(RepackStats::skip("no folder has only this device's snapshots yet"));
     }
 
     let mut reader = TreeReader::new(store, key).with_cache(TREE_CACHE_BLOCKS);
@@ -223,32 +234,65 @@ pub fn repack<S: BlockStore, I: SnapshotIndex>(
         })
         .collect();
     candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    let (mut picked, mut moved): (Vec<String>, u64) = (Vec::new(), 0);
-    for (_, b, live) in candidates {
-        if moved + live <= opts.block_len {
-            moved += live;
-            picked.push(b);
-        }
-    }
-    if picked.is_empty() {
+    if candidates.is_empty() {
         return Ok(RepackStats::skip("no block is mostly empty"));
     }
-    let picked_set: HashSet<&str> = picked.iter().map(String::as_str).collect();
-    let affected: HashSet<String> = picked.iter().flat_map(|b| survey.data_reach[b].iter().cloned()).collect();
-    let old_tree: Vec<String> = survey
-        .tree_reach
-        .iter()
-        .filter(|(b, tags)| old_enough(b) && tags.iter().all(|t| affected.contains(t)))
-        .map(|(b, _)| b.clone())
-        .collect();
-    let freed: u64 = picked.iter().chain(&old_tree).map(|b| stored(b)).sum();
-    let index_upload: u64 = affected.iter().map(|t| survey.index_bytes.get(t).copied().unwrap_or(0)).sum();
-    // A stripe row of padding at most.
+
+    // What a choice frees and uploads at most: the old data blocks and the
+    // affected folders' old tree blocks, against the moved bytes (no
+    // compression), a stripe row of padding and the folders' whole index.
     let row = u64::from(opts.encode.stripe_len) * DATA_SHARDS as u64;
-    let estimate = moved + row + index_upload;
-    if !pays(freed, estimate, opts.gain) {
-        return Ok(RepackStats::skip("repacking now would free too little for what it uploads"));
+    let cost = |picked: &[String], moved: u64| -> (u64, u64, HashSet<String>, Vec<String>) {
+        let affected: HashSet<String> = picked.iter().flat_map(|b| survey.data_reach[b].iter().cloned()).collect();
+        let old_tree: Vec<String> = survey
+            .tree_reach
+            .iter()
+            .filter(|(b, tags)| old_enough(b) && tags.iter().all(|t| affected.contains(t)))
+            .map(|(b, _)| b.clone())
+            .collect();
+        let freed = picked.iter().chain(&old_tree).map(|b| stored(b)).sum();
+        let index: u64 = affected.iter().map(|t| survey.index_bytes.get(t).copied().unwrap_or(0)).sum();
+        (freed, moved + moved / 4096 + row + index, affected, old_tree)
+    };
+    // Blocks used by the same folders are taken together (they share the
+    // index cost); the group that frees the most net of its upload wins, so
+    // a folder with a huge index can't hold back another folder's blocks.
+    let mut groups: HashMap<Vec<String>, (Vec<String>, u64)> = HashMap::new();
+    for (_, b, live) in candidates {
+        let mut tags: Vec<String> = survey.data_reach[&b].iter().cloned().collect();
+        tags.sort();
+        let g = groups.entry(tags).or_default();
+        if g.1 + live <= opts.block_len {
+            g.1 += live;
+            g.0.push(b);
+        }
     }
+    let affordable = |upload: u64| opts.headroom.is_none_or(|h| upload <= h);
+    let mut best: Option<(u64, Vec<String>, u64)> = None;
+    let mut too_big = false;
+    for (picked, moved) in groups.into_values() {
+        let (freed, upload, _, _) = cost(&picked, moved);
+        if !pays(freed, upload, opts.gain) {
+            continue;
+        }
+        if !affordable(upload) {
+            too_big = true;
+            continue;
+        }
+        if best.as_ref().is_none_or(|(net, _, _)| freed - upload > *net) {
+            best = Some((freed - upload, picked, moved));
+        }
+    }
+    let Some((_, picked, moved)) = best else {
+        return Ok(RepackStats::skip(if too_big {
+            "it would go over the storage allowance"
+        } else {
+            "repacking now would free too little for what it uploads"
+        }));
+    };
+    let (freed, _, affected, old_tree) = cost(&picked, moved);
+    let index_upload: u64 = affected.iter().map(|t| survey.index_bytes.get(t).copied().unwrap_or(0)).sum();
+    let picked_set: HashSet<&str> = picked.iter().map(String::as_str).collect();
 
     // A coordinator without the swap call answers this no-op swap with an
     // error before anything is uploaded.
@@ -270,7 +314,9 @@ pub fn repack<S: BlockStore, I: SnapshotIndex>(
 
     // Check every file with bytes in them against its fingerprint before
     // anything is written: a wrong offset must never reach a snapshot.
-    let mut checked: HashSet<(String, u64)> = HashSet::new();
+    // Keyed by where the bytes are: two copies of the same content are two
+    // reads to check.
+    let mut checked: HashSet<Vec<(String, u64, u64)>> = HashSet::new();
     let mut seen_nodes: HashSet<String> = HashSet::new();
     for (r, h) in headers.iter().filter(|(r, _)| affected.contains(&r.source_tag)) {
         let mut stack = vec![h.root.clone()];
@@ -283,7 +329,7 @@ pub fn repack<S: BlockStore, I: SnapshotIndex>(
                 match e.kind {
                     Kind::Dir => stack.extend(e.subtree),
                     Kind::File if e.extents.iter().any(|x| picked_set.contains(x.block.as_str())) => {
-                        if !checked.insert((e.hash.clone(), e.size)) {
+                        if !checked.insert(e.extents.iter().map(|x| (x.block.clone(), x.offset, x.len)).collect()) {
                             continue;
                         }
                         let mut hasher = blake3::Hasher::new();
@@ -325,7 +371,7 @@ pub fn repack<S: BlockStore, I: SnapshotIndex>(
     let data_block = moved_to.values().flatten().next().map(|x| x.block.clone());
     if let Some(z) = packer.compressed_len()? {
         let exact = z + z / 4096 + row + index_upload;
-        if !pays(freed, exact, opts.gain) {
+        if !pays(freed, exact, opts.gain) || !affordable(exact) {
             packer.abandon();
             return Ok(RepackStats::skip("repacking now would free too little for what it uploads"));
         }
@@ -373,12 +419,20 @@ pub fn repack<S: BlockStore, I: SnapshotIndex>(
     for r in &after {
         let h = repo.load_header(key, r).with_context(|| format!("reading snapshot {}", r.id))?;
         if affected.contains(&r.source_tag) && h.device.as_deref() != Some(opts.device.as_str()) {
-            stats.warnings.push("another device wrote a snapshot of a repacked folder: old blocks kept".into());
+            stats.skipped = Some("another device wrote a snapshot of a repacked folder: old blocks kept for now".into());
             return Ok(stats);
         }
         live.insert(r.header.block.clone());
         mark_live(&mut fresh, &h.root, &mut live, &mut visited)?;
     }
+    // Everything written must be stored before anything is deleted.
+    let sizes: HashMap<String, u64> =
+        store.list_blocks()?.into_iter().map(|b| (hex::encode(b.id), b.piece_len.unwrap_or(0) * 10)).collect();
+    if let Some(missing) = written.iter().find(|b| !sizes.contains_key(*b)) {
+        stats.skipped = Some(format!("new block {missing} isn't stored: old blocks kept"));
+        return Ok(stats);
+    }
+    stats.stored_written = written.iter().filter_map(|b| sizes.get(b)).sum();
     for b in picked.iter().chain(&old_tree) {
         if live.contains(b) {
             continue;
@@ -390,9 +444,6 @@ pub fn repack<S: BlockStore, I: SnapshotIndex>(
             stats.blocks_repacked += 1;
         }
     }
-    let sizes: HashMap<String, u64> =
-        store.list_blocks()?.into_iter().map(|b| (hex::encode(b.id), b.piece_len.unwrap_or(0) * 10)).collect();
-    stats.stored_written = written.iter().filter_map(|b| sizes.get(b)).sum();
     Ok(stats)
 }
 

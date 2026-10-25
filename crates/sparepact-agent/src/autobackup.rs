@@ -249,23 +249,46 @@ pub async fn run_or_hold(state: &State, f: &FolderConfig, may_hold: bool, confir
 /// Prune now, keeping replaced versions for `keep_days`, then repack
 /// mostly-deleted blocks (research/repack.md). Repack is separate: when it
 /// can't run, prune has still done its work.
-pub async fn prune_now(state: &State, keep_days: i64) -> Result<(PruneStats, Result<RepackStats>)> {
+pub async fn prune_now(
+    state: &State,
+    keep_days: i64,
+    standing: Option<&sparepact_protocol::Standing>,
+) -> Result<(PruneStats, Result<RepackStats>)> {
     let lock = state.lock("prune")?;
     let (repo, ep) = open_repo(state, Lane::Own).await?;
     let key = state.master_key()?;
-    let opts = repack_options(state, &key);
+    let waits = repack_waits_for(state).await;
+    let mut opts = repack_options(state, &key);
+    opts.headroom = standing.map(repack_headroom);
     let p = tokio::task::spawn_blocking(move || {
         let _lock = lock;
         let p = prune(&repo, &key, keep_days * 86_400, now())?;
-        let r = repack(&repo, &key, &opts, now());
-        // A run stopped after its uploads began: let them finish (prune
-        // deletes the blocks of one that never swapped, after the grace).
-        let drained = repo.store().wait_uploads();
-        Ok((p, r.and_then(|s| drained.map(|()| s))))
+        let r = run_repack(&repo, &key, &opts, waits);
+        Ok((p, r))
     })
     .await?;
     ep.close().await;
     p
+}
+
+/// Repack after prune, never failing it: a panic is reported like an error,
+/// and uploads a stopped run began are let finish (prune deletes a block
+/// that never got used, after the grace period).
+pub fn run_repack(
+    repo: &Repo<crate::netstore::NetworkStore, crate::netstore::CoordIndex>,
+    key: &sparepact_core::MasterKey,
+    opts: &RepackOptions,
+    waits: Result<Option<String>>,
+) -> Result<RepackStats> {
+    match waits {
+        Ok(Some(why)) => return Ok(RepackStats { skipped: Some(why), ..RepackStats::default() }),
+        Ok(None) => {}
+        Err(e) => return Err(e.context("checking the account's other devices")),
+    }
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| repack(repo, key, opts, now())))
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("repack stopped unexpectedly")));
+    let drained = repo.store().wait_uploads();
+    r.and_then(|s| drained.map(|()| s))
 }
 
 /// Repack covers this device's folders, as it names itself in its snapshots.
@@ -279,12 +302,47 @@ pub fn repack_options(state: &State, key: &sparepact_core::MasterKey) -> RepackO
     RepackOptions::new(state.config.device_id.clone(), tags)
 }
 
+/// The first agent whose backups never copy from snapshots another device
+/// wrote (research/repack.md). Until every device of the account that backs
+/// up runs it, one of them could be copying from blocks repack deletes.
+pub const REPACK_PEERS_FROM: &str = "0.2.25";
+
+/// How far a repack may take the account over its allowance (the
+/// coordinator's `REPACK_OVERDRAFT`).
+const REPACK_OVERDRAFT: u64 = 80 << 20;
+
+pub fn repack_headroom(st: &sparepact_protocol::Standing) -> u64 {
+    (st.allowance_bytes + REPACK_OVERDRAFT).saturating_sub(st.used_bytes)
+}
+
+/// Why repack must wait for another device of the account, if it must.
+pub async fn repack_waits_for(state: &State) -> Result<Option<String>> {
+    let coord = crate::coord::Coordinator::new(&state.config.coordinator, state.device_key()?);
+    let list: sparepact_protocol::DeviceList = coord.get("/v0/devices").await?;
+    Ok(peer_too_old(&list, &state.config.device_id))
+}
+
+fn peer_too_old(list: &sparepact_protocol::DeviceList, me: &str) -> Option<String> {
+    let needed = crate::update::parse_version(REPACK_PEERS_FROM)?;
+    let d = list.devices.iter().find(|d| {
+        d.device_id != me
+            && d.can_backup
+            && !d.client_version.as_deref().and_then(crate::update::parse_version).is_some_and(|v| v >= needed)
+    })?;
+    Some(format!(
+        "{} runs Sparepact {} and backs up too; repack waits until it runs {REPACK_PEERS_FROM} or later",
+        d.name,
+        d.client_version.as_deref().unwrap_or("(version not known yet)")
+    ))
+}
+
 /// One line on what a repack did, or why it didn't.
 pub fn repack_line(s: &RepackStats) -> String {
     match &s.skipped {
-        Some(why) => format!("nothing repacked: {why}"),
+        Some(why) if s.snapshots_swapped == 0 => format!("nothing repacked: {why}"),
+        Some(why) => format!("repack pointed {} snapshot(s) at new blocks but stopped: {why}", s.snapshots_swapped),
         None => format!(
-            "repacked {} block(s): {:.1} MB stored now instead of {:.1} MB",
+            "repacked {} block(s): wrote {:.1} MB, freed {:.1} MB",
             s.blocks_repacked,
             s.stored_written as f64 / 1e6,
             s.stored_freed as f64 / 1e6
@@ -471,7 +529,7 @@ async fn tick(dir: &Path, standing: &SharedStanding) -> Result<()> {
         if trimming {
             warn!("over the allowance past the grace period: trimming old versions and deleted files (latest backups are kept)");
         }
-        match prune_now(&state, days).await {
+        match prune_now(&state, days, st.as_ref()).await {
             Ok((p, r)) => {
                 info!(keep_days = days, snapshots_removed = p.snapshots_removed, blocks_removed = p.blocks_removed, "cleanup done");
                 match r {
@@ -652,6 +710,27 @@ pub fn describe(state: &State, t: i64) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Repack waits for every other device that backs up to run a version
+    /// that never copies from another device's snapshots.
+    #[test]
+    fn repack_waits_for_older_devices_that_back_up() {
+        let dev = |id: &str, backup: bool, v: Option<&str>| {
+            serde_json::json!({ "device_id": id, "name": format!("pc-{id}"), "platform": "linux", "can_backup": backup,
+                "can_donate": true, "created_at": 0, "last_seen": null, "uptime_pct": 100, "client_version": v })
+        };
+        let list = |ds: Vec<serde_json::Value>| -> sparepact_protocol::DeviceList {
+            serde_json::from_value(serde_json::json!({ "devices": ds })).unwrap()
+        };
+        let old_me = dev("me", true, Some("0.2.20"));
+        assert_eq!(peer_too_old(&list(vec![old_me.clone(), dev("b", false, Some("0.2.1"))]), "me"), None, "only devices that back up count");
+        assert_eq!(peer_too_old(&list(vec![old_me.clone(), dev("b", true, Some("0.2.25"))]), "me"), None);
+        assert_eq!(peer_too_old(&list(vec![old_me.clone(), dev("b", true, Some("0.3.0"))]), "me"), None);
+        for v in [Some("0.2.24"), None, Some("test")] {
+            let why = peer_too_old(&list(vec![old_me.clone(), dev("b", true, v)]), "me").expect("waits");
+            assert!(why.starts_with("pc-b runs Sparepact"), "{why}");
+        }
+    }
 
     #[test]
     fn failures_back_off_then_retry_hourly_and_success_resets() {

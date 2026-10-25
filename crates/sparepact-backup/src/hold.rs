@@ -94,7 +94,7 @@ pub fn pending<S: BlockStore, I: SnapshotIndex>(
     let all = repo.snapshots()?;
     let mine: Vec<&SnapshotRef> = all.iter().filter(|r| r.source_tag == tag).collect();
     let mut p = Pending::default();
-    let Some((r, h)) = walk_against(repo, key, &mine, &mut |_, _| {}).into_iter().next() else {
+    let Some((r, h)) = walk_against(repo, key, &mine, opts.device.as_deref(), &mut |_, _| {}).into_iter().next() else {
         p.must_run = true;
         return Ok(p);
     };
