@@ -1336,3 +1336,254 @@ fn a_file_the_backup_could_not_read_is_not_pending() {
     fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
     assert!(pend.is_empty(), "{pend:?}");
 }
+
+// ---- Seekable blocks (docs/research/seekable-blocks.md) ----
+
+/// A local store that records how restores read blocks, and can write
+/// blocks the way older agents did: one zstd stream, no frame records.
+struct Spy {
+    inner: sparepact_backup::LocalStore,
+    one_stream: std::cell::Cell<bool>,
+    /// (`from`, `plain_end`) of each seekable read; `None` for a read from the start.
+    reads: std::cell::RefCell<Vec<Option<(sparepact_backup::Seek, u64)>>>,
+}
+
+/// A sink without seek support: what an older agent wrote.
+struct OneStream<'a>(Box<dyn sparepact_backup::BlockSink + 'a>);
+
+impl std::io::Write for OneStream<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl sparepact_backup::BlockSink for OneStream<'_> {
+    fn block_id(&self) -> sparepact_backup::store::BlockId {
+        self.0.block_id()
+    }
+    fn plain_len(&self) -> u64 {
+        self.0.plain_len()
+    }
+    fn finish(self: Box<Self>) -> anyhow::Result<sparepact_core::BlockInfo> {
+        self.0.finish()
+    }
+}
+
+impl BlockStore for Spy {
+    fn begin_block(
+        &self,
+        key: &MasterKey,
+        opts: &EncodeOptions,
+        kind: sparepact_backup::BlockKind,
+    ) -> anyhow::Result<Box<dyn sparepact_backup::BlockSink + '_>> {
+        let sink = self.inner.begin_block(key, opts, kind)?;
+        Ok(if self.one_stream.get() { Box::new(OneStream(sink)) } else { sink })
+    }
+    fn get_block(&self, key: &MasterKey, id: &sparepact_backup::store::BlockId, out: &mut dyn std::io::Write) -> anyhow::Result<sparepact_core::DecodeReport> {
+        self.inner.get_block(key, id, out)
+    }
+    fn get_block_upto(&self, key: &MasterKey, id: &sparepact_backup::store::BlockId, plain_end: u64, out: &mut dyn std::io::Write) -> anyhow::Result<()> {
+        self.reads.borrow_mut().push(None);
+        self.inner.get_block_upto(key, id, plain_end, out)
+    }
+    fn get_block_from(
+        &self,
+        key: &MasterKey,
+        id: &sparepact_backup::store::BlockId,
+        from: sparepact_backup::Seek,
+        plain_end: u64,
+        out: &mut dyn std::io::Write,
+    ) -> anyhow::Result<()> {
+        self.reads.borrow_mut().push(Some((from, plain_end)));
+        self.inner.get_block_from(key, id, from, plain_end, out)
+    }
+    fn delete_block(&self, id: &sparepact_backup::store::BlockId) -> anyhow::Result<()> {
+        self.inner.delete_block(id)
+    }
+    fn list_blocks(&self) -> anyhow::Result<Vec<sparepact_backup::BlockListing>> {
+        self.inner.list_blocks()
+    }
+}
+
+struct SpyEnv {
+    tmp: tempfile::TempDir,
+    src: PathBuf,
+    repo: Repo<Spy, sparepact_backup::LocalIndex>,
+    key: MasterKey,
+}
+
+fn spy_env() -> SpyEnv {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    let store = Spy {
+        inner: sparepact_backup::LocalStore::open(tmp.path().join("repo/blocks")).unwrap(),
+        one_stream: Default::default(),
+        reads: Default::default(),
+    };
+    let repo = Repo::new(store, sparepact_backup::LocalIndex::open(tmp.path().join("repo/index")).unwrap());
+    SpyEnv { tmp, src, repo, key: MasterKey::generate() }
+}
+
+/// Compressible text files: a block of 4 MB holds many 64 KB frames.
+fn seek_opts() -> BackupOptions {
+    BackupOptions {
+        block_len: 4 * 1024 * 1024,
+        frame_len: 64 * 1024,
+        encode: EncodeOptions { stripe_len: 1024, ..Default::default() },
+        ..Default::default()
+    }
+}
+
+/// Text with an incompressible run, so blocks span many 64 KB segments.
+fn text(i: usize, lines: usize) -> Vec<u8> {
+    let mut t: Vec<u8> = (0..lines).flat_map(|j| format!("file {i} line {j}: {}\n", j * 7919 % 10007).into_bytes()).collect();
+    t.extend(random(lines * 10, i as u64 + 1));
+    t
+}
+
+fn spy_listing(e: &SpyEnv, h: &SnapshotHeader) -> BTreeMap<String, Entry> {
+    let mut out = BTreeMap::new();
+    walk(&mut TreeReader::new(e.repo.store(), &e.key), &h.root, &mut |p, en| {
+        out.insert(p.to_string(), en.clone());
+    })
+    .unwrap();
+    out
+}
+
+fn spy_restore(e: &SpyEnv, h: &SnapshotHeader, include: Option<&str>, to: &str) -> PathBuf {
+    let to = e.tmp.path().join(to);
+    e.repo.store().reads.borrow_mut().clear();
+    let rs = restore(&e.repo, &e.key, h, &to, include).unwrap();
+    assert!(rs.failed.is_empty(), "{:?}", rs.failed);
+    to
+}
+
+/// Payload bytes per piece a seekable read of `from` fetches, against the
+/// whole payload of the block's pieces.
+fn rows_and_payload(e: &SpyEnv, block: &str, from: sparepact_backup::Seek) -> (u64, u64) {
+    let (s, end) = sparepact_core::range_for(1024, from.z, from.end);
+    let piece = e.repo.store().inner.block_dir(&parse_block_id(block).unwrap()).join("p00.piece");
+    let payload = fs::metadata(piece).unwrap().len() - sparepact_core::piece::FOOTER_LEN as u64;
+    (end.min(payload) - s, payload)
+}
+
+#[test]
+fn a_small_file_restores_from_its_frame_alone() {
+    let e = spy_env();
+    for i in 0..300 {
+        write(&e.src, &format!("d{}/f{i:03}.txt", i % 7), &text(i, 400));
+    }
+    let (_, h, _) = backup(&e.repo, &e.key, &e.src, &seek_opts(), t0()).unwrap();
+    let files: Vec<Entry> = spy_listing(&e, &h).into_values().filter(|en| en.size > 0).collect();
+    let frames: std::collections::HashSet<u64> = files.iter().flat_map(|en| en.extents.iter().map(|x| x.seek.unwrap().z)).collect();
+    assert!(frames.len() > 20, "{} frames", frames.len());
+    for en in &files {
+        for x in &en.extents {
+            let s = x.seek.expect("every extent says where to read from");
+            assert!(s.p <= x.offset && s.z < s.end, "{x:?}");
+        }
+    }
+
+    // One file in the middle: one seekable read of a small part of its block.
+    let to = spy_restore(&e, &h, Some("d3/f150.txt"), "one");
+    assert_eq!(fs::read(to.join("d3/f150.txt")).unwrap(), text(150, 400));
+    let reads = e.repo.store().reads.borrow().clone();
+    assert_eq!(reads.len(), 1, "{reads:?}");
+    let (from, _) = reads[0].expect("a seekable read");
+    let block = &files.iter().find(|en| en.extents[0].seek.unwrap().z == from.z).unwrap().extents[0].block;
+    let (rows, payload) = rows_and_payload(&e, block, from);
+    assert!(rows * 5 < payload, "read {rows} of {payload} payload bytes per piece");
+
+    // Everything: still each block once, every file verified.
+    let all = spy_restore(&e, &h, None, "all");
+    assert_eq!(tree(&e.src), tree(&all));
+    assert!(e.repo.store().reads.borrow().iter().all(Option::is_some));
+}
+
+/// A file bigger than a frame, and than a block: each extent reads from
+/// its own frame and the file comes back whole.
+#[test]
+fn a_file_across_frames_and_blocks_restores_alone() {
+    let e = spy_env();
+    let o = BackupOptions { block_len: 1024 * 1024, ..seek_opts() };
+    write(&e.src, "before.txt", &text(0, 3000));
+    let big: Vec<u8> = (0..150).flat_map(|i| if i % 3 == 0 { random(40_000, i) } else { text(i as usize, 800) }).collect();
+    write(&e.src, "big.bin", &big);
+    write(&e.src, "after.txt", &text(1, 3000));
+    let (_, h, _) = backup(&e.repo, &e.key, &e.src, &o, t0()).unwrap();
+    let en = spy_listing(&e, &h).remove("big.bin").unwrap();
+    assert!(en.extents.len() >= 3, "{} extents", en.extents.len());
+    let to = spy_restore(&e, &h, Some("big.bin"), "big");
+    assert_eq!(fs::read(to.join("big.bin")).unwrap(), big);
+    assert!(e.repo.store().reads.borrow().iter().all(Option::is_some));
+    let to = spy_restore(&e, &h, Some("after.txt"), "after");
+    assert_eq!(fs::read(to.join("after.txt")).unwrap(), text(1, 3000));
+}
+
+/// Blocks an older agent wrote (one stream, no frame records) restore from
+/// their start, beside new ones read by frame, in the same restore.
+#[test]
+fn old_one_stream_blocks_and_framed_blocks_restore_together() {
+    let e = spy_env();
+    for i in 0..40 {
+        write(&e.src, &format!("old/f{i:02}.txt"), &text(i, 300));
+    }
+    e.repo.store().one_stream.set(true);
+    backup(&e.repo, &e.key, &e.src, &seek_opts(), t0()).unwrap();
+    e.repo.store().one_stream.set(false);
+    for i in 0..40 {
+        write(&e.src, &format!("new/f{i:02}.txt"), &text(100 + i, 300));
+    }
+    let (_, h, _) = backup(&e.repo, &e.key, &e.src, &seek_opts(), t0() + 3600).unwrap();
+    let l = spy_listing(&e, &h);
+    assert!(l["old/f05.txt"].extents.iter().all(|x| x.seek.is_none()), "unchanged entries keep the old record");
+    assert!(l["new/f05.txt"].extents.iter().all(|x| x.seek.is_some()));
+    let all = spy_restore(&e, &h, None, "all");
+    assert_eq!(tree(&e.src), tree(&all));
+    let reads = e.repo.store().reads.borrow();
+    assert!(reads.iter().any(Option::is_none) && reads.iter().any(Option::is_some), "{reads:?}");
+}
+
+/// A damaged piece in the rows a seekable read uses: the block is rebuilt
+/// whole from the good pieces, carrying on where the read stopped.
+#[test]
+fn a_damaged_piece_under_a_seekable_read_falls_back_to_the_whole_block() {
+    let e = spy_env();
+    for i in 0..200 {
+        write(&e.src, &format!("f{i:03}.txt"), &text(i, 400));
+    }
+    let (_, h, _) = backup(&e.repo, &e.key, &e.src, &seek_opts(), t0()).unwrap();
+    let l = spy_listing(&e, &h);
+    // Damage piece 0 of every data block where the frames of f120..f129 start.
+    for i in 120..130 {
+        let x = &l[&format!("f{i:03}.txt")].extents[0];
+        let (s, end) = sparepact_core::range_for(1024, x.seek.unwrap().z, x.seek.unwrap().end);
+        let piece = e.repo.store().inner.block_dir(&parse_block_id(&x.block).unwrap()).join("p00.piece");
+        let mut bytes = fs::read(&piece).unwrap();
+        let payload = bytes.len() - sparepact_core::piece::FOOTER_LEN;
+        for b in &mut bytes[s as usize..(end as usize).min(payload)] {
+            *b ^= 0x40;
+        }
+        fs::write(&piece, bytes).unwrap();
+    }
+    let to = spy_restore(&e, &h, None, "all");
+    assert_eq!(tree(&e.src), tree(&to));
+}
+
+/// Extents without a frame record serialize exactly as before (so unchanged
+/// folders keep their nodes), and older agents' entries load.
+#[test]
+fn frame_records_are_optional_in_the_folder_index() {
+    let old = r#"{"block":"ab","offset":5,"len":7}"#;
+    let x: sparepact_backup::Extent = serde_json::from_str(old).unwrap();
+    assert_eq!(x.seek, None);
+    assert_eq!(serde_json::to_string(&x).unwrap(), old);
+    let new = r#"{"block":"ab","offset":5,"len":7,"seek":{"z":100,"p":0,"end":180}}"#;
+    let x: sparepact_backup::Extent = serde_json::from_str(new).unwrap();
+    assert_eq!(x.seek, Some(sparepact_backup::Seek { z: 100, p: 0, end: 180 }));
+    assert_eq!(serde_json::to_string(&x).unwrap(), new);
+}

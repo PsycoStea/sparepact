@@ -3,15 +3,20 @@
 
 use std::{
     fs::{self, File},
-    io::{self, BufReader, BufWriter, Read, Write},
+    io::{self, BufReader, BufWriter, Read, Seek as _, SeekFrom, Write},
     path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result, bail};
 use sparepact_core::{
-    BlockInfo, BlockWriter, DecodeReport, EncodeOptions, MasterKey, decode_block, keys::random_bytes,
-    suite::TOTAL_SHARDS,
+    BlockInfo, BlockWriter, DecodeReport, EncodeOptions, MasterKey, decode_block, decode_range,
+    keys::random_bytes,
+    piece::{FOOTER_LEN, Footer},
+    range_for,
+    suite::{DATA_SHARDS, TOTAL_SHARDS},
 };
+
+use crate::tree::Seek;
 
 pub type BlockId = [u8; 16];
 
@@ -38,6 +43,17 @@ pub trait BlockSink: Write {
     /// Plaintext bytes written so far: the offset of the next write.
     fn plain_len(&self) -> u64;
     fn finish(self: Box<Self>) -> Result<BlockInfo>;
+    /// Seekable blocks (research/seekable-blocks.md): makes everything
+    /// written so far decodable from the compressed bytes before the
+    /// returned position. `None`: this sink can't say, so readers decode
+    /// the block from its start.
+    fn flush_point(&mut self) -> Result<Option<u64>> {
+        Ok(None)
+    }
+    /// Starts a new zstd frame, at the returned compressed position.
+    fn cut_frame(&mut self) -> Result<Option<u64>> {
+        Ok(None)
+    }
 }
 
 pub trait BlockStore {
@@ -51,6 +67,15 @@ pub trait BlockStore {
     fn get_block_upto(&self, key: &MasterKey, id: &BlockId, plain_end: u64, out: &mut dyn Write) -> Result<()> {
         let _ = plain_end;
         self.get_block(key, id, out).map(|_| ())
+    }
+    /// Streams the block's plaintext from `from.p` on to `out`, at least up
+    /// to `plain_end`, for extents of a seekable block: their bytes decode
+    /// from the frame at compressed byte `from.z` once the compressed bytes
+    /// up to `from.end` are in. A store that reads ranges fetches only
+    /// those; by default the block is read from its start and the bytes
+    /// before `from.p` dropped.
+    fn get_block_from(&self, key: &MasterKey, id: &BlockId, from: Seek, plain_end: u64, out: &mut dyn Write) -> Result<()> {
+        self.get_block_upto(key, id, plain_end, &mut Skip { inner: out, skip: from.p })
     }
     fn delete_block(&self, id: &BlockId) -> Result<()>;
     fn list_blocks(&self) -> Result<Vec<BlockListing>>;
@@ -111,6 +136,17 @@ impl BlockStore for LocalStore {
         decode_block(key, pieces, &mut out).with_context(|| format!("rebuilding block {}", hex::encode(id)))
     }
 
+    fn get_block_from(&self, key: &MasterKey, id: &BlockId, from: Seek, plain_end: u64, out: &mut dyn Write) -> Result<()> {
+        let mut counted = Counted { inner: out, n: 0 };
+        let ranged = self.read_range(key, id, from, plain_end, &mut counted);
+        let (out, written) = (counted.inner, counted.n);
+        match ranged {
+            Ok(()) => Ok(()),
+            // A damaged piece: rebuild the whole block, checking every piece.
+            Err(_) => self.get_block_upto(key, id, plain_end, &mut Skip { inner: out, skip: from.p + written }),
+        }
+    }
+
     fn delete_block(&self, id: &BlockId) -> Result<()> {
         fs::remove_dir_all(self.block_dir(id))?;
         Ok(())
@@ -133,6 +169,85 @@ impl BlockStore for LocalStore {
             out.push(BlockListing { id, created });
         }
         Ok(out)
+    }
+}
+
+impl LocalStore {
+    /// Reads only the rows of 10 pieces that `from` needs.
+    fn read_range(&self, key: &MasterKey, id: &BlockId, from: Seek, plain_end: u64, out: &mut dyn Write) -> Result<()> {
+        let mut pieces = Vec::new();
+        for entry in fs::read_dir(self.block_dir(id))? {
+            let path = entry?.path();
+            if path.extension().is_none_or(|x| x != "piece") {
+                continue;
+            }
+            let mut file = File::open(&path)?;
+            let len = file.seek(SeekFrom::End(0))?;
+            let mut tail = [0u8; FOOTER_LEN];
+            file.seek(SeekFrom::Start(len.saturating_sub(FOOTER_LEN as u64)))?;
+            file.read_exact(&mut tail)?;
+            if let Ok(f) = Footer::from_bytes(&tail)
+                && f.block_id == *id
+            {
+                pieces.push((f, file));
+            }
+        }
+        pieces.sort_by_key(|(f, _)| f.index);
+        pieces.dedup_by_key(|(f, _)| f.index);
+        pieces.truncate(DATA_SHARDS);
+        let Some(footer) = pieces.first().map(|(f, _)| f.clone()) else { bail!("block {} not found", hex::encode(id)) };
+        let (start, end) = range_for(footer.stripe_len, from.z, from.end);
+        let rows = (start, end.min(footer.payload_len));
+        let mut readers = Vec::new();
+        for (f, mut file) in pieces {
+            if !f.same_block(&footer) {
+                bail!("pieces describe different blocks");
+            }
+            file.seek(SeekFrom::Start(rows.0))?;
+            readers.push((f.index, file.take(rows.1 - rows.0)));
+        }
+        let reached = decode_range(key, &footer, readers, rows, (from.z, from.p), from.p, plain_end, out)?;
+        if reached < plain_end {
+            bail!("block {} ended at {reached} but files need bytes up to {plain_end}", hex::encode(id));
+        }
+        Ok(())
+    }
+}
+
+/// Counts what reaches `inner`.
+struct Counted<'a> {
+    inner: &'a mut dyn Write,
+    n: u64,
+}
+
+impl Write for Counted<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.n += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Passes on what comes after the first `skip` bytes.
+pub struct Skip<'a> {
+    pub inner: &'a mut dyn Write,
+    pub skip: u64,
+}
+
+impl Write for Skip<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let drop = self.skip.min(buf.len() as u64) as usize;
+        self.skip -= drop as u64;
+        self.inner.write_all(&buf[drop..])?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
     }
 }
 
@@ -159,6 +274,14 @@ impl BlockSink for LocalSink {
 
     fn plain_len(&self) -> u64 {
         self.writer.as_ref().expect("sink already finished").plain_len()
+    }
+
+    fn flush_point(&mut self) -> Result<Option<u64>> {
+        Ok(Some(self.writer.as_mut().expect("sink already finished").flush_point()?))
+    }
+
+    fn cut_frame(&mut self) -> Result<Option<u64>> {
+        Ok(Some(self.writer.as_mut().expect("sink already finished").cut_frame()?))
     }
 
     fn finish(mut self: Box<Self>) -> Result<BlockInfo> {

@@ -23,7 +23,7 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File, OpenOptions},
-    io::{self, Seek, SeekFrom, Write},
+    io::{self, Seek as _, SeekFrom, Write},
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -36,7 +36,7 @@ use crate::{
     names::{Clash, Folder, Placed, Rules, numbered},
     repo::{Repo, SnapshotIndex},
     store::{BlockStore, parse_block_id},
-    tree::{ATTRS_KEPT, Entry, Kind, Node, NodeRef, SnapshotHeader, TreeReader},
+    tree::{ATTRS_KEPT, Entry, Kind, Node, NodeRef, Seek, SnapshotHeader, TreeReader},
 };
 
 /// About 0.45 KB of memory per queued file (measured 2026-10-24: +32 MB for
@@ -610,6 +610,7 @@ impl Restorer<'_> {
                 len: x.len,
                 file: fi,
                 file_offset,
+                seek: x.seek,
             });
             file_offset += x.len;
         }
@@ -621,9 +622,19 @@ impl Restorer<'_> {
         for (block, mut jobs) in std::mem::take(&mut self.jobs) {
             jobs.sort_by_key(|j| (j.offset, j.file));
             let needed = jobs.iter().map(Job::end).max().unwrap_or(0);
-            let mut d = Dispatcher { jobs, files: &self.batch, pos: 0, first: 0, open: HashMap::new() };
-            self.store.get_block_upto(self.key, &parse_block_id(&block)?, needed, &mut d)?;
-            d.finish(&block)?;
+            let id = parse_block_id(&block)?;
+            match seek_of(&jobs) {
+                Some(from) => {
+                    let mut d = Dispatcher { jobs, files: &self.batch, pos: from.p, first: 0, open: HashMap::new() };
+                    self.store.get_block_from(self.key, &id, from, needed, &mut d)?;
+                    d.finish(&block)?;
+                }
+                None => {
+                    let mut d = Dispatcher { jobs, files: &self.batch, pos: 0, first: 0, open: HashMap::new() };
+                    self.store.get_block_upto(self.key, &id, needed, &mut d)?;
+                    d.finish(&block)?;
+                }
+            }
             self.stats.block_decodes += 1;
         }
         for Pending { path, entry: e, replace } in std::mem::take(&mut self.batch) {
@@ -936,6 +947,23 @@ struct Job {
     len: u64,
     file: usize,
     file_offset: u64,
+    seek: Option<Seek>,
+}
+
+/// Where to read a block from for all of `jobs` (research/seekable-blocks.md):
+/// the earliest frame start among them and the latest end. `None` when any
+/// lacks one (a block written as one stream, or an entry an older agent
+/// copied), or one doesn't make sense: the block is read from its start.
+fn seek_of(jobs: &[Job]) -> Option<Seek> {
+    let mut from: Option<Seek> = None;
+    for j in jobs {
+        let s = j.seek.filter(|s| s.p <= j.offset && s.z < s.end)?;
+        from = Some(match from {
+            None => s,
+            Some(f) => Seek { z: f.z.min(s.z), p: if s.z < f.z { s.p } else { f.p }, end: f.end.max(s.end) },
+        });
+    }
+    from
 }
 
 impl Job {
@@ -1040,7 +1068,7 @@ mod tests {
             })
             .collect();
         // Each file 4 bytes of one block; the last spans two writes.
-        let jobs = (0..n).map(|i| Job { offset: 4 * i as u64, len: 4, file: i, file_offset: 0 }).collect();
+        let jobs = (0..n).map(|i| Job { offset: 4 * i as u64, len: 4, file: i, file_offset: 0, seek: None }).collect();
         let mut dsp = Dispatcher { jobs, files: &files, pos: 0, first: 0, open: HashMap::new() };
         let block: Vec<u8> = (0..4 * n).map(|i| (i / 4) as u8).collect();
         dsp.write_all(&block[..4 * n - 2]).unwrap();

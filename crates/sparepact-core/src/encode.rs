@@ -60,8 +60,19 @@ pub fn encode_block<R: Read, W: Write>(
 /// convenient, then [`finish`](BlockWriter::finish). The block's ID is chosen
 /// up front, so callers can record where data will live before the block is
 /// complete.
+///
+/// A block is one zstd stream of one or more frames. [`cut_frame`] starts a
+/// new frame, which decodes without the bytes before it, and
+/// [`flush_point`] makes everything written so far decodable from the
+/// compressed bytes up to it (docs/research/seekable-blocks.md). Readers
+/// that decode from the start see one stream either way.
+///
+/// [`cut_frame`]: BlockWriter::cut_frame
+/// [`flush_point`]: BlockWriter::flush_point
 pub struct BlockWriter<W: Write> {
-    zstd: zstd::stream::write::Encoder<'static, Sealer<Striper<W>>>,
+    /// `None` only if cutting a frame failed part way.
+    zstd: Option<zstd::stream::write::Encoder<'static, Sealer<Striper<W>>>>,
+    zstd_level: i32,
     block_id: [u8; 16],
     nonce_prefix: [u8; NONCE_PREFIX_LEN],
     stripe_len: u32,
@@ -82,7 +93,7 @@ impl<W: Write> BlockWriter<W> {
         let striper = Striper::new(sinks, opts.stripe_len as usize);
         let sealer = Sealer::new(cipher, &nonce_prefix, aad(&block_id), striper);
         let zstd = zstd::stream::write::Encoder::new(sealer, opts.zstd_level)?;
-        Ok(Self { zstd, block_id, nonce_prefix, stripe_len: opts.stripe_len, plain_len: 0 })
+        Ok(Self { zstd: Some(zstd), zstd_level: opts.zstd_level, block_id, nonce_prefix, stripe_len: opts.stripe_len, plain_len: 0 })
     }
 
     pub fn block_id(&self) -> [u8; 16] {
@@ -94,8 +105,31 @@ impl<W: Write> BlockWriter<W> {
         self.plain_len
     }
 
-    pub fn finish(self) -> Result<(BlockInfo, Vec<W>)> {
-        let (striper, sealed_len) = self.zstd.finish()?.finish()?;
+    fn zstd(&mut self) -> io::Result<&mut zstd::stream::write::Encoder<'static, Sealer<Striper<W>>>> {
+        self.zstd.as_mut().ok_or_else(|| io::Error::other("block writer failed earlier"))
+    }
+
+    /// Ends the current zstd block: everything written so far decodes from
+    /// the compressed stream's bytes before the returned position, without
+    /// the rest of the frame.
+    pub fn flush_point(&mut self) -> Result<u64> {
+        let zstd = self.zstd()?;
+        zstd.flush()?;
+        Ok(zstd.get_ref().written)
+    }
+
+    /// Ends the current zstd frame. What's written next starts a new frame
+    /// at the returned compressed position, which decodes on its own.
+    pub fn cut_frame(&mut self) -> Result<u64> {
+        let sealer = self.zstd.take().ok_or_else(|| io::Error::other("block writer failed earlier"))?.finish()?;
+        let at = sealer.written;
+        self.zstd = Some(zstd::stream::write::Encoder::new(sealer, self.zstd_level)?);
+        Ok(at)
+    }
+
+    pub fn finish(mut self) -> Result<(BlockInfo, Vec<W>)> {
+        let zstd = self.zstd.take().ok_or_else(|| io::Error::other("block writer failed earlier"))?;
+        let (striper, sealed_len) = zstd.finish()?.finish()?;
         let (mut sinks, hashes, payload_len) = striper.finish()?;
         for (i, sink) in sinks.iter_mut().enumerate() {
             let footer = Footer {
@@ -126,7 +160,7 @@ impl<W: Write> BlockWriter<W> {
 
 impl<W: Write> Write for BlockWriter<W> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        let n = self.zstd.write(data)?;
+        let n = self.zstd()?.write(data)?;
         self.plain_len += n as u64;
         Ok(n)
     }
@@ -155,6 +189,8 @@ pub(crate) struct Sealer<W: Write> {
     aad: [u8; 17],
     out: W,
     sealed_len: u64,
+    /// Bytes taken in: the position in the compressed stream.
+    written: u64,
 }
 
 impl<W: Write> Sealer<W> {
@@ -165,6 +201,7 @@ impl<W: Write> Sealer<W> {
             aad,
             out,
             sealed_len: 0,
+            written: 0,
         }
     }
 
@@ -201,6 +238,7 @@ impl<W: Write> Write for Sealer<W> {
             self.buf.extend_from_slice(&rest[..n]);
             rest = &rest[n..];
         }
+        self.written += data.len() as u64;
         Ok(data.len())
     }
 

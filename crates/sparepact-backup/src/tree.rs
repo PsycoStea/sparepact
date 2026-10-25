@@ -45,6 +45,22 @@ pub struct Extent {
     pub block: String,
     pub offset: u64,
     pub len: u64,
+    /// Where the block can be read from for these bytes, so a restore
+    /// fetches only that part (research/seekable-blocks.md). Absent for
+    /// blocks written as one stream, and dropped by older agents when they
+    /// copy an entry: the block is then read from its start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seek: Option<Seek>,
+}
+
+/// A place in a seekable data block: the extent's bytes decode from the
+/// zstd frame starting at compressed byte `z` (plaintext offset `p`) once
+/// the compressed bytes up to `end` are in.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Seek {
+    pub z: u64,
+    pub p: u64,
+    pub end: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

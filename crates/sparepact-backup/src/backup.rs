@@ -29,7 +29,7 @@ use crate::{
     repo::SnapshotIndex,
     repo::{Repo, SnapshotRef, source_tag},
     store::{BlockKind, BlockSink, BlockStore},
-    tree::{Entry, Extent, Kind, Node, NodeRef, SnapshotHeader, TREE_FORMAT, TreeReader, TreeWriter},
+    tree::{Entry, Extent, Kind, Node, NodeRef, Seek, SnapshotHeader, TREE_FORMAT, TreeReader, TreeWriter},
 };
 
 #[derive(Clone, Debug)]
@@ -38,6 +38,10 @@ pub struct BackupOptions {
     pub block_len: u64,
     /// Plaintext bytes per tree block (folder nodes).
     pub tree_block_len: u64,
+    /// A data block's zstd frame ends at the first file boundary after this
+    /// many bytes (and inside bigger files), so a restore can read one
+    /// frame alone (research/seekable-blocks.md).
+    pub frame_len: u64,
     /// Files smaller than this are not tracked for deduplication: storing a
     /// small duplicate twice costs less than remembering every small file.
     pub dedup_min_size: u64,
@@ -62,6 +66,7 @@ impl Default for BackupOptions {
         Self {
             block_len: DEFAULT_BLOCK_LEN,
             tree_block_len: 4 * 1024 * 1024,
+            frame_len: 1024 * 1024,
             dedup_min_size: 16 * 1024,
             encode: EncodeOptions::default(),
             skip: Vec::new(),
@@ -240,7 +245,7 @@ pub fn backup<S: BlockStore, I: SnapshotIndex>(
         reader,
         index,
         tree: TreeWriter::new(store, key, opts.encode.clone(), opts.tree_block_len),
-        data: DataPacker::new(store, key, opts.encode.clone(), opts.block_len),
+        data: DataPacker::new(store, key, opts.encode.clone(), opts.block_len, opts.frame_len),
         stats,
         skipped: Vec::new(),
         skips,
@@ -750,19 +755,28 @@ fn prefix(hex_hash: &str) -> Option<[u8; 16]> {
 
 /// Streams file contents back-to-back into data blocks of `cap` bytes,
 /// starting a new block whenever one fills. Large files span blocks.
+///
+/// Blocks are seekable (research/seekable-blocks.md): a zstd frame ends at
+/// the first file boundary after `frame_len` bytes, or inside a bigger
+/// file, and each file ends with a flush point, so its extent records
+/// where its frame starts and where its bytes are all in.
 struct DataPacker<'s> {
     store: &'s dyn BlockStore,
     key: &'s MasterKey,
     opts: EncodeOptions,
     cap: u64,
+    frame_len: u64,
     sink: Option<Box<dyn BlockSink + 's>>,
+    /// The open block's current frame: compressed and plaintext start.
+    /// `None` when its sink can't seek.
+    frame: Option<(u64, u64)>,
     buf: Vec<u8>,
     blocks_written: usize,
 }
 
 impl<'s> DataPacker<'s> {
-    fn new(store: &'s dyn BlockStore, key: &'s MasterKey, opts: EncodeOptions, cap: u64) -> Self {
-        Self { store, key, opts, cap, sink: None, buf: vec![0; 256 * 1024], blocks_written: 0 }
+    fn new(store: &'s dyn BlockStore, key: &'s MasterKey, opts: EncodeOptions, cap: u64, frame_len: u64) -> Self {
+        Self { store, key, opts, cap, frame_len, sink: None, frame: None, buf: vec![0; 256 * 1024], blocks_written: 0 }
     }
 
     /// Returns the hash of the bytes actually read, how many, and where they went.
@@ -791,9 +805,15 @@ impl<'s> DataPacker<'s> {
             while !chunk.is_empty() {
                 if self.sink.is_none() {
                     self.sink = Some(self.store.begin_block(self.key, &self.opts, BlockKind::Data)?);
+                    self.frame = Some((0, 0));
                 }
                 let sink = self.sink.as_mut().unwrap();
                 let offset = sink.plain_len();
+                if let Some((_, p)) = self.frame
+                    && offset - p >= self.frame_len.max(1)
+                {
+                    self.frame = sink.cut_frame()?.map(|z| (z, offset));
+                }
                 let room = usize::try_from(self.cap.saturating_sub(offset)).unwrap_or(usize::MAX).max(1);
                 let take = chunk.len().min(room);
                 sink.write_all(&chunk[..take])?;
@@ -801,24 +821,47 @@ impl<'s> DataPacker<'s> {
                 let full = sink.plain_len() >= self.cap;
                 match extents.last_mut() {
                     Some(last) if last.block == block && last.offset + last.len == offset => last.len += take as u64,
-                    _ => extents.push(Extent { block, offset, len: take as u64 }),
+                    _ => {
+                        let seek = self.frame.map(|(z, p)| Seek { z, p, end: 0 });
+                        extents.push(Extent { block, offset, len: take as u64, seek });
+                    }
                 }
                 chunk = &chunk[take..];
                 if full {
+                    end_extent(&mut extents, sink.as_mut())?;
                     self.finish_block()?;
                 }
             }
+        }
+        if let Some(sink) = self.sink.as_mut()
+            && extents.last().is_some_and(|x| x.block == hex::encode(sink.block_id()))
+        {
+            end_extent(&mut extents, sink.as_mut())?;
         }
         Ok((hasher.finalize(), read, extents))
     }
 
     fn finish_block(&mut self) -> Result<()> {
+        self.frame = None;
         if let Some(sink) = self.sink.take() {
             sink.finish()?;
             self.blocks_written += 1;
         }
         Ok(())
     }
+}
+
+/// Records where the last extent's bytes are all in: a flush point.
+fn end_extent(extents: &mut [Extent], sink: &mut dyn BlockSink) -> Result<()> {
+    if let Some(last) = extents.last_mut()
+        && last.seek.is_some()
+    {
+        match sink.flush_point()? {
+            Some(end) => last.seek.as_mut().unwrap().end = end,
+            None => last.seek = None,
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

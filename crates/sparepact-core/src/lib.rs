@@ -21,7 +21,7 @@ pub mod piece;
 mod regen;
 pub mod suite;
 
-pub use decode::{DecodeReport, decode_block, decode_prefix};
+pub use decode::{DecodeReport, decode_block, decode_prefix, decode_range, range_for};
 pub use encode::{BlockInfo, BlockWriter, EncodeOptions, encode_block};
 pub use error::Error;
 pub use keys::MasterKey;

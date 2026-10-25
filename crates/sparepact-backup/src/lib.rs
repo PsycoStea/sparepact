@@ -27,7 +27,7 @@ pub use prune::{PruneStats, UNREFERENCED_GRACE_SECS, prune};
 pub use repo::{LocalIndex, Repo, SnapshotIndex, SnapshotRef};
 pub use restore::{Conflict, Keep, NOTES_NAME, RestoreStats, Scan, restore, restore_choosing, scan};
 pub use store::{BlockKind, BlockListing, BlockSink, BlockStore, LocalStore};
-pub use tree::{Entry, Extent, Kind, Node, NodeRef, SnapshotHeader, TreeReader, walk};
+pub use tree::{Entry, Extent, Kind, Node, NodeRef, Seek, SnapshotHeader, TreeReader, walk};
 
 /// Deleted files stay restorable this long (DESIGN.md §3).
 pub const DEFAULT_RETENTION_SECS: i64 = 14 * 24 * 60 * 60;

@@ -46,13 +46,13 @@ use futures::{
 };
 use iroh::{Endpoint, endpoint::Connection};
 use sparepact_backup::{
-    BlockKind, BlockListing, BlockSink, BlockStore, NodeRef, SnapshotIndex, SnapshotRef, store::BlockId,
+    BlockKind, BlockListing, BlockSink, BlockStore, NodeRef, Seek, SnapshotIndex, SnapshotRef, store::BlockId,
 };
 use sparepact_core::{
-    BlockInfo, BlockWriter, DecodeReport, EncodeOptions, MasterKey, decode_block, decode_prefix,
+    BlockInfo, BlockWriter, DecodeReport, EncodeOptions, MasterKey, decode_block, decode_prefix, decode_range,
     keys::random_bytes,
     piece::{FOOTER_LEN, Footer, verify_piece},
-    regenerate_pieces,
+    range_for, regenerate_pieces,
     suite::{DATA_SHARDS, DEFAULT_BLOCK_LEN, DEFAULT_STRIPE_LEN, SEGMENT_LEN, TAG_LEN, TOTAL_SHARDS},
 };
 use sparepact_protocol::{
@@ -1192,14 +1192,54 @@ impl Inner {
             }
             end = next_end(payload, plain_end, have, reached, rounds);
         }
+        self.count_ranged(fetched, info.piece_len);
+        Ok(true)
+    }
+
+    /// Writes plaintext bytes `from.p..plain_end` of a seekable data block
+    /// to `out` (research/seekable-blocks.md), fetching only the stripe rows
+    /// that hold compressed bytes `from.z..from.end`, in one round.
+    /// `Ok(false)` and `out.n` as for [`Self::read_prefix`].
+    fn read_frames(&self, key: &MasterKey, block_id: &str, from: Seek, plain_end: u64, out: &mut Counted, dir: &Path) -> Result<bool> {
+        let info: BlockLocation = self.rt.block_on(self.coord.get(&format!("/v0/blocks/{block_id}")))?;
+        let payload = info.piece_len.saturating_sub(FOOTER_LEN as u64);
+        if info.kind != WireKind::Data || payload == 0 {
+            return Ok(false);
+        }
+        let (start, end) = range_for(DEFAULT_STRIPE_LEN, from.z, from.end);
+        let end = end.min(payload);
+        if start >= end || (end - start) as f64 >= payload as f64 * RANGE_WORTH {
+            return Ok(false);
+        }
+        let loc = self.rt.block_on(self.locate(block_id, Some((start, end))))?;
+        if loc.range != Some([start, end]) {
+            return Ok(false);
+        }
+        let (footers, fetched) = self.rt.block_on(self.range_round(block_id, &loc, (start, end), &[], dir))?;
+        if footers.iter().any(|f| !f.same_block(&footers[0])) {
+            bail!("the pieces' footers describe different blocks");
+        }
+        let readers = footers
+            .iter()
+            .map(|f| File::open(dir.join(format!("p{:02}.part", f.index))).map(|r| (f.index, BufReader::new(r))))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        let reached = decode_range(key, &footers[0], readers, (start, end), (from.z, from.p), from.p, plain_end, out)
+            .with_context(|| format!("rebuilding part of block {}", &block_id[..8]))?;
+        if reached < plain_end {
+            bail!("block {} ran out at {reached} but files need bytes up to {plain_end}", &block_id[..8]);
+        }
+        self.count_ranged(fetched, info.piece_len);
+        Ok(true)
+    }
+
+    fn count_ranged(&self, fetched: u64, piece_len: u64) {
         let mut s = self.stats.lock().unwrap();
         s.blocks_fetched += 1;
         s.pieces_down += DATA_SHARDS;
         s.bytes_down += fetched;
         s.ranged_blocks += 1;
         s.ranged_bytes += fetched;
-        s.ranged_whole_bytes += info.piece_len * DATA_SHARDS as u64;
-        Ok(true)
+        s.ranged_whole_bytes += piece_len * DATA_SHARDS as u64;
     }
 }
 
@@ -1220,6 +1260,12 @@ impl std::error::Error for OverCap {}
 /// before ranged reads, to compare.
 fn ranged_fetch() -> bool {
     std::env::var("SPAREPACT_LAB_FETCH").ok().as_deref() != Some("whole")
+}
+
+/// Lab knob `SPAREPACT_LAB_FETCH=prefix`: seekable blocks are read from
+/// their start, as before seekable blocks, to compare.
+fn frame_fetch() -> bool {
+    ranged_fetch() && std::env::var("SPAREPACT_LAB_FETCH").ok().as_deref() != Some("prefix")
 }
 
 /// Ranged reads use whole stripe rows (`decode_prefix`): every block is
@@ -1398,6 +1444,26 @@ impl BlockStore for NetworkStore {
         self.get_block(key, id, &mut Skip { inner: out, skip: written }).map(|_| ())
     }
 
+    fn get_block_from(&self, key: &MasterKey, id: &BlockId, from: Seek, plain_end: u64, out: &mut dyn Write) -> Result<()> {
+        if !frame_fetch() {
+            return self.get_block_upto(key, id, plain_end, &mut Skip { inner: out, skip: from.p });
+        }
+        let block_id = hex::encode(id);
+        let dir = self.scratch()?;
+        let mut counted = Counted { inner: out, n: 0 };
+        let ranged = self.read_frames(key, &block_id, from, plain_end, &mut counted, &dir);
+        let (out, written) = (counted.inner, counted.n);
+        let _ = fs::remove_dir_all(&dir);
+        match ranged {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(e) if e.is::<OverCap>() => return Err(e),
+            // As for `get_block_upto`: whole pieces, checked by hash.
+            Err(e) => warn!("block {}: reading only the part needed failed ({e:#}); fetching it whole", &block_id[..8]),
+        }
+        self.get_block(key, id, &mut Skip { inner: out, skip: from.p + written }).map(|_| ())
+    }
+
     fn delete_block(&self, id: &BlockId) -> Result<()> {
         if let Some(cache) = &self.cache {
             cache.remove(&hex::encode(id));
@@ -1441,6 +1507,14 @@ impl BlockSink for NetSink<'_> {
 
     fn plain_len(&self) -> u64 {
         self.writer.as_ref().expect("sink already finished").plain_len()
+    }
+
+    fn flush_point(&mut self) -> Result<Option<u64>> {
+        Ok(Some(self.writer.as_mut().expect("sink already finished").flush_point()?))
+    }
+
+    fn cut_frame(&mut self) -> Result<Option<u64>> {
+        Ok(Some(self.writer.as_mut().expect("sink already finished").cut_frame()?))
     }
 
     fn finish(mut self: Box<Self>) -> Result<BlockInfo> {
