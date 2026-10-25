@@ -3053,7 +3053,7 @@ checksum = "ea06cc588e43c632923a55450401b8f25e628131571d4e1baea1bdfdb2b5ed06"
 
 [[package]]
 name = "sparepact-agent"
-version = "0.2.24"
+version = "0.2.25"
 dependencies = [
  "anyhow",
  "axum",
@@ -3085,7 +3085,7 @@ dependencies = [
 
 [[package]]
 name = "sparepact-backup"
-version = "0.2.24"
+version = "0.2.25"
 dependencies = [
  "anyhow",
  "blake3",
@@ -3099,7 +3099,7 @@ dependencies = [
 
 [[package]]
 name = "sparepact-cli"
-version = "0.2.24"
+version = "0.2.25"
 dependencies = [
  "anyhow",
  "blake3",
@@ -3110,7 +3110,7 @@ dependencies = [
 
 [[package]]
 name = "sparepact-core"
-version = "0.2.24"
+version = "0.2.25"
 dependencies = [
  "blake3",
  "chacha20poly1305",
@@ -3122,7 +3122,7 @@ dependencies = [
 
 [[package]]
 name = "sparepact-protocol"
-version = "0.2.24"
+version = "0.2.25"
 dependencies = [
  "blake3",
  "ed25519-dalek",
@@ -3135,7 +3135,7 @@ dependencies = [
 
 [[package]]
 name = "sparepact-service"
-version = "0.2.24"
+version = "0.2.25"
 dependencies = [
  "serde_json",
  "windows-service",
