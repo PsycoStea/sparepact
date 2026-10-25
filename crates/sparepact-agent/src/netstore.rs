@@ -1297,12 +1297,13 @@ fn first_end(payload: u64, plain_end: u64) -> Option<u64> {
 
 /// The end for the round after `rounds` rounds reached plaintext `reached`
 /// with `have` payload bytes per piece. After round 1: the compression it
-/// saw, +15% and a row. After that: a bound that always reaches
-/// `plain_end` (zstd never grows data by more than a block of 128 KB plus
-/// 3 bytes per block). Always at least a row more; the whole payload once
-/// that's nearly all of it.
+/// saw, +15% and a row. After that: a bound that reaches `plain_end`
+/// (zstd never grows data by more than a block of 128 KB plus 3 bytes per
+/// block, and seekable blocks end a block at every file, so 1/32 more
+/// covers files from ~100 bytes up). Always at least a row more; the whole
+/// payload once that's nearly all of it.
 fn next_end(payload: u64, plain_end: u64, have: u64, reached: u64, rounds: usize) -> u64 {
-    let bound = per_piece(plain_end + 128 * 1024 + plain_end / (128 * 1024) * 3 + 64, payload);
+    let bound = per_piece(plain_end + 128 * 1024 + plain_end / 32 + 64, payload);
     let mut end = bound;
     if rounds == 1 && reached > 0 {
         let seen = (have * DATA_SHARDS as u64) as f64 / reached as f64;

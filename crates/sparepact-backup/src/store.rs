@@ -5,6 +5,7 @@ use std::{
     fs::{self, File},
     io::{self, BufReader, BufWriter, Read, Seek as _, SeekFrom, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
 use anyhow::{Context, Result, bail};
@@ -91,13 +92,19 @@ pub trait BlockStore {
 /// Blocks as `<root>/<block id hex>/pNN.piece`.
 pub struct LocalStore {
     root: PathBuf,
+    fallbacks: AtomicUsize,
 }
 
 impl LocalStore {
     pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
         let root = root.into();
         fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
-        Ok(Self { root })
+        Ok(Self { root, fallbacks: AtomicUsize::new(0) })
+    }
+
+    /// Seekable reads that failed and rebuilt the whole block instead.
+    pub fn fallbacks(&self) -> usize {
+        self.fallbacks.load(Ordering::Relaxed)
     }
 
     pub fn block_dir(&self, id: &BlockId) -> PathBuf {
@@ -143,7 +150,10 @@ impl BlockStore for LocalStore {
         match ranged {
             Ok(()) => Ok(()),
             // A damaged piece: rebuild the whole block, checking every piece.
-            Err(_) => self.get_block_upto(key, id, plain_end, &mut Skip { inner: out, skip: from.p + written }),
+            Err(_) => {
+                self.fallbacks.fetch_add(1, Ordering::Relaxed);
+                self.get_block_upto(key, id, plain_end, &mut Skip { inner: out, skip: from.p + written })
+            }
         }
     }
 

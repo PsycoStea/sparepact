@@ -493,6 +493,8 @@ impl Walker<'_> {
                         self.push(Entry { hash, size, extents, ..base });
                         self.maybe_checkpoint()?;
                     }
+                    // Earlier files point into the block: the run can't go on.
+                    Err(e) if e.downcast_ref::<BlockFailed>().is_some() => return Err(e),
                     Err(e) => self.skipped.push(format!("{child_rel}: {e:#}")),
                 }
             } else if ft.is_symlink() {
@@ -804,7 +806,7 @@ impl<'s> DataPacker<'s> {
             let mut chunk = &buf[..n];
             while !chunk.is_empty() {
                 if self.sink.is_none() {
-                    self.sink = Some(self.store.begin_block(self.key, &self.opts, BlockKind::Data)?);
+                    self.sink = Some(self.store.begin_block(self.key, &self.opts, BlockKind::Data).context(BlockFailed)?);
                     self.frame = Some((0, 0));
                 }
                 let sink = self.sink.as_mut().unwrap();
@@ -812,11 +814,11 @@ impl<'s> DataPacker<'s> {
                 if let Some((_, p)) = self.frame
                     && offset - p >= self.frame_len.max(1)
                 {
-                    self.frame = sink.cut_frame()?.map(|z| (z, offset));
+                    self.frame = sink.cut_frame().context(BlockFailed)?.map(|z| (z, offset));
                 }
                 let room = usize::try_from(self.cap.saturating_sub(offset)).unwrap_or(usize::MAX).max(1);
                 let take = chunk.len().min(room);
-                sink.write_all(&chunk[..take])?;
+                sink.write_all(&chunk[..take]).context(BlockFailed)?;
                 let block = hex::encode(sink.block_id());
                 let full = sink.plain_len() >= self.cap;
                 match extents.last_mut() {
@@ -828,15 +830,15 @@ impl<'s> DataPacker<'s> {
                 }
                 chunk = &chunk[take..];
                 if full {
-                    end_extent(&mut extents, sink.as_mut())?;
-                    self.finish_block()?;
+                    end_extent(&mut extents, sink.as_mut()).context(BlockFailed)?;
+                    self.finish_block().context(BlockFailed)?;
                 }
             }
         }
         if let Some(sink) = self.sink.as_mut()
             && extents.last().is_some_and(|x| x.block == hex::encode(sink.block_id()))
         {
-            end_extent(&mut extents, sink.as_mut())?;
+            end_extent(&mut extents, sink.as_mut()).context(BlockFailed)?;
         }
         Ok((hasher.finalize(), read, extents))
     }
@@ -848,6 +850,17 @@ impl<'s> DataPacker<'s> {
             self.blocks_written += 1;
         }
         Ok(())
+    }
+}
+
+/// Writing the open data block failed. Files already packed point into it,
+/// so the run stops rather than skipping this file and carrying on.
+#[derive(Debug)]
+struct BlockFailed;
+
+impl std::fmt::Display for BlockFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("writing a data block failed")
     }
 }
 

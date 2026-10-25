@@ -1502,6 +1502,7 @@ fn a_small_file_restores_from_its_frame_alone() {
     let all = spy_restore(&e, &h, None, "all");
     assert_eq!(tree(&e.src), tree(&all));
     assert!(e.repo.store().reads.borrow().iter().all(Option::is_some));
+    assert_eq!(e.repo.store().inner.fallbacks(), 0, "every read used only its rows");
 }
 
 /// A file bigger than a frame, and than a block: each extent reads from
@@ -1522,6 +1523,7 @@ fn a_file_across_frames_and_blocks_restores_alone() {
     assert!(e.repo.store().reads.borrow().iter().all(Option::is_some));
     let to = spy_restore(&e, &h, Some("after.txt"), "after");
     assert_eq!(fs::read(to.join("after.txt")).unwrap(), text(1, 3000));
+    assert_eq!(e.repo.store().inner.fallbacks(), 0);
 }
 
 /// Blocks an older agent wrote (one stream, no frame records) restore from
@@ -1544,6 +1546,7 @@ fn old_one_stream_blocks_and_framed_blocks_restore_together() {
     assert!(l["new/f05.txt"].extents.iter().all(|x| x.seek.is_some()));
     let all = spy_restore(&e, &h, None, "all");
     assert_eq!(tree(&e.src), tree(&all));
+    assert_eq!(e.repo.store().inner.fallbacks(), 0);
     let reads = e.repo.store().reads.borrow();
     assert!(reads.iter().any(Option::is_none) && reads.iter().any(Option::is_some), "{reads:?}");
 }
@@ -1558,10 +1561,24 @@ fn a_damaged_piece_under_a_seekable_read_falls_back_to_the_whole_block() {
     }
     let (_, h, _) = backup(&e.repo, &e.key, &e.src, &seek_opts(), t0()).unwrap();
     let l = spy_listing(&e, &h);
-    // Damage piece 0 of every data block where the frames of f120..f129 start.
-    for i in 120..130 {
-        let x = &l[&format!("f{i:03}.txt")].extents[0];
-        let (s, end) = sparepact_core::range_for(1024, x.seek.unwrap().z, x.seek.unwrap().end);
+    // Damage piece 0 in the rows of f120..f129, once per range: files share
+    // frames, and flipping the same bytes twice would undo it.
+    let ranges: std::collections::BTreeSet<(String, u64, u64)> = (120..130)
+        .map(|i| {
+            let x = &l[&format!("f{i:03}.txt")].extents[0];
+            let (s, end) = sparepact_core::range_for(1024, x.seek.unwrap().z, x.seek.unwrap().end);
+            (x.block.clone(), s, end)
+        })
+        .collect();
+    let spans: Vec<(String, u64, u64)> = ranges.into_iter().fold(Vec::new(), |mut v: Vec<(String, u64, u64)>, (b, s, e)| {
+        match v.last_mut() {
+            Some((lb, _, le)) if *lb == b && s <= *le => *le = (*le).max(e),
+            _ => v.push((b, s, e)),
+        }
+        v
+    });
+    for (block, s, end) in spans {
+        let x = sparepact_backup::Extent { block, offset: 0, len: 0, seek: None };
         let piece = e.repo.store().inner.block_dir(&parse_block_id(&x.block).unwrap()).join("p00.piece");
         let mut bytes = fs::read(&piece).unwrap();
         let payload = bytes.len() - sparepact_core::piece::FOOTER_LEN;
@@ -1572,6 +1589,12 @@ fn a_damaged_piece_under_a_seekable_read_falls_back_to_the_whole_block() {
     }
     let to = spy_restore(&e, &h, None, "all");
     assert_eq!(tree(&e.src), tree(&to));
+    assert!(e.repo.store().inner.fallbacks() > 0, "the damage was read and caught");
+    // A file far from the damage still reads only its rows.
+    let before = e.repo.store().inner.fallbacks();
+    let to = spy_restore(&e, &h, Some("f010.txt"), "one");
+    assert_eq!(fs::read(to.join("f010.txt")).unwrap(), text(10, 400));
+    assert_eq!(e.repo.store().inner.fallbacks(), before);
 }
 
 /// Extents without a frame record serialize exactly as before (so unchanged
@@ -1586,4 +1609,74 @@ fn frame_records_are_optional_in_the_folder_index() {
     let x: sparepact_backup::Extent = serde_json::from_str(new).unwrap();
     assert_eq!(x.seek, Some(sparepact_backup::Seek { z: 100, p: 0, end: 180 }));
     assert_eq!(serde_json::to_string(&x).unwrap(), new);
+}
+
+/// A data block whose upload fails when it fills, mid-run.
+struct FailFirstData<'a> {
+    inner: &'a dyn BlockStore,
+    failed: std::cell::Cell<bool>,
+}
+
+struct FailOnFinish<'a>(Box<dyn sparepact_backup::BlockSink + 'a>);
+
+impl std::io::Write for FailOnFinish<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl sparepact_backup::BlockSink for FailOnFinish<'_> {
+    fn block_id(&self) -> sparepact_backup::store::BlockId {
+        self.0.block_id()
+    }
+    fn plain_len(&self) -> u64 {
+        self.0.plain_len()
+    }
+    fn finish(self: Box<Self>) -> anyhow::Result<sparepact_core::BlockInfo> {
+        anyhow::bail!("upload failed")
+    }
+}
+
+impl BlockStore for FailFirstData<'_> {
+    fn begin_block(
+        &self,
+        key: &MasterKey,
+        opts: &EncodeOptions,
+        kind: sparepact_backup::BlockKind,
+    ) -> anyhow::Result<Box<dyn sparepact_backup::BlockSink + '_>> {
+        let sink = self.inner.begin_block(key, opts, kind)?;
+        if kind == sparepact_backup::BlockKind::Data && !self.failed.replace(true) {
+            return Ok(Box::new(FailOnFinish(sink)));
+        }
+        Ok(sink)
+    }
+    fn get_block(&self, key: &MasterKey, id: &sparepact_backup::store::BlockId, out: &mut dyn std::io::Write) -> anyhow::Result<sparepact_core::DecodeReport> {
+        self.inner.get_block(key, id, out)
+    }
+    fn delete_block(&self, id: &sparepact_backup::store::BlockId) -> anyhow::Result<()> {
+        self.inner.delete_block(id)
+    }
+    fn list_blocks(&self) -> anyhow::Result<Vec<sparepact_backup::BlockListing>> {
+        self.inner.list_blocks()
+    }
+}
+
+/// A data block that can't be stored once it fills stops the run: files
+/// already packed into it would otherwise point at a block that isn't there.
+#[test]
+fn a_data_block_that_fails_mid_run_stops_the_backup() {
+    let e = env();
+    for i in 0..20 {
+        write(&e.src, &format!("many/f{i:02}.bin"), &random(20_000, i + 10));
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let store = sparepact_backup::LocalStore::open(tmp.path().join("blocks")).unwrap();
+    let flaky = FailFirstData { inner: &store, failed: Default::default() };
+    let repo = Repo::new(flaky, sparepact_backup::LocalIndex::open(tmp.path().join("index")).unwrap());
+    let r = backup(&repo, &e.key, &e.src, &opts(), t0());
+    assert!(r.is_err(), "the run must fail, not skip a file and save a snapshot");
+    assert!(repo.snapshots().unwrap().is_empty());
 }
