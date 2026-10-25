@@ -548,6 +548,11 @@ pub struct PlacementRequest {
     /// Devices to leave out: ones this backup run couldn't reach.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exclude: Vec<String>,
+    /// A block written by repack, which frees older blocks minutes later: it
+    /// may take the account up to one block over its allowance
+    /// (docs/research/repack.md). Older coordinators ignore it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub repack: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -635,6 +640,10 @@ pub struct BlockSummary {
     /// When the block was committed. Prune leaves young unreferenced blocks
     /// alone: they may belong to another device's backup still in progress.
     pub created_at: i64,
+    /// Size of each piece, so repack can tell what deleting the block frees.
+    /// Absent from older coordinators.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub piece_len: Option<u64>,
 }
 
 /// Where a snapshot's encrypted header lives (mirrors the backup crate's
@@ -654,6 +663,17 @@ pub struct SnapshotRecord {
     pub id: String,
     pub created: i64,
     pub source_tag: String,
+    pub header: HeaderPointer,
+}
+
+/// `PUT /v0/snapshots/{id}`: point a snapshot at a rewritten header (repack),
+/// only if it still points at `expected`; its id, time and folder tag stay.
+/// 409 if it points elsewhere now, 404 if it's gone, and 422 if the new
+/// header's block doesn't exist; older coordinators answer 405 (the path
+/// exists for `DELETE` only).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SnapshotSwap {
+    pub expected: HeaderPointer,
     pub header: HeaderPointer,
 }
 
@@ -921,7 +941,9 @@ mod tests {
         assert!(!serde_json::from_str::<RecoverRequest>(r).unwrap().keep_devices);
         let p = r#"{"block_id":"b","kind":"data","piece_len":1}"#;
         let p: PlacementRequest = serde_json::from_str(p).unwrap();
-        assert!(p.piece_hashes.is_empty() && p.replace.is_empty() && p.exclude.is_empty());
+        assert!(p.piece_hashes.is_empty() && p.replace.is_empty() && p.exclude.is_empty() && !p.repack);
+        let b = r#"{"block_id":"b","kind":"tree","created_at":5}"#;
+        assert_eq!(serde_json::from_str::<BlockSummary>(b).unwrap().piece_len, None);
     }
 
     /// A full placement still serializes as before (no empty new fields), and
@@ -935,10 +957,11 @@ mod tests {
             piece_hashes: vec![],
             replace: vec![],
             exclude: vec![],
+            repack: false,
         };
         let json = serde_json::to_string(&full).unwrap();
-        assert!(!json.contains("replace") && !json.contains("exclude"));
-        let again = PlacementRequest { replace: vec![3, 7], exclude: vec!["d".into()], ..full };
+        assert!(!json.contains("replace") && !json.contains("exclude") && !json.contains("repack"));
+        let again = PlacementRequest { replace: vec![3, 7], exclude: vec!["d".into()], repack: true, ..full };
         let back: PlacementRequest = serde_json::from_str(&serde_json::to_string(&again).unwrap()).unwrap();
         assert_eq!(back, again);
     }

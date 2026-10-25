@@ -687,6 +687,7 @@ impl Inner {
             piece_hashes: info.piece_hashes.iter().map(|h| h.to_hex().to_string()).collect(),
             replace: Vec::new(),
             exclude: self.unreachable_ids(),
+            repack: false,
         };
         let placement: Placement = self.coord.send("POST", "/v0/placements", Some(&request)).await?;
         if placement.targets.len() != TOTAL_SHARDS {
