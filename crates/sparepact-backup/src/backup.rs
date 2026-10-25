@@ -59,6 +59,8 @@ pub struct BackupOptions {
     /// Only folders nobody else snapshots belong here, so their latest
     /// snapshot, which prune always keeps, can't be replaced mid-run.
     pub dedup_also: Vec<PathBuf>,
+    /// This device, recorded in each snapshot (research/repack.md).
+    pub device: Option<String>,
 }
 
 impl Default for BackupOptions {
@@ -74,6 +76,7 @@ impl Default for BackupOptions {
             checkpoint_bytes: 0,
             checkpoint_secs: 0,
             dedup_also: Vec::new(),
+            device: None,
         }
     }
 }
@@ -294,6 +297,7 @@ pub fn backup<S: BlockStore, I: SnapshotIndex>(
         bytes: stats.bytes,
         skipped,
         partial: false,
+        device: opts.device.clone(),
     };
     let header_ref = tree.write(&header)?;
     tree.flush()?;
@@ -559,6 +563,7 @@ impl Walker<'_> {
             bytes: self.stats.bytes,
             skipped: self.skipped.clone(),
             partial: true,
+            device: self.opts.device.clone(),
         };
         let header_ref = self.tree.write(&header)?;
         self.tree.flush()?;
@@ -762,7 +767,7 @@ fn prefix(hex_hash: &str) -> Option<[u8; 16]> {
 /// the first file boundary after `frame_len` bytes, or inside a bigger
 /// file, and each file ends with a flush point, so its extent records
 /// where its frame starts and where its bytes are all in.
-struct DataPacker<'s> {
+pub(crate) struct DataPacker<'s> {
     store: &'s dyn BlockStore,
     key: &'s MasterKey,
     opts: EncodeOptions,
@@ -777,8 +782,31 @@ struct DataPacker<'s> {
 }
 
 impl<'s> DataPacker<'s> {
-    fn new(store: &'s dyn BlockStore, key: &'s MasterKey, opts: EncodeOptions, cap: u64, frame_len: u64) -> Self {
+    pub(crate) fn new(store: &'s dyn BlockStore, key: &'s MasterKey, opts: EncodeOptions, cap: u64, frame_len: u64) -> Self {
         Self { store, key, opts, cap, frame_len, sink: None, frame: None, buf: vec![0; 256 * 1024], blocks_written: 0 }
+    }
+
+    /// Packs bytes from memory as one file's: their extents.
+    pub(crate) fn pack_bytes(&mut self, mut bytes: &[u8]) -> Result<Vec<Extent>> {
+        let mut buf = std::mem::take(&mut self.buf);
+        let result = self.pack_from(&mut bytes, &mut buf);
+        self.buf = buf;
+        Ok(result?.2)
+    }
+
+    /// Compressed bytes of the open block so far (everything written is
+    /// flushed into them), if its sink can tell.
+    pub(crate) fn compressed_len(&mut self) -> Result<Option<u64>> {
+        match self.sink.as_mut() {
+            Some(sink) => sink.flush_point(),
+            None => Ok(Some(0)),
+        }
+    }
+
+    /// Drops the open block unfinished: nothing of it is stored.
+    pub(crate) fn abandon(&mut self) {
+        self.frame = None;
+        self.sink = None;
     }
 
     /// Returns the hash of the bytes actually read, how many, and where they went.
@@ -790,7 +818,7 @@ impl<'s> DataPacker<'s> {
         result
     }
 
-    fn pack_from(&mut self, file: &mut File, buf: &mut [u8]) -> Result<(blake3::Hash, u64, Vec<Extent>)> {
+    fn pack_from(&mut self, file: &mut dyn Read, buf: &mut [u8]) -> Result<(blake3::Hash, u64, Vec<Extent>)> {
         let mut hasher = blake3::Hasher::new();
         let mut extents: Vec<Extent> = Vec::new();
         let mut read = 0u64;
@@ -843,7 +871,7 @@ impl<'s> DataPacker<'s> {
         Ok((hasher.finalize(), read, extents))
     }
 
-    fn finish_block(&mut self) -> Result<()> {
+    pub(crate) fn finish_block(&mut self) -> Result<()> {
         self.frame = None;
         if let Some(sink) = self.sink.take() {
             sink.finish()?;

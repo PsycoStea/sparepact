@@ -96,7 +96,7 @@ pub fn prune<S: BlockStore, I: SnapshotIndex>(
 /// Adds every tree and data block reachable from `root` to `live`. A folder
 /// already visited (identical content, e.g. via another snapshot) isn't
 /// descended into again.
-fn mark_live(
+pub(crate) fn mark_live(
     reader: &mut TreeReader,
     root: &NodeRef,
     live: &mut HashSet<String>,

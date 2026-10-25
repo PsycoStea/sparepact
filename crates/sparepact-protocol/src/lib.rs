@@ -668,8 +668,8 @@ pub struct SnapshotRecord {
 
 /// `PUT /v0/snapshots/{id}`: point a snapshot at a rewritten header (repack),
 /// only if it still points at `expected`; its id, time and folder tag stay.
-/// 409 if it points elsewhere now, 404 if it's gone, and 422 if the new
-/// header's block doesn't exist; older coordinators answer 405 (the path
+/// 409 if it points elsewhere now, 404 if it's gone, and 400 if the new
+/// header's block isn't stored; older coordinators answer 405 (the path
 /// exists for `DELETE` only).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SnapshotSwap {

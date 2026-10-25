@@ -1,0 +1,439 @@
+//! Repack at prune (research/repack.md).
+
+use std::{
+    cell::Cell,
+    collections::{BTreeMap, HashSet},
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    time::UNIX_EPOCH,
+};
+
+use anyhow::Result;
+use sparepact_backup::{
+    BackupOptions, BlockKind, BlockListing, BlockSink, BlockStore, LocalIndex, LocalStore, NodeRef, RepackOptions, Repo,
+    Seek, SnapshotGone, SnapshotIndex, SnapshotRef, TreeReader, backup, prune, repack, repo::source_tag, restore,
+    store::BlockId, walk,
+};
+use sparepact_core::{DecodeReport, EncodeOptions, MasterKey};
+
+const DAY: i64 = 86_400;
+const DEV: &str = "dev-one";
+
+fn t0() -> i64 {
+    std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64
+}
+
+fn opts(device: Option<&str>) -> BackupOptions {
+    BackupOptions {
+        block_len: 64 * 1024,
+        tree_block_len: 8 * 1024,
+        frame_len: 4 * 1024,
+        dedup_min_size: 0,
+        encode: EncodeOptions { stripe_len: 1024, ..Default::default() },
+        device: device.map(str::to_string),
+        ..Default::default()
+    }
+}
+
+fn repack_opts(key: &MasterKey, src: &Path) -> RepackOptions {
+    let tag = source_tag(key, &src.canonicalize().unwrap().to_string_lossy());
+    let o = opts(None);
+    RepackOptions {
+        block_len: o.block_len,
+        tree_block_len: o.tree_block_len,
+        frame_len: o.frame_len,
+        encode: o.encode,
+        ..RepackOptions::new(DEV.into(), HashSet::from([tag]))
+    }
+}
+
+fn random(n: usize, seed: u64) -> Vec<u8> {
+    let mut s = seed | 1;
+    (0..n)
+        .map(|_| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s as u8
+        })
+        .collect()
+}
+
+/// 40 incompressible files of 8 KiB: five 64 KiB data blocks.
+fn make(src: &Path) {
+    for i in 0..40u64 {
+        let p = src.join(format!("d{}/f{i:02}.bin", i % 3));
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, random(8 * 1024, i + 1)).unwrap();
+    }
+    fs::write(src.join("empty.txt"), b"").unwrap();
+}
+
+fn files(root: &Path) -> BTreeMap<String, Vec<u8>> {
+    fn go(root: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
+        for e in fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                go(root, &p, out);
+            } else {
+                out.insert(p.strip_prefix(root).unwrap().to_string_lossy().into_owned(), fs::read(&p).unwrap());
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    go(root, root, &mut out);
+    out
+}
+
+/// Keeps one file in ten.
+fn delete_most(src: &Path) {
+    for i in 0..40u64 {
+        if i % 10 != 0 {
+            fs::remove_file(src.join(format!("d{}/f{i:02}.bin", i % 3))).unwrap();
+        }
+    }
+}
+
+struct Env {
+    tmp: tempfile::TempDir,
+    src: PathBuf,
+    key: MasterKey,
+}
+
+fn env() -> Env {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    make(&src);
+    Env { src, key: MasterKey::generate(), tmp }
+}
+
+impl Env {
+    fn repo(&self) -> Repo {
+        Repo::open(self.tmp.path().join("repo")).unwrap()
+    }
+
+    /// Backs up, deletes 90 %, backs up a day later, prunes after retention:
+    /// the old blocks are now about 1/8 used.
+    fn heavy_delete<S: BlockStore, I: SnapshotIndex>(&self, repo: &Repo<S, I>, device: Option<&str>, t: i64) {
+        backup(repo, &self.key, &self.src, &opts(device), t).unwrap();
+        delete_most(&self.src);
+        backup(repo, &self.key, &self.src, &opts(device), t + DAY).unwrap();
+        let p = prune(repo, &self.key, 14 * DAY, t + 16 * DAY).unwrap();
+        assert_eq!(p.snapshots_removed, 1);
+    }
+
+    fn restore_all<S: BlockStore, I: SnapshotIndex>(&self, repo: &Repo<S, I>, to: &Path) {
+        for r in repo.snapshots().unwrap() {
+            let h = repo.load_header(&self.key, &r).unwrap();
+            let out = to.join(&r.id);
+            let rs = restore(repo, &self.key, &h, &out, None).unwrap();
+            assert!(rs.failed.is_empty(), "{:?}", rs.failed);
+        }
+    }
+}
+
+fn blocks(repo: &Repo) -> HashSet<String> {
+    repo.store().list_blocks().unwrap().iter().map(|b| hex::encode(b.id)).collect()
+}
+
+#[test]
+fn mostly_deleted_blocks_are_repacked_and_everything_restores() {
+    let e = env();
+    let repo = e.repo();
+    let t = t0();
+    e.heavy_delete(&repo, Some(DEV), t);
+    let before = repo.snapshots().unwrap();
+    let blocks_before = blocks(&repo);
+
+    let s = repack(&repo, &e.key, &repack_opts(&e.key, &e.src), t + 16 * DAY).unwrap();
+    assert_eq!(s.skipped, None, "{s:?}");
+    assert!(s.blocks_repacked >= 2, "{s:?}");
+    assert_eq!(s.snapshots_swapped, 1);
+    assert_eq!(s.moved_bytes, 4 * 8 * 1024);
+    assert!(s.stored_written * 3 < s.stored_freed, "{s:?}");
+    assert!(s.warnings.is_empty(), "{s:?}");
+
+    // Same snapshot, same id and time, a new index.
+    let after = repo.snapshots().unwrap();
+    assert_eq!(after.len(), 1);
+    assert_eq!((&after[0].id, after[0].created), (&before[0].id, before[0].created));
+    assert_ne!(after[0].header, before[0].header);
+    // Every old block went: the data blocks emptied, and the old index.
+    let blocks_after = blocks(&repo);
+    assert!(blocks_after.is_disjoint(&blocks_before), "{blocks_after:?}");
+    assert_eq!(s.blocks_deleted, blocks_before.len());
+    assert_eq!(blocks_after.len(), 2, "one data block and one tree block written");
+
+    // Every moved extent records its frame.
+    let h = repo.load_header(&e.key, &after[0]).unwrap();
+    assert_eq!(h.device.as_deref(), Some(DEV), "the device mark is kept");
+    let mut extents = 0;
+    walk(&mut TreeReader::new(repo.store(), &e.key), &h.root, &mut |_, en| {
+        for x in &en.extents {
+            let seek: Seek = x.seek.expect("repacked extents are seekable");
+            assert!(seek.end > seek.z, "{x:?}");
+            extents += 1;
+        }
+    })
+    .unwrap();
+    assert_eq!(extents, 4);
+
+    let out = e.tmp.path().join("out");
+    e.restore_all(&repo, &out);
+    assert_eq!(files(&out.join(&after[0].id)), files(&e.src));
+
+    // The next backup finds nothing changed and stores nothing.
+    let (_, _, st) = backup(&repo, &e.key, &e.src, &opts(Some(DEV)), t + 17 * DAY).unwrap();
+    assert!(!st.new_snapshot && st.new_data_blocks == 0 && st.new_tree_blocks == 0, "{st:?}");
+    // Nothing is left to do, and prune keeps everything still used.
+    let again = repack(&repo, &e.key, &repack_opts(&e.key, &e.src), t + 17 * DAY).unwrap();
+    assert!(again.skipped.is_some(), "{again:?}");
+    let p = prune(&repo, &e.key, 14 * DAY, t + 18 * DAY).unwrap();
+    assert_eq!(p.blocks_removed, 0, "repack already deleted the old blocks");
+}
+
+/// The same path backed up by another device (or by an agent that doesn't
+/// mark snapshots): another backup may be copying from those blocks.
+#[test]
+fn a_folder_with_a_snapshot_this_device_didnt_write_is_left_alone() {
+    for other in [Some("dev-two"), None] {
+        let e = env();
+        let repo = e.repo();
+        let t = t0();
+        backup(&repo, &e.key, &e.src, &opts(Some(DEV)), t).unwrap();
+        delete_most(&e.src);
+        backup(&repo, &e.key, &e.src, &opts(other), t + DAY).unwrap();
+        prune(&repo, &e.key, 14 * DAY, t + 16 * DAY).unwrap();
+        let before = blocks(&repo);
+        let s = repack(&repo, &e.key, &repack_opts(&e.key, &e.src), t + 16 * DAY).unwrap();
+        assert_eq!(s.skipped.as_deref(), Some("no block is mostly empty"), "{other:?}");
+        assert_eq!(blocks(&repo), before);
+    }
+}
+
+#[test]
+fn a_folder_that_changed_a_little_is_left_alone() {
+    let e = env();
+    let repo = e.repo();
+    let t = t0();
+    backup(&repo, &e.key, &e.src, &opts(Some(DEV)), t).unwrap();
+    for i in [3u64, 17, 31] {
+        fs::remove_file(e.src.join(format!("d{}/f{i:02}.bin", i % 3))).unwrap();
+    }
+    backup(&repo, &e.key, &e.src, &opts(Some(DEV)), t + DAY).unwrap();
+    prune(&repo, &e.key, 14 * DAY, t + 16 * DAY).unwrap();
+    let s = repack(&repo, &e.key, &repack_opts(&e.key, &e.src), t + 16 * DAY).unwrap();
+    assert_eq!(s.skipped.as_deref(), Some("no block is mostly empty"));
+}
+
+/// A snapshot list that can't swap (an older coordinator): nothing is
+/// uploaded, and the run says why.
+struct NoSwap(LocalIndex);
+
+impl SnapshotIndex for NoSwap {
+    fn list(&self) -> Result<Vec<SnapshotRef>> {
+        self.0.list()
+    }
+    fn save(&self, r: &SnapshotRef) -> Result<()> {
+        self.0.save(r)
+    }
+    fn delete(&self, r: &SnapshotRef) -> Result<()> {
+        self.0.delete(r)
+    }
+}
+
+#[test]
+fn without_the_swap_call_nothing_is_uploaded() {
+    let e = env();
+    let root = e.tmp.path().join("repo");
+    let repo = Repo::new(LocalStore::open(root.join("blocks")).unwrap(), NoSwap(LocalIndex::open(root.join("snapshots")).unwrap()));
+    let t = t0();
+    e.heavy_delete(&repo, Some(DEV), t);
+    let blocks = repo.store().list_blocks().unwrap().len();
+    let s = repack(&repo, &e.key, &repack_opts(&e.key, &e.src), t + 16 * DAY).unwrap();
+    assert!(s.skipped.as_deref().unwrap().contains("can't swap"), "{s:?}");
+    assert_eq!(repo.store().list_blocks().unwrap().len(), blocks);
+}
+
+/// Swaps report one snapshot gone, as when another device's prune removed
+/// it mid-run: the others are swapped, and its blocks stay.
+struct OneGone {
+    inner: LocalIndex,
+    gone: String,
+    probed: Cell<bool>,
+}
+
+impl SnapshotIndex for OneGone {
+    fn list(&self) -> Result<Vec<SnapshotRef>> {
+        self.inner.list()
+    }
+    fn save(&self, r: &SnapshotRef) -> Result<()> {
+        self.inner.save(r)
+    }
+    fn delete(&self, r: &SnapshotRef) -> Result<()> {
+        self.inner.delete(r)
+    }
+    fn swap(&self, r: &SnapshotRef, header: &NodeRef) -> Result<()> {
+        if r.id == self.gone && self.probed.replace(true) {
+            return Err(SnapshotGone.into());
+        }
+        self.inner.swap(r, header)
+    }
+}
+
+#[test]
+fn a_snapshot_gone_mid_run_is_skipped_and_nothing_is_lost() {
+    let e = env();
+    let root = e.tmp.path().join("repo");
+    let t = t0();
+    // Two snapshots kept: the one before the delete is still in retention.
+    let plain = Repo::open(&root).unwrap();
+    backup(&plain, &e.key, &e.src, &opts(Some(DEV)), t).unwrap();
+    delete_most(&e.src);
+    backup(&plain, &e.key, &e.src, &opts(Some(DEV)), t + DAY).unwrap();
+    fs::write(e.src.join("d0/new.bin"), random(1000, 99)).unwrap();
+    backup(&plain, &e.key, &e.src, &opts(Some(DEV)), t + 20 * DAY).unwrap();
+    prune(&plain, &e.key, 14 * DAY, t + 16 * DAY).unwrap();
+    let snaps = plain.snapshots().unwrap();
+    assert_eq!(snaps.len(), 2);
+    let gone = snaps[0].id.clone();
+    let repo = Repo::new(
+        LocalStore::open(root.join("blocks")).unwrap(),
+        OneGone { inner: LocalIndex::open(root.join("snapshots")).unwrap(), gone, probed: Cell::new(false) },
+    );
+    let s = repack(&repo, &e.key, &repack_opts(&e.key, &e.src), t + 20 * DAY).unwrap();
+    assert_eq!(s.skipped, None, "{s:?}");
+    assert_eq!(s.snapshots_swapped, 1);
+    assert_eq!(s.blocks_repacked, 0, "the unswapped snapshot still uses the old data blocks: {s:?}");
+    let out = e.tmp.path().join("out");
+    e.restore_all(&repo, &out);
+    assert_eq!(files(&out.join(&snaps[1].id)), files(&e.src));
+}
+
+/// Reads that hand back wrong bytes for file data: repack must notice
+/// before it writes anything.
+struct Corrupting(LocalStore);
+
+impl Corrupting {
+    fn flip(out: &mut dyn Write) -> impl Write + '_ {
+        struct Flip<'a>(&'a mut dyn Write);
+        impl Write for Flip<'_> {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                let b: Vec<u8> = buf.iter().map(|x| x ^ 1).collect();
+                self.0.write_all(&b)?;
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.0.flush()
+            }
+        }
+        Flip(out)
+    }
+}
+
+impl BlockStore for Corrupting {
+    fn begin_block(&self, key: &MasterKey, opts: &EncodeOptions, kind: BlockKind) -> Result<Box<dyn BlockSink + '_>> {
+        self.0.begin_block(key, opts, kind)
+    }
+    fn get_block(&self, key: &MasterKey, id: &BlockId, out: &mut dyn Write) -> Result<DecodeReport> {
+        self.0.get_block(key, id, out)
+    }
+    fn get_block_upto(&self, key: &MasterKey, id: &BlockId, plain_end: u64, out: &mut dyn Write) -> Result<()> {
+        self.0.get_block_upto(key, id, plain_end, &mut Self::flip(out))
+    }
+    fn get_block_from(&self, key: &MasterKey, id: &BlockId, from: Seek, plain_end: u64, out: &mut dyn Write) -> Result<()> {
+        self.0.get_block_from(key, id, from, plain_end, &mut Self::flip(out))
+    }
+    fn delete_block(&self, id: &BlockId) -> Result<()> {
+        self.0.delete_block(id)
+    }
+    fn list_blocks(&self) -> Result<Vec<BlockListing>> {
+        self.0.list_blocks()
+    }
+}
+
+#[test]
+fn a_file_that_doesnt_match_its_fingerprint_stops_the_run_before_any_upload() {
+    let e = env();
+    let root = e.tmp.path().join("repo");
+    let t = t0();
+    e.heavy_delete(&e.repo(), Some(DEV), t);
+    let repo = Repo::new(Corrupting(LocalStore::open(root.join("blocks")).unwrap()), LocalIndex::open(root.join("snapshots")).unwrap());
+    let blocks = repo.store().list_blocks().unwrap().len();
+    let before = repo.snapshots().unwrap();
+    let err = repack(&repo, &e.key, &repack_opts(&e.key, &e.src), t + 16 * DAY).unwrap_err();
+    assert!(format!("{err:#}").contains("fingerprint"), "{err:#}");
+    assert_eq!(repo.store().list_blocks().unwrap().len(), blocks, "nothing written");
+    assert_eq!(repo.snapshots().unwrap(), before);
+}
+
+/// Blocks written before frame records (0.2.23 and older): sinks that can't
+/// say where frames are.
+struct OneStream<'a>(Box<dyn BlockSink + 'a>);
+
+impl Write for OneStream<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl BlockSink for OneStream<'_> {
+    fn block_id(&self) -> BlockId {
+        self.0.block_id()
+    }
+    fn plain_len(&self) -> u64 {
+        self.0.plain_len()
+    }
+    fn finish(self: Box<Self>) -> Result<sparepact_core::BlockInfo> {
+        self.0.finish()
+    }
+}
+
+struct OldWriter(LocalStore);
+
+impl BlockStore for OldWriter {
+    fn begin_block(&self, key: &MasterKey, opts: &EncodeOptions, kind: BlockKind) -> Result<Box<dyn BlockSink + '_>> {
+        Ok(Box::new(OneStream(self.0.begin_block(key, opts, kind)?)))
+    }
+    fn get_block(&self, key: &MasterKey, id: &BlockId, out: &mut dyn Write) -> Result<DecodeReport> {
+        self.0.get_block(key, id, out)
+    }
+    fn delete_block(&self, id: &BlockId) -> Result<()> {
+        self.0.delete_block(id)
+    }
+    fn list_blocks(&self) -> Result<Vec<BlockListing>> {
+        self.0.list_blocks()
+    }
+}
+
+#[test]
+fn blocks_without_frame_records_are_read_from_their_start_and_repacked_with_them() {
+    let e = env();
+    let root = e.tmp.path().join("repo");
+    let t = t0();
+    let old = Repo::new(OldWriter(LocalStore::open(root.join("blocks")).unwrap()), LocalIndex::open(root.join("snapshots")).unwrap());
+    e.heavy_delete(&old, Some(DEV), t);
+    let repo = e.repo();
+    let h = repo.load_header(&e.key, &repo.snapshots().unwrap()[0]).unwrap();
+    walk(&mut TreeReader::new(repo.store(), &e.key), &h.root, &mut |_, en| {
+        assert!(en.extents.iter().all(|x| x.seek.is_none()), "written without frame records");
+    })
+    .unwrap();
+
+    let s = repack(&repo, &e.key, &repack_opts(&e.key, &e.src), t + 16 * DAY).unwrap();
+    assert_eq!(s.skipped, None, "{s:?}");
+    assert!(s.blocks_repacked >= 2, "{s:?}");
+    let r = repo.snapshots().unwrap().remove(0);
+    let h = repo.load_header(&e.key, &r).unwrap();
+    walk(&mut TreeReader::new(repo.store(), &e.key), &h.root, &mut |_, en| {
+        assert!(en.extents.iter().all(|x| x.seek.is_some_and(|s| s.end > 0)), "{en:?}");
+    })
+    .unwrap();
+    let out = e.tmp.path().join("out");
+    e.restore_all(&repo, &out);
+    assert_eq!(files(&out.join(&r.id)), files(&e.src));
+}

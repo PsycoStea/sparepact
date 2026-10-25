@@ -18,9 +18,10 @@ use std::{
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use sparepact_backup::{
-    BackupOptions, BackupStats, Repo, SnapshotHeader, SnapshotRef, backup,
+    BackupOptions, BackupStats, PruneStats, RepackOptions, RepackStats, Repo, SnapshotHeader, SnapshotRef, backup,
     hold::{self, Pending, pending},
-    prune,
+    prune, repack,
+    repo::source_tag,
 };
 use tracing::{info, warn};
 
@@ -214,6 +215,7 @@ pub async fn run_or_hold(state: &State, f: &FolderConfig, may_hold: bool, confir
     let key = state.master_key()?;
     let (folder, mut opts) = (f.path.clone(), options(f));
     opts.dedup_also = dedup_also(&state.config.folders, &f.path);
+    opts.device = Some(state.config.device_id.clone());
     let (repo, result) = tokio::task::spawn_blocking(move || {
         let _lock = lock;
         if may_hold {
@@ -244,18 +246,50 @@ pub async fn run_or_hold(state: &State, f: &FolderConfig, may_hold: bool, confir
     }
 }
 
-/// Prune now, keeping replaced versions for `keep_days`.
-pub async fn prune_now(state: &State, keep_days: i64) -> Result<sparepact_backup::PruneStats> {
+/// Prune now, keeping replaced versions for `keep_days`, then repack
+/// mostly-deleted blocks (research/repack.md). Repack is separate: when it
+/// can't run, prune has still done its work.
+pub async fn prune_now(state: &State, keep_days: i64) -> Result<(PruneStats, Result<RepackStats>)> {
     let lock = state.lock("prune")?;
     let (repo, ep) = open_repo(state, Lane::Own).await?;
     let key = state.master_key()?;
+    let opts = repack_options(state, &key);
     let p = tokio::task::spawn_blocking(move || {
         let _lock = lock;
-        prune(&repo, &key, keep_days * 86_400, now())
+        let p = prune(&repo, &key, keep_days * 86_400, now())?;
+        let r = repack(&repo, &key, &opts, now());
+        // A run stopped after its uploads began: let them finish (prune
+        // deletes the blocks of one that never swapped, after the grace).
+        let drained = repo.store().wait_uploads();
+        Ok((p, r.and_then(|s| drained.map(|()| s))))
     })
     .await?;
     ep.close().await;
     p
+}
+
+/// Repack covers this device's folders, as it names itself in its snapshots.
+pub fn repack_options(state: &State, key: &sparepact_core::MasterKey) -> RepackOptions {
+    let tags = state
+        .config
+        .folders
+        .iter()
+        .map(|f| source_tag(key, &f.path.canonicalize().unwrap_or_else(|_| f.path.clone()).to_string_lossy()))
+        .collect();
+    RepackOptions::new(state.config.device_id.clone(), tags)
+}
+
+/// One line on what a repack did, or why it didn't.
+pub fn repack_line(s: &RepackStats) -> String {
+    match &s.skipped {
+        Some(why) => format!("nothing repacked: {why}"),
+        None => format!(
+            "repacked {} block(s): {:.1} MB stored now instead of {:.1} MB",
+            s.blocks_repacked,
+            s.stored_written as f64 / 1e6,
+            s.stored_freed as f64 / 1e6
+        ),
+    }
 }
 
 /// Days of replaced versions kept: 14, or 30 at ★3+ (DESIGN.md §6).
@@ -438,8 +472,17 @@ async fn tick(dir: &Path, standing: &SharedStanding) -> Result<()> {
             warn!("over the allowance past the grace period: trimming old versions and deleted files (latest backups are kept)");
         }
         match prune_now(&state, days).await {
-            Ok(p) => {
+            Ok((p, r)) => {
                 info!(keep_days = days, snapshots_removed = p.snapshots_removed, blocks_removed = p.blocks_removed, "cleanup done");
+                match r {
+                    Ok(s) => {
+                        info!("{}", repack_line(&s));
+                        for w in &s.warnings {
+                            warn!("repack: {w}");
+                        }
+                    }
+                    Err(e) => warn!("repack failed (nothing lost; it tries again tomorrow): {e:#}"),
+                }
                 statuses.last_prune = Some(now());
                 statuses.save(&state)?;
             }
@@ -670,6 +713,7 @@ mod tests {
                 bytes: 0,
                 skipped: Vec::new(),
                 partial: false,
+                device: None,
             },
             stats: BackupStats::default(),
             net: NetStats::default(),

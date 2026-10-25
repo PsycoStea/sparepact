@@ -35,6 +35,19 @@ pub struct SnapshotRef {
     pub header: NodeRef,
 }
 
+/// [`SnapshotIndex::swap`]: the snapshot no longer exists (another
+/// device's prune removed it).
+#[derive(Debug)]
+pub struct SnapshotGone;
+
+impl std::fmt::Display for SnapshotGone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the snapshot is gone")
+    }
+}
+
+impl std::error::Error for SnapshotGone {}
+
 /// Where the list of snapshot refs lives: a folder of JSON files locally, the
 /// coordinator on the network.
 pub trait SnapshotIndex {
@@ -42,6 +55,12 @@ pub trait SnapshotIndex {
     fn list(&self) -> Result<Vec<SnapshotRef>>;
     fn save(&self, r: &SnapshotRef) -> Result<()>;
     fn delete(&self, r: &SnapshotRef) -> Result<()>;
+    /// Points snapshot `r` at a rewritten `header`, keeping its id, time and
+    /// folder, only if it still points at `r.header` (research/repack.md).
+    fn swap(&self, r: &SnapshotRef, header: &NodeRef) -> Result<()> {
+        let _ = (r, header);
+        bail!("this snapshot list can't swap a snapshot's header")
+    }
 }
 
 /// Snapshot refs as `<dir>/<created>-<id>.json`.
@@ -86,6 +105,15 @@ impl SnapshotIndex for LocalIndex {
     fn delete(&self, r: &SnapshotRef) -> Result<()> {
         fs::remove_file(self.path(r))?;
         Ok(())
+    }
+
+    fn swap(&self, r: &SnapshotRef, header: &NodeRef) -> Result<()> {
+        let Ok(bytes) = fs::read(self.path(r)) else { return Err(SnapshotGone.into()) };
+        let now: SnapshotRef = serde_json::from_slice(&bytes)?;
+        if now.header != r.header {
+            bail!("snapshot {} points at another header now", r.id);
+        }
+        self.save(&SnapshotRef { header: header.clone(), ..now })
     }
 }
 
@@ -157,6 +185,10 @@ impl<S: BlockStore, I: SnapshotIndex> Repo<S, I> {
 
     pub fn delete_snapshot(&self, r: &SnapshotRef) -> Result<()> {
         self.index.delete(r)
+    }
+
+    pub(crate) fn swap_header(&self, r: &SnapshotRef, header: &NodeRef) -> Result<()> {
+        self.index.swap(r, header)
     }
 }
 

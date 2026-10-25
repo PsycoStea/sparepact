@@ -17,6 +17,7 @@ mod fsmeta;
 pub mod hold;
 pub mod names;
 pub mod prune;
+pub mod repack;
 pub mod repo;
 pub mod restore;
 pub mod store;
@@ -24,7 +25,8 @@ pub mod tree;
 
 pub use backup::{BackupOptions, BackupStats, backup};
 pub use prune::{PruneStats, UNREFERENCED_GRACE_SECS, prune};
-pub use repo::{LocalIndex, Repo, SnapshotIndex, SnapshotRef};
+pub use repack::{RepackOptions, RepackStats, repack};
+pub use repo::{LocalIndex, Repo, SnapshotGone, SnapshotIndex, SnapshotRef};
 pub use restore::{Conflict, Keep, NOTES_NAME, RestoreStats, Scan, restore, restore_choosing, scan};
 pub use store::{BlockKind, BlockListing, BlockSink, BlockStore, LocalStore};
 pub use tree::{Entry, Extent, Kind, Node, NodeRef, Seek, SnapshotHeader, TreeReader, walk};

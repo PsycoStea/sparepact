@@ -138,6 +138,12 @@ pub struct SnapshotHeader {
     /// part of the folder is in it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub partial: bool,
+    /// The device that wrote the snapshot. Repack only rewrites a folder
+    /// whose every snapshot this device wrote: two devices backing up the
+    /// same path share one folder history (research/repack.md). Absent
+    /// from older agents' snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
 }
 
 /// Appends nodes to tree blocks of roughly `cap` bytes.
@@ -199,6 +205,13 @@ pub struct TreeReader<'s> {
 impl<'s> TreeReader<'s> {
     pub fn new(store: &'s dyn BlockStore, key: &'s MasterKey) -> Self {
         Self { store, key, cache: VecDeque::new(), cache_blocks: 4, blocks_decoded: 0 }
+    }
+
+    /// Keeps up to `blocks` tree blocks decoded (4 by default), for walks
+    /// that visit many snapshots of a folder.
+    pub fn with_cache(mut self, blocks: usize) -> Self {
+        self.cache_blocks = blocks.max(1);
+        self
     }
 
     pub fn read<T: DeserializeOwned>(&mut self, r: &NodeRef) -> Result<T> {

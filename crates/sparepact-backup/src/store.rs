@@ -35,6 +35,9 @@ pub enum BlockKind {
 pub struct BlockListing {
     pub id: BlockId,
     pub created: i64,
+    /// Size of each piece (footer included), where the store says: what
+    /// deleting the block frees is 10 of them. Repack needs it.
+    pub piece_len: Option<u64>,
 }
 
 /// A block being written. Its ID is known from the start, so callers can
@@ -80,6 +83,12 @@ pub trait BlockStore {
     }
     fn delete_block(&self, id: &BlockId) -> Result<()>;
     fn list_blocks(&self) -> Result<Vec<BlockListing>>;
+    /// Marks the blocks begun from now on as repack's (research/repack.md):
+    /// a network store lets them take the account up to one block over its
+    /// allowance, since repack frees older blocks minutes later.
+    fn repacking(&self, on: bool) {
+        let _ = on;
+    }
 
     /// Encodes everything `input` yields as one data block.
     fn put_block(&self, key: &MasterKey, input: &mut dyn Read, opts: &EncodeOptions) -> Result<BlockInfo> {
@@ -176,7 +185,8 @@ impl BlockStore for LocalStore {
                 .ok()
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map_or(0, |d| d.as_secs() as i64);
-            out.push(BlockListing { id, created });
+            let piece_len = fs::metadata(entry.path().join("p00.piece")).ok().map(|m| m.len());
+            out.push(BlockListing { id, created, piece_len });
         }
         Ok(out)
     }

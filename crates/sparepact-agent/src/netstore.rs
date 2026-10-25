@@ -34,7 +34,10 @@ use std::{
     io::{BufReader, BufWriter, Write},
     ops::Deref,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -46,7 +49,8 @@ use futures::{
 };
 use iroh::{Endpoint, endpoint::Connection};
 use sparepact_backup::{
-    BlockKind, BlockListing, BlockSink, BlockStore, NodeRef, Seek, SnapshotIndex, SnapshotRef, store::BlockId,
+    BlockKind, BlockListing, BlockSink, BlockStore, NodeRef, Seek, SnapshotGone, SnapshotIndex, SnapshotRef,
+    store::BlockId,
 };
 use sparepact_core::{
     BlockInfo, BlockWriter, DecodeReport, EncodeOptions, MasterKey, decode_block, decode_prefix, decode_range,
@@ -58,7 +62,7 @@ use sparepact_core::{
 use sparepact_protocol::{
     BlockKind as WireKind, BlockList, BlockLocation, CommitBlockRequest, CommittedPiece, DialInfo, HeaderPointer,
     PieceLocation, PieceTarget, Placement, PlacementRequest, RepairCommitRequest, RepairJob, RepairPlacementRequest,
-    SnapshotList, SnapshotRecord,
+    SnapshotList, SnapshotRecord, SnapshotSwap,
 };
 use tokio::{runtime::Handle, sync::Semaphore, task::JoinHandle};
 use tracing::warn;
@@ -260,6 +264,8 @@ pub struct Inner {
     unreachable: Mutex<BTreeSet<String>>,
     /// What fetches learned about holders lately (`HOLDER_MEMORY`).
     holders: Mutex<HashMap<String, Holder>>,
+    /// Blocks begun now are repack's (research/repack.md).
+    repacking: AtomicBool,
 }
 
 /// How long a store remembers a holder's speed and trouble (a failed or
@@ -513,6 +519,7 @@ impl NetworkStore {
                 uploads,
                 unreachable: Mutex::default(),
                 holders: Mutex::default(),
+                repacking: AtomicBool::new(false),
             }),
         })
     }
@@ -678,7 +685,7 @@ impl Inner {
         join_all(futs).await.into_iter().collect()
     }
 
-    async fn upload(&self, info: &BlockInfo, dir: &Path, kind: WireKind) -> Result<()> {
+    async fn upload(&self, info: &BlockInfo, dir: &Path, kind: WireKind, repack: bool) -> Result<()> {
         let block_id = hex::encode(info.block_id);
         let mut request = PlacementRequest {
             block_id: block_id.clone(),
@@ -687,7 +694,7 @@ impl Inner {
             piece_hashes: info.piece_hashes.iter().map(|h| h.to_hex().to_string()).collect(),
             replace: Vec::new(),
             exclude: self.unreachable_ids(),
-            repack: false,
+            repack,
         };
         let placement: Placement = self.coord.send("POST", "/v0/placements", Some(&request)).await?;
         if placement.targets.len() != TOTAL_SHARDS {
@@ -1378,7 +1385,8 @@ impl BlockStore for NetworkStore {
             .map(|i| File::create(dir.join(format!("p{i:02}.piece"))).map(BufWriter::new))
             .collect::<std::io::Result<Vec<_>>>()?;
         let writer = BlockWriter::new(key, sinks, opts)?;
-        Ok(Box::new(NetSink { store: self, dir, writer: Some(writer), kind: wire_kind(kind) }))
+        let repack = self.repacking.load(Ordering::Relaxed);
+        Ok(Box::new(NetSink { store: self, dir, writer: Some(writer), kind: wire_kind(kind), repack }))
     }
 
     fn get_block(&self, key: &MasterKey, id: &BlockId, mut out: &mut dyn Write) -> Result<DecodeReport> {
@@ -1478,13 +1486,17 @@ impl BlockStore for NetworkStore {
         self.rt.block_on(self.coord.send_empty::<()>("DELETE", &format!("/v0/blocks/{}", hex::encode(id)), None))
     }
 
+    fn repacking(&self, on: bool) {
+        self.repacking.store(on, Ordering::Relaxed);
+    }
+
     fn list_blocks(&self) -> Result<Vec<BlockListing>> {
         let list: BlockList = self.rt.block_on(self.coord.get("/v0/blocks"))?;
         list.blocks
             .into_iter()
             .map(|b| {
                 let id: BlockId = hex::decode(&b.block_id)?.try_into().map_err(|_| anyhow!("bad block id"))?;
-                Ok(BlockListing { id, created: b.created_at })
+                Ok(BlockListing { id, created: b.created_at, piece_len: b.piece_len })
             })
             .collect()
     }
@@ -1495,6 +1507,8 @@ struct NetSink<'a> {
     dir: PathBuf,
     writer: Option<BlockWriter<BufWriter<File>>>,
     kind: WireKind,
+    /// Begun by repack: may go one block over the allowance.
+    repack: bool,
 }
 
 impl Write for NetSink<'_> {
@@ -1531,7 +1545,7 @@ impl BlockSink for NetSink<'_> {
         }
         let store = &self.store.inner;
         if pipeline_depth() <= 1 {
-            store.rt.block_on(store.upload(&info, &self.dir, self.kind))?;
+            store.rt.block_on(store.upload(&info, &self.dir, self.kind, self.repack))?;
             store.cache_tree(&info, &self.dir, self.kind);
             return Ok(info);
         }
@@ -1541,11 +1555,11 @@ impl BlockSink for NetSink<'_> {
         uploads.check()?;
         let permit = store.rt.block_on(uploads.slots.clone().acquire_owned())?;
         uploads.check()?;
-        let (inner, dir, kind, block) = (store.clone(), std::mem::take(&mut self.dir), self.kind, info.clone());
+        let (inner, dir, kind, block, repack) = (store.clone(), std::mem::take(&mut self.dir), self.kind, info.clone(), self.repack);
         let failed = uploads.clone();
         let task = store.rt.spawn(async move {
             let _permit = permit;
-            let r = inner.upload(&block, &dir, kind).await;
+            let r = inner.upload(&block, &dir, kind, repack).await;
             if r.is_ok() {
                 inner.cache_tree(&block, &dir, kind);
             }
@@ -1643,6 +1657,22 @@ impl SnapshotIndex for CoordIndex {
 
     fn delete(&self, r: &SnapshotRef) -> Result<()> {
         self.rt.block_on(self.coord.send_empty::<()>("DELETE", &format!("/v0/snapshots/{}", r.id), None))
+    }
+
+    /// The new header's blocks must be committed first, as for `save`.
+    fn swap(&self, r: &SnapshotRef, header: &NodeRef) -> Result<()> {
+        if let Some(u) = &self.uploads {
+            u.wait().context("not swapping the snapshot: a block upload failed")?;
+        }
+        let pointer = |n: &NodeRef| HeaderPointer { block: n.block.clone(), offset: n.offset, len: n.len, hash: n.hash.clone() };
+        let swap = SnapshotSwap { expected: pointer(&r.header), header: pointer(header) };
+        match self.rt.block_on(self.coord.send_empty("PUT", &format!("/v0/snapshots/{}", r.id), Some(&swap))) {
+            Err(e) if e.downcast_ref::<crate::coord::Refused>().is_some_and(|x| x.status == 404) => Err(SnapshotGone.into()),
+            Err(e) if e.downcast_ref::<crate::coord::Refused>().is_some_and(|x| x.status == 405) => {
+                Err(e.context("the coordinator is older than this agent"))
+            }
+            r => r,
+        }
     }
 }
 

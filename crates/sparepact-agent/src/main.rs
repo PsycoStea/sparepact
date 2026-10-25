@@ -805,15 +805,28 @@ async fn real_main() -> Result<()> {
             let net = Net::open(&state, Lane::Own).await?;
             let lock = state.lock("prune")?;
             let key = state.master_key()?;
-            let p = tokio::task::spawn_blocking(move || {
+            let opts = sparepact_agent::autobackup::repack_options(&state, &key);
+            let (p, r) = tokio::task::spawn_blocking(move || {
                 let _lock = lock;
-                prune(&net.repo, &key, keep_days * 86_400, now())
+                let p = prune(&net.repo, &key, keep_days * 86_400, now())?;
+                let r = sparepact_backup::repack(&net.repo, &key, &opts, now());
+                let drained = net.repo.store().wait_uploads();
+                anyhow::Ok((p, r.and_then(|s| drained.map(|()| s))))
             })
             .await??;
             println!(
                 "snapshots: kept {}, removed {} | blocks: kept {}, removed {}, too new to remove {}",
                 p.snapshots_kept, p.snapshots_removed, p.blocks_kept, p.blocks_removed, p.blocks_too_new
             );
+            match r {
+                Ok(s) => {
+                    println!("{}", sparepact_agent::autobackup::repack_line(&s));
+                    for w in &s.warnings {
+                        println!("  {w}");
+                    }
+                }
+                Err(e) => println!("repack failed (nothing lost): {e:#}"),
+            }
         }
     }
     // Measured transfers wait for the service's next check-in.
