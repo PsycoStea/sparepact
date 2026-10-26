@@ -38,8 +38,12 @@ pub struct ClaimReport {
     pub snapshots_present: u32,
     /// Missing snapshots left out because a block they need doesn't exist.
     pub snapshots_skipped: u32,
-    /// Items the coordinator refused.
+    /// Items the coordinator refused for good.
     pub refused: u32,
+    /// Blocks, and snapshots that need them, the coordinator asked to retry
+    /// ("wait:": the donors haven't reported the pieces yet). The next
+    /// check-in tries again; nothing is lost yet.
+    pub waiting: u32,
 }
 
 impl ClaimReport {
@@ -58,6 +62,9 @@ impl ClaimReport {
         if left > 0 {
             s.push_str(&format!("; {left} item(s) couldn't be recovered and will be backed up again"));
         }
+        if self.waiting > 0 {
+            s.push_str(&format!("; {} item(s) wait for the donors to report their pieces", self.waiting));
+        }
         s
     }
 
@@ -66,8 +73,15 @@ impl ClaimReport {
         self.blocks_present += r.blocks_present;
         self.snapshots_adopted += r.snapshots_adopted;
         self.snapshots_present += r.snapshots_present;
-        self.refused += r.unclaimable.len() as u32;
+        let waiting = r.unclaimable.iter().filter(|u| is_waiting(&u.reason)).count() as u32;
+        self.waiting += waiting;
+        self.refused += r.unclaimable.len() as u32 - waiting;
     }
+}
+
+/// The coordinator's reason for a block it wants asked for again later.
+fn is_waiting(reason: &str) -> bool {
+    reason.starts_with("wait:")
 }
 
 /// What the journal has that the coordinator lacks.
@@ -159,10 +173,17 @@ pub fn claim_gap<A: ClaimApi>(
     let have_blocks = api.blocks()?;
     let todo = plan(live, &have_blocks, &api.snapshots()?);
     let mut known = have_blocks;
+    let mut waiting: HashSet<String> = HashSet::new();
     for chunk in todo.blocks.chunks(MAX_CLAIM_ITEMS) {
         let resp = api.claim(&ClaimRequest { blocks: chunk.to_vec(), snapshots: Vec::new() })?;
         for u in &resp.unclaimable {
-            warn!(block = %u.id.get(..8).unwrap_or(&u.id), "recovery: block not re-registered: {}", u.reason);
+            let short = u.id.get(..8).unwrap_or(&u.id);
+            if is_waiting(&u.reason) {
+                info!(block = %short, "recovery: block not re-registered yet: {}", u.reason);
+                waiting.insert(u.id.clone());
+            } else {
+                warn!(block = %short, "recovery: block not re-registered: {}", u.reason);
+            }
         }
         let refused: HashSet<&str> = resp.unclaimable.iter().map(|u| u.id.as_str()).collect();
         known.extend(chunk.iter().map(|b| b.block_id.clone()).filter(|id| !refused.contains(id.as_str())));
@@ -172,11 +193,16 @@ pub fn claim_gap<A: ClaimApi>(
     for s in todo.snapshots {
         match referenced(&s) {
             Ok(need) => {
-                let missing = need.iter().filter(|b| !known.contains(*b)).count();
-                if missing == 0 {
+                let missing: Vec<&String> = need.iter().filter(|b| !known.contains(*b)).collect();
+                if missing.is_empty() {
                     whole.push(s);
+                } else if missing.iter().all(|b| waiting.contains(*b)) {
+                    // Only blocks the coordinator hasn't seen on donors yet:
+                    // the next attempt may take it.
+                    info!(snapshot = %s.id, "recovery: snapshot waits for blocks the donors haven't reported yet");
+                    report.waiting += 1;
                 } else {
-                    warn!(snapshot = %s.id, missing, "recovery: snapshot left out, a block it needs isn't there");
+                    warn!(snapshot = %s.id, missing = missing.len(), "recovery: snapshot left out, a block it needs isn't there");
                     report.snapshots_skipped += 1;
                 }
             }
@@ -211,7 +237,7 @@ pub fn try_claim(
     let r = claim_gap(&api, &journal.live(), t, |s| sparepact_backup::referenced_blocks(repo, key, &snapshot_ref(s)));
     match r {
         Ok(report) => {
-            if report.claimed_something() || report.snapshots_skipped > 0 || report.refused > 0 {
+            if report.claimed_something() || report.snapshots_skipped > 0 || report.refused > 0 || report.waiting > 0 {
                 info!("recovery: {}", report.summary());
             }
             report
@@ -271,6 +297,8 @@ mod tests {
         blocks: RefCell<HashSet<String>>,
         snaps: RefCell<HashSet<String>>,
         refuse: BTreeSet<String>,
+        /// Blocks answered with a retry-later reason.
+        wait: BTreeSet<String>,
         claims: RefCell<Vec<ClaimRequest>>,
     }
 
@@ -281,6 +309,7 @@ mod tests {
                 blocks: RefCell::new(set(blocks)),
                 snaps: RefCell::new(set(snaps)),
                 refuse: BTreeSet::new(),
+                wait: BTreeSet::new(),
                 claims: RefCell::default(),
             }
         }
@@ -300,7 +329,12 @@ mod tests {
             self.claims.borrow_mut().push(req.clone());
             let mut r = ClaimResponse::default();
             for b in &req.blocks {
-                if self.refuse.contains(&b.block_id) {
+                if self.wait.contains(&b.block_id) {
+                    r.unclaimable.push(Unclaimable {
+                        id: b.block_id.clone(),
+                        reason: "wait: only 4 of 16 pieces seen on donors yet".into(),
+                    });
+                } else if self.refuse.contains(&b.block_id) {
                     r.unclaimable.push(Unclaimable { id: b.block_id.clone(), reason: "unknown donor".into() });
                 } else if self.blocks.borrow_mut().insert(b.block_id.clone()) {
                     r.blocks_adopted += 1;
@@ -369,6 +403,7 @@ mod tests {
                 snapshots_present: 0,
                 snapshots_skipped: 1,
                 refused: 1,
+                waiting: 0,
             }
         );
         let claims = api.claims.borrow();
@@ -379,6 +414,24 @@ mod tests {
         assert_eq!(claims[1].snapshots.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["s2"]);
         assert!(r.claimed_something());
         assert!(r.summary().contains("2 block(s)") && r.summary().contains("2 item(s)"));
+    }
+
+    #[test]
+    fn blocks_the_donors_have_not_reported_yet_wait_and_are_not_refusals() {
+        let l = live(&["b1", "b2"], &[snap("s1", 10, "b1"), snap("s2", 20, "b2")]);
+        let mut api = Fake::new(Some(500), &[], &[]);
+        api.wait.insert("b2".into());
+        let r = claim_gap(&api, &l, 100, |s| Ok(set(&[if s.id == "s1" { "b1" } else { "b2" }]))).unwrap();
+        // b1 and s1 go through; b2 and s2 wait, nothing counts as refused or skipped.
+        assert_eq!(
+            (r.blocks_adopted, r.snapshots_adopted, r.refused, r.snapshots_skipped, r.waiting),
+            (1, 1, 0, 0, 2)
+        );
+        assert!(r.summary().contains("wait for the donors"));
+        // The next attempt, once the donors have reported, takes them.
+        api.wait.clear();
+        let r2 = claim_gap(&api, &l, 100, |s| Ok(set(&[if s.id == "s1" { "b1" } else { "b2" }]))).unwrap();
+        assert_eq!((r2.blocks_adopted, r2.snapshots_adopted, r2.waiting), (1, 1, 0));
     }
 
     #[test]

@@ -120,7 +120,14 @@ impl Journal {
         let _g = self.lock.lock().unwrap_or_else(|p| p.into_inner());
         // One write of the whole line: with O_APPEND two processes (the
         // service and a CLI run) don't tear each other's lines.
-        let mut f = OpenOptions::new().create(true).append(true).open(&self.path)?;
+        let mut opts = OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600); // like the other files in the state folder
+        }
+        let mut f = opts.open(&self.path)?;
         f.write_all(&line)?;
         Ok(())
     }
@@ -261,5 +268,16 @@ mod tests {
         assert!(j.live().snapshots.is_empty());
         // No file, nothing to compact.
         Journal::new(&d.path().join("nowhere")).compact().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_journal_file_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let j = Journal::new(d.path());
+        j.record(&Entry::DelBlock { block_id: "b".into() });
+        let mode = fs::metadata(d.path().join("commits.jsonl")).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
     }
 }
