@@ -29,6 +29,7 @@ use crate::{
     cache::BlockCache,
     coord::Coordinator,
     ephemeral_endpoint,
+    journal::Journal,
     limits::Lane,
     netstore::{CoordIndex, NetStats, NetworkStore},
     state::State,
@@ -173,9 +174,14 @@ pub fn repo_on(state: &State, ep: iroh::Endpoint, lane: Lane) -> Result<Repo<Net
     let coord = Arc::new(Coordinator::new(&state.config.coordinator, state.device_key()?));
     let rt = tokio::runtime::Handle::current();
     let cache = BlockCache::open(state.dir.join("cache"), TREE_CACHE_BYTES)?;
-    let store = NetworkStore::new(rt.clone(), coord.clone(), ep, state.tmp_dir(), Some(cache))?.with_lane(lane);
+    // Everything this repository commits is journaled, so a restored
+    // coordinator database can be filled in again (piece-map-recovery.md).
+    let journal = Arc::new(Journal::new(&state.dir));
+    let store = NetworkStore::new(rt.clone(), coord.clone(), ep, state.tmp_dir(), Some(cache))?
+        .with_lane(lane)
+        .with_journal(journal.clone());
     let uploads = store.uploads();
-    Ok(Repo::new(store, CoordIndex::new(rt, coord).with_uploads(uploads)))
+    Ok(Repo::new(store, CoordIndex::new(rt, coord).with_uploads(uploads).with_journal(journal)))
 }
 
 pub struct RunResult {
@@ -216,8 +222,13 @@ pub async fn run_or_hold(state: &State, f: &FolderConfig, may_hold: bool, confir
     let (folder, mut opts) = (f.path.clone(), options(f));
     opts.dedup_also = dedup_also(&state.config.folders, &f.path);
     opts.device = Some(state.config.device_id.clone());
+    let recovery = (Journal::new(&state.dir), Coordinator::new(&state.config.coordinator, state.device_key()?));
+    let rt = tokio::runtime::Handle::current();
     let (repo, result) = tokio::task::spawn_blocking(move || {
         let _lock = lock;
+        // After a coordinator database restore, claim what it lacks first, so
+        // the run finds its parent snapshot and doesn't start over.
+        crate::claim::try_claim(&repo, &key, &recovery.0, &recovery.1, &rt);
         if may_hold {
             match pending(&repo, &key, &folder, &opts) {
                 Ok(p) => {
@@ -258,12 +269,17 @@ pub async fn prune_now(
     let (repo, ep) = open_repo(state, Lane::Own).await?;
     let key = state.master_key()?;
     let waits = repack_waits_for(state).await;
+    let journal = Journal::new(&state.dir);
     let mut opts = repack_options(state, &key);
     opts.headroom = standing.map(repack_headroom);
     let p = tokio::task::spawn_blocking(move || {
         let _lock = lock;
         let p = prune(&repo, &key, keep_days * 86_400, now())?;
         let r = run_repack(&repo, &key, &opts, waits);
+        // The journal forgets the blocks and snapshots prune and repack removed.
+        if let Err(e) = journal.compact() {
+            warn!("couldn't compact the commit journal: {e:#}");
+        }
         Ok((p, r))
     })
     .await?;
@@ -429,12 +445,47 @@ pub type SharedStanding = Arc<Mutex<Option<sparepact_protocol::Standing>>>;
 pub async fn scheduler(dir: PathBuf, standing: SharedStanding) {
     // Let the service settle (first check-in, reconcile) before the first run.
     tokio::time::sleep(Duration::from_secs(30)).await;
+    let mut last_claim: Option<std::time::Instant> = None;
     loop {
+        if last_claim.is_none_or(|t| t.elapsed() >= CLAIM_EVERY) {
+            last_claim = Some(std::time::Instant::now());
+            if let Err(e) = claim_if_recovering(&dir).await {
+                warn!("recovery: {e:#}");
+            }
+        }
         if let Err(e) = tick(&dir, &standing).await {
             warn!("automatic backup: {e:#}");
         }
         tokio::time::sleep(Duration::from_secs(60)).await;
     }
+}
+
+/// How often the service looks for recovery mode, apart from each backup run.
+const CLAIM_EVERY: Duration = Duration::from_secs(600);
+
+/// Re-registers this device's journaled backups if the coordinator is in
+/// recovery mode (piece-map-recovery.md). Cheap otherwise: one health request
+/// and a look at the journal, no connection to donors.
+async fn claim_if_recovering(dir: &Path) -> Result<()> {
+    let state = State::load(dir).context("reading this device's state")?;
+    if !state.config.can_backup {
+        return Ok(());
+    }
+    let coord = Coordinator::new(&state.config.coordinator, state.device_key()?);
+    if coord.health().await?.recovery_until.is_none_or(|u| u <= now()) || Journal::new(&state.dir).live().is_empty() {
+        return Ok(());
+    }
+    // A backup or prune running now claims for itself (or next time).
+    let Ok(lock) = state.lock("backup") else { return Ok(()) };
+    let (repo, ep) = open_repo(&state, Lane::Own).await?;
+    let (key, journal, rt) = (state.master_key()?, Journal::new(&state.dir), tokio::runtime::Handle::current());
+    tokio::task::spawn_blocking(move || {
+        let _lock = lock;
+        crate::claim::try_claim(&repo, &key, &journal, &coord, &rt);
+    })
+    .await?;
+    ep.close().await;
+    Ok(())
 }
 
 async fn tick(dir: &Path, standing: &SharedStanding) -> Result<()> {

@@ -71,6 +71,7 @@ use crate::{
     cache::BlockCache,
     coord::Coordinator,
     endpoint_addr,
+    journal::{Entry, Journal},
     limits::{Dir, Lane},
     pieces::{CUT_SHORT_BYTES, PIECE_ALPN, PieceStore, StoreHeader, Transfer, fetch_piece, fetch_piece_range, store_piece},
 };
@@ -274,6 +275,9 @@ pub struct Inner {
     holders: Mutex<HashMap<String, Holder>>,
     /// Blocks begun now are repack's (research/repack.md).
     repacking: AtomicBool,
+    /// Commits and deletes are written here once the coordinator has
+    /// accepted them (piece-map-recovery.md).
+    journal: Option<Arc<Journal>>,
 }
 
 /// How long a store remembers a holder's speed and trouble (a failed or
@@ -528,6 +532,7 @@ impl NetworkStore {
                 unreachable: Mutex::default(),
                 holders: Mutex::default(),
                 repacking: AtomicBool::new(false),
+                journal: None,
             }),
         })
     }
@@ -539,6 +544,12 @@ impl NetworkStore {
     /// Restores the user started run at full speed (bandwidth-limits.md decision 2).
     pub fn with_lane(mut self, lane: Lane) -> Self {
         self.configure().lane = lane;
+        self
+    }
+
+    /// Writes every block this store commits or deletes to `journal`.
+    pub fn with_journal(mut self, journal: Arc<Journal>) -> Self {
+        self.configure().journal = Some(journal);
         self
     }
 
@@ -729,6 +740,9 @@ impl Inner {
             {
                 return Err(e2);
             }
+        }
+        if let Some(j) = &self.journal {
+            j.record(&Entry::Block { block_id: block_id.clone(), commit });
         }
         let mut s = self.stats.lock().unwrap();
         s.blocks_stored += 1;
@@ -1491,7 +1505,11 @@ impl BlockStore for NetworkStore {
         if let Some(cache) = &self.cache {
             cache.remove(&hex::encode(id));
         }
-        self.rt.block_on(self.coord.send_empty::<()>("DELETE", &format!("/v0/blocks/{}", hex::encode(id)), None))
+        self.rt.block_on(self.coord.send_empty::<()>("DELETE", &format!("/v0/blocks/{}", hex::encode(id)), None))?;
+        if let Some(j) = &self.journal {
+            j.record(&Entry::DelBlock { block_id: hex::encode(id) });
+        }
+        Ok(())
     }
 
     fn repacking(&self, on: bool) {
@@ -1615,11 +1633,19 @@ pub struct CoordIndex {
     rt: Handle,
     coord: Arc<Coordinator>,
     uploads: Option<Arc<Uploads>>,
+    journal: Option<Arc<Journal>>,
 }
 
 impl CoordIndex {
     pub fn new(rt: Handle, coord: Arc<Coordinator>) -> Self {
-        Self { rt, coord, uploads: None }
+        Self { rt, coord, uploads: None, journal: None }
+    }
+
+    /// Writes every snapshot this index saves, swaps or deletes to `journal`
+    /// once the coordinator has accepted it (piece-map-recovery.md).
+    pub fn with_journal(mut self, journal: Arc<Journal>) -> Self {
+        self.journal = Some(journal);
+        self
     }
 
     /// A snapshot ref (checkpoints included) is saved only once every block
@@ -1665,11 +1691,19 @@ impl SnapshotIndex for CoordIndex {
                 hash: r.header.hash.clone(),
             },
         };
-        self.rt.block_on(self.coord.send_empty("POST", "/v0/snapshots", Some(&rec)))
+        self.rt.block_on(self.coord.send_empty("POST", "/v0/snapshots", Some(&rec)))?;
+        if let Some(j) = &self.journal {
+            j.record(&Entry::Snapshot { record: rec });
+        }
+        Ok(())
     }
 
     fn delete(&self, r: &SnapshotRef) -> Result<()> {
-        self.rt.block_on(self.coord.send_empty::<()>("DELETE", &format!("/v0/snapshots/{}", r.id), None))
+        self.rt.block_on(self.coord.send_empty::<()>("DELETE", &format!("/v0/snapshots/{}", r.id), None))?;
+        if let Some(j) = &self.journal {
+            j.record(&Entry::DelSnapshot { id: r.id.clone() });
+        }
+        Ok(())
     }
 
     /// The new header's blocks must be committed first, as for `save`.
@@ -1679,7 +1713,7 @@ impl SnapshotIndex for CoordIndex {
         }
         let pointer = |n: &NodeRef| HeaderPointer { block: n.block.clone(), offset: n.offset, len: n.len, hash: n.hash.clone() };
         let swap = SnapshotSwap { expected: pointer(&r.header), header: pointer(header) };
-        match self.rt.block_on(self.coord.send_empty("PUT", &format!("/v0/snapshots/{}", r.id), Some(&swap))) {
+        let done = match self.rt.block_on(self.coord.send_empty("PUT", &format!("/v0/snapshots/{}", r.id), Some(&swap))) {
             Err(e) if e.downcast_ref::<crate::coord::Refused>().is_some_and(|x| x.status == 404) => Err(SnapshotGone.into()),
             Err(e) if e.downcast_ref::<crate::coord::Refused>().is_some_and(|x| x.status == 405) => {
                 Err(e.context("the coordinator is older than this agent"))
@@ -1692,7 +1726,13 @@ impl SnapshotIndex for CoordIndex {
                 }
             }
             r => r,
+        };
+        if done.is_ok()
+            && let Some(j) = &self.journal
+        {
+            j.record(&Entry::Swap { id: r.id.clone(), header: swap.header });
         }
+        done
     }
 }
 

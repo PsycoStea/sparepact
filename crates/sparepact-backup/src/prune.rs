@@ -122,3 +122,20 @@ pub(crate) fn mark_live(
     }
     Ok(())
 }
+
+/// Every block `snapshot` needs to restore: its header's block and every tree
+/// and data block reachable from its root. Recovery uses it to claim a
+/// snapshot only once all of those blocks exist (docs/research/
+/// piece-map-recovery.md); `snapshot` need not be in the index yet.
+pub fn referenced_blocks<S: BlockStore, I: SnapshotIndex>(
+    repo: &Repo<S, I>,
+    key: &MasterKey,
+    snapshot: &SnapshotRef,
+) -> Result<HashSet<String>> {
+    let mut live = HashSet::new();
+    live.insert(snapshot.header.block.clone());
+    let h = repo.load_header(key, snapshot)?;
+    let store: &dyn BlockStore = repo.store();
+    mark_live(&mut TreeReader::new(store, key), &h.root, &mut live, &mut HashSet::new())?;
+    Ok(live)
+}

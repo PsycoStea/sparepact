@@ -12,6 +12,8 @@ pub mod cache;
 pub mod coord;
 pub mod daemon;
 pub mod donate;
+pub mod claim;
+pub mod journal;
 pub mod limits;
 pub mod locations;
 pub mod logfile;

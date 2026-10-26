@@ -1,0 +1,403 @@
+//! Claiming what a restored coordinator database lacks (docs/research/
+//! piece-map-recovery.md).
+//!
+//! When an admin restores the coordinator's database from an older dump and
+//! turns recovery mode on (`/v0/health` then shows `recovery_until`), a backup
+//! device replays its [`Journal`]: the blocks it committed, with their donors'
+//! receipts, and the snapshots it saved since the dump.
+//!
+//! **Blocks first, snapshots only once whole.** A snapshot whose data block
+//! can't be adopted would still read fine, and the next backup would copy its
+//! files as "unchanged" into a snapshot that can't be restored. So each
+//! missing snapshot's tree is read (`referenced_blocks`, the walk prune does)
+//! after its blocks are adopted, and the snapshot is claimed only if every
+//! block it needs exists. The rest stay unclaimed, and the next backup of that
+//! folder starts from an older snapshot.
+
+use std::{collections::HashSet, time::SystemTime};
+
+use anyhow::Result;
+use sparepact_backup::{NodeRef, SnapshotRef};
+use sparepact_protocol::{
+    BlockList, ClaimRequest, ClaimResponse, ClaimedBlock, MAX_CLAIM_ITEMS, SnapshotList, SnapshotRecord,
+};
+use tokio::runtime::Handle;
+use tracing::{info, warn};
+
+use crate::{
+    coord::Coordinator,
+    journal::{Journal, Live},
+};
+
+/// What a claim did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClaimReport {
+    pub blocks_adopted: u32,
+    pub blocks_present: u32,
+    pub snapshots_adopted: u32,
+    pub snapshots_present: u32,
+    /// Missing snapshots left out because a block they need doesn't exist.
+    pub snapshots_skipped: u32,
+    /// Items the coordinator refused.
+    pub refused: u32,
+}
+
+impl ClaimReport {
+    /// Did anything change on the coordinator?
+    pub fn claimed_something(&self) -> bool {
+        self.blocks_adopted + self.snapshots_adopted > 0
+    }
+
+    /// One plain-words line.
+    pub fn summary(&self) -> String {
+        let mut s = format!(
+            "re-registered {} block(s) and {} snapshot(s) lost when the coordinator's database was restored",
+            self.blocks_adopted, self.snapshots_adopted
+        );
+        let left = self.snapshots_skipped + self.refused;
+        if left > 0 {
+            s.push_str(&format!("; {left} item(s) couldn't be recovered and will be backed up again"));
+        }
+        s
+    }
+
+    fn add(&mut self, r: &ClaimResponse) {
+        self.blocks_adopted += r.blocks_adopted;
+        self.blocks_present += r.blocks_present;
+        self.snapshots_adopted += r.snapshots_adopted;
+        self.snapshots_present += r.snapshots_present;
+        self.refused += r.unclaimable.len() as u32;
+    }
+}
+
+/// What the journal has that the coordinator lacks.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Plan {
+    pub blocks: Vec<ClaimedBlock>,
+    /// Oldest first.
+    pub snapshots: Vec<SnapshotRecord>,
+}
+
+pub fn plan(live: &Live, have_blocks: &HashSet<String>, have_snapshots: &HashSet<String>) -> Plan {
+    let blocks = live
+        .blocks
+        .iter()
+        .filter(|(id, _)| !have_blocks.contains(*id))
+        .map(|(id, c)| ClaimedBlock { block_id: id.clone(), commit: c.clone() })
+        .collect();
+    let mut snapshots: Vec<SnapshotRecord> =
+        live.snapshots.values().filter(|s| !have_snapshots.contains(&s.id)).cloned().collect();
+    snapshots.sort_by(|a, b| (a.created, &a.id).cmp(&(b.created, &b.id)));
+    Plan { blocks, snapshots }
+}
+
+/// The coordinator, as a claim needs it.
+pub trait ClaimApi {
+    /// `/v0/health`'s `recovery_until`.
+    fn recovery_until(&self) -> Result<Option<i64>>;
+    /// IDs of the account's blocks.
+    fn blocks(&self) -> Result<HashSet<String>>;
+    /// IDs of the account's snapshots.
+    fn snapshots(&self) -> Result<HashSet<String>>;
+    fn claim(&self, req: &ClaimRequest) -> Result<ClaimResponse>;
+}
+
+/// The real thing. Call from a blocking thread, like the stores.
+pub struct CoordApi<'a> {
+    pub coord: &'a Coordinator,
+    pub rt: &'a Handle,
+}
+
+impl ClaimApi for CoordApi<'_> {
+    fn recovery_until(&self) -> Result<Option<i64>> {
+        Ok(self.rt.block_on(self.coord.health())?.recovery_until)
+    }
+
+    fn blocks(&self) -> Result<HashSet<String>> {
+        let l: BlockList = self.rt.block_on(self.coord.get("/v0/blocks"))?;
+        Ok(l.blocks.into_iter().map(|b| b.block_id).collect())
+    }
+
+    fn snapshots(&self) -> Result<HashSet<String>> {
+        let l: SnapshotList = self.rt.block_on(self.coord.get("/v0/snapshots"))?;
+        Ok(l.snapshots.into_iter().map(|s| s.id).collect())
+    }
+
+    fn claim(&self, req: &ClaimRequest) -> Result<ClaimResponse> {
+        self.rt.block_on(self.coord.send("POST", "/v0/recovery/claim", Some(req)))
+    }
+}
+
+/// The journal's snapshot as the backup crate knows it.
+pub fn snapshot_ref(r: &SnapshotRecord) -> SnapshotRef {
+    SnapshotRef {
+        id: r.id.clone(),
+        created: r.created,
+        source_tag: r.source_tag.clone(),
+        header: NodeRef {
+            block: r.header.block.clone(),
+            offset: r.header.offset,
+            len: r.header.len,
+            hash: r.header.hash.clone(),
+        },
+    }
+}
+
+/// Replays `live` onto the coordinator if recovery mode is on and it lacks
+/// anything. `referenced` lists the blocks a snapshot needs (it reads the
+/// snapshot's tree, so call it only once the blocks are adopted).
+pub fn claim_gap<A: ClaimApi>(
+    api: &A,
+    live: &Live,
+    now: i64,
+    mut referenced: impl FnMut(&SnapshotRecord) -> Result<HashSet<String>>,
+) -> Result<ClaimReport> {
+    let mut report = ClaimReport::default();
+    if live.is_empty() || !api.recovery_until()?.is_some_and(|until| until > now) {
+        return Ok(report);
+    }
+    let have_blocks = api.blocks()?;
+    let todo = plan(live, &have_blocks, &api.snapshots()?);
+    let mut known = have_blocks;
+    for chunk in todo.blocks.chunks(MAX_CLAIM_ITEMS) {
+        let resp = api.claim(&ClaimRequest { blocks: chunk.to_vec(), snapshots: Vec::new() })?;
+        for u in &resp.unclaimable {
+            warn!(block = %u.id.get(..8).unwrap_or(&u.id), "recovery: block not re-registered: {}", u.reason);
+        }
+        let refused: HashSet<&str> = resp.unclaimable.iter().map(|u| u.id.as_str()).collect();
+        known.extend(chunk.iter().map(|b| b.block_id.clone()).filter(|id| !refused.contains(id.as_str())));
+        report.add(&resp);
+    }
+    let mut whole = Vec::new();
+    for s in todo.snapshots {
+        match referenced(&s) {
+            Ok(need) => {
+                let missing = need.iter().filter(|b| !known.contains(*b)).count();
+                if missing == 0 {
+                    whole.push(s);
+                } else {
+                    warn!(snapshot = %s.id, missing, "recovery: snapshot left out, a block it needs isn't there");
+                    report.snapshots_skipped += 1;
+                }
+            }
+            Err(e) => {
+                warn!(snapshot = %s.id, "recovery: snapshot left out, couldn't read it: {e:#}");
+                report.snapshots_skipped += 1;
+            }
+        }
+    }
+    for chunk in whole.chunks(MAX_CLAIM_ITEMS) {
+        let resp = api.claim(&ClaimRequest { blocks: Vec::new(), snapshots: chunk.to_vec() })?;
+        for u in &resp.unclaimable {
+            warn!(snapshot = %u.id, "recovery: snapshot not re-registered: {}", u.reason);
+        }
+        report.add(&resp);
+    }
+    Ok(report)
+}
+
+/// [`claim_gap`] against the real coordinator and repository, for the
+/// backup run to call before it looks up its parent snapshot. Never fails the
+/// caller: a problem is a warning.
+pub fn try_claim(
+    repo: &sparepact_backup::Repo<crate::netstore::NetworkStore, crate::netstore::CoordIndex>,
+    key: &sparepact_core::MasterKey,
+    journal: &Journal,
+    coord: &Coordinator,
+    rt: &Handle,
+) -> ClaimReport {
+    let t = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    let api = CoordApi { coord, rt };
+    let r = claim_gap(&api, &journal.live(), t, |s| sparepact_backup::referenced_blocks(repo, key, &snapshot_ref(s)));
+    match r {
+        Ok(report) => {
+            if report.claimed_something() || report.snapshots_skipped > 0 || report.refused > 0 {
+                info!("recovery: {}", report.summary());
+            }
+            report
+        }
+        Err(e) => {
+            warn!("recovery: couldn't re-register this device's backups: {e:#}");
+            ClaimReport::default()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::RefCell, collections::BTreeSet};
+
+    use sparepact_protocol::{BlockKind, CommitBlockRequest, CommittedPiece, HeaderPointer, Unclaimable};
+
+    use super::*;
+
+    fn commit() -> CommitBlockRequest {
+        CommitBlockRequest {
+            kind: BlockKind::Data,
+            piece_len: 1,
+            pieces: vec![CommittedPiece {
+                index: 0,
+                device_id: "d".into(),
+                piece_hash: "h".into(),
+                receipt: "r".into(),
+            }],
+        }
+    }
+
+    fn snap(id: &str, created: i64, block: &str) -> SnapshotRecord {
+        SnapshotRecord {
+            id: id.into(),
+            created,
+            source_tag: "t".into(),
+            header: HeaderPointer { block: block.into(), offset: 0, len: 1, hash: "h".into() },
+        }
+    }
+
+    fn live(blocks: &[&str], snaps: &[SnapshotRecord]) -> Live {
+        Live {
+            blocks: blocks.iter().map(|b| (b.to_string(), commit())).collect(),
+            snapshots: snaps.iter().map(|s| (s.id.clone(), s.clone())).collect(),
+        }
+    }
+
+    fn set(v: &[&str]) -> HashSet<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// A coordinator that knows some blocks and snapshots, refuses the
+    /// blocks in `refuse`, and records every claim it gets.
+    struct Fake {
+        recovery: Option<i64>,
+        blocks: RefCell<HashSet<String>>,
+        snaps: RefCell<HashSet<String>>,
+        refuse: BTreeSet<String>,
+        claims: RefCell<Vec<ClaimRequest>>,
+    }
+
+    impl Fake {
+        fn new(recovery: Option<i64>, blocks: &[&str], snaps: &[&str]) -> Self {
+            Self {
+                recovery,
+                blocks: RefCell::new(set(blocks)),
+                snaps: RefCell::new(set(snaps)),
+                refuse: BTreeSet::new(),
+                claims: RefCell::default(),
+            }
+        }
+    }
+
+    impl ClaimApi for Fake {
+        fn recovery_until(&self) -> Result<Option<i64>> {
+            Ok(self.recovery)
+        }
+        fn blocks(&self) -> Result<HashSet<String>> {
+            Ok(self.blocks.borrow().clone())
+        }
+        fn snapshots(&self) -> Result<HashSet<String>> {
+            Ok(self.snaps.borrow().clone())
+        }
+        fn claim(&self, req: &ClaimRequest) -> Result<ClaimResponse> {
+            self.claims.borrow_mut().push(req.clone());
+            let mut r = ClaimResponse::default();
+            for b in &req.blocks {
+                if self.refuse.contains(&b.block_id) {
+                    r.unclaimable.push(Unclaimable { id: b.block_id.clone(), reason: "unknown donor".into() });
+                } else if self.blocks.borrow_mut().insert(b.block_id.clone()) {
+                    r.blocks_adopted += 1;
+                } else {
+                    r.blocks_present += 1;
+                }
+            }
+            for s in &req.snapshots {
+                if self.snaps.borrow_mut().insert(s.id.clone()) {
+                    r.snapshots_adopted += 1;
+                } else {
+                    r.snapshots_present += 1;
+                }
+            }
+            Ok(r)
+        }
+    }
+
+    #[test]
+    fn the_plan_is_what_the_coordinator_lacks_oldest_first() {
+        let l = live(&["b1", "b2", "b3"], &[snap("s2", 20, "b3"), snap("s1", 10, "b2"), snap("s0", 5, "b1")]);
+        let p = plan(&l, &set(&["b1"]), &set(&["s0"]));
+        assert_eq!(p.blocks.iter().map(|b| b.block_id.as_str()).collect::<Vec<_>>(), ["b2", "b3"]);
+        assert_eq!(p.snapshots.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["s1", "s2"]);
+        assert_eq!(plan(&l, &set(&["b1", "b2", "b3"]), &set(&["s0", "s1", "s2"])), Plan::default());
+    }
+
+    #[test]
+    fn nothing_happens_outside_recovery_mode_or_with_nothing_to_claim() {
+        let l = live(&["b1"], &[snap("s1", 10, "b1")]);
+        for recovery in [None, Some(50)] {
+            let api = Fake::new(recovery, &[], &[]);
+            let r = claim_gap(&api, &l, 100, |_| panic!("no tree reads")).unwrap();
+            assert_eq!(r, ClaimReport::default());
+            assert!(api.claims.borrow().is_empty());
+        }
+        // Recovery on but the coordinator has everything: no claim.
+        let api = Fake::new(Some(500), &["b1"], &["s1"]);
+        assert_eq!(claim_gap(&api, &l, 100, |_| panic!()).unwrap(), ClaimReport::default());
+        assert!(api.claims.borrow().is_empty());
+        // An empty journal: no calls at all.
+        let api = Fake::new(Some(500), &[], &[]);
+        assert_eq!(claim_gap(&api, &Live::default(), 100, |_| panic!()).unwrap(), ClaimReport::default());
+    }
+
+    #[test]
+    fn blocks_go_first_then_only_whole_snapshots() {
+        let l = live(&["b1", "b2", "b3", "b4"], &[snap("s1", 10, "b1"), snap("s2", 20, "b3"), snap("s3", 30, "b4")]);
+        // The dump had b1 and s1... b4 is refused; s3 needs it, s2 needs b3 only.
+        let mut api = Fake::new(Some(500), &["b1"], &["s1"]);
+        api.refuse.insert("b4".into());
+        let r = claim_gap(&api, &l, 100, |s| {
+            Ok(match s.id.as_str() {
+                "s2" => set(&["b1", "b2", "b3"]),
+                "s3" => set(&["b1", "b4"]),
+                other => panic!("{other} is already on the coordinator"),
+            })
+        })
+        .unwrap();
+        assert_eq!(
+            r,
+            ClaimReport {
+                blocks_adopted: 2,
+                blocks_present: 0,
+                snapshots_adopted: 1,
+                snapshots_present: 0,
+                snapshots_skipped: 1,
+                refused: 1,
+            }
+        );
+        let claims = api.claims.borrow();
+        // Blocks in the first request (b2, b3, b4), snapshots last, only s2.
+        assert_eq!(claims.len(), 2);
+        assert!(claims[0].snapshots.is_empty() && claims[0].blocks.len() == 3);
+        assert!(claims[1].blocks.is_empty());
+        assert_eq!(claims[1].snapshots.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["s2"]);
+        assert!(r.claimed_something());
+        assert!(r.summary().contains("2 block(s)") && r.summary().contains("2 item(s)"));
+    }
+
+    #[test]
+    fn a_snapshot_that_cannot_be_read_is_left_out() {
+        let l = live(&["b1"], &[snap("s1", 10, "b1")]);
+        let api = Fake::new(Some(500), &[], &[]);
+        let r = claim_gap(&api, &l, 100, |_| anyhow::bail!("tree block unreadable")).unwrap();
+        assert_eq!((r.blocks_adopted, r.snapshots_adopted, r.snapshots_skipped), (1, 0, 1));
+        assert_eq!(api.claims.borrow().len(), 1, "the snapshot isn't sent");
+    }
+
+    #[test]
+    fn large_gaps_are_sent_in_chunks() {
+        let ids: Vec<String> = (0..250).map(|i| format!("b{i:03}")).collect();
+        let l = live(&ids.iter().map(String::as_str).collect::<Vec<_>>(), &[]);
+        let api = Fake::new(Some(500), &[], &[]);
+        let r = claim_gap(&api, &l, 100, |_| panic!()).unwrap();
+        assert_eq!(r.blocks_adopted, 250);
+        let sizes: Vec<usize> = api.claims.borrow().iter().map(|c| c.blocks.len()).collect();
+        assert_eq!(sizes, [100, 100, 50]);
+    }
+}

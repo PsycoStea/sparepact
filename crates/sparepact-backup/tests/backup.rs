@@ -7,7 +7,7 @@ use std::{
 
 use sparepact_backup::{
     BackupOptions, BlockStore, DEFAULT_RETENTION_SECS, Entry, Repo, SnapshotHeader, TreeReader, backup,
-    backup::skip_matches, prune, restore, store::parse_block_id, walk,
+    backup::skip_matches, prune, referenced_blocks, restore, store::parse_block_id, walk,
 };
 use sparepact_core::{EncodeOptions, MasterKey, suite::PARITY_SHARDS};
 use sparepact_backup::{names::Rules, restore::restore_batched};
@@ -284,6 +284,22 @@ fn deleted_file_survives_14_days_even_when_backups_are_far_apart() {
 
     let p = prune(&e.repo, &e.key, DEFAULT_RETENTION_SECS, t0() + 34 * DAY + DAY / 2).unwrap();
     assert_eq!(p.snapshots_removed, 1);
+}
+
+/// `referenced_blocks` names exactly the blocks prune keeps for a lone
+/// snapshot, and fails once its header's block is gone.
+#[test]
+fn referenced_blocks_are_what_the_snapshot_needs() {
+    let e = env();
+    let (r, _, _) = backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
+    let want = referenced_blocks(&e.repo, &e.key, &r).unwrap();
+    let all: std::collections::HashSet<String> =
+        e.repo.store().list_blocks().unwrap().iter().map(|b| hex::encode(b.id)).collect();
+    assert!(want.contains(&r.header.block));
+    assert_eq!(want, all, "a lone snapshot uses every block of the repository");
+    // Without its header block the snapshot can't be read at all.
+    e.repo.store().delete_block(&parse_block_id(&r.header.block).unwrap()).unwrap();
+    assert!(referenced_blocks(&e.repo, &e.key, &r).is_err());
 }
 
 #[test]

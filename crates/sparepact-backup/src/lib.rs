@@ -24,7 +24,7 @@ pub mod store;
 pub mod tree;
 
 pub use backup::{BackupOptions, BackupStats, backup};
-pub use prune::{PruneStats, UNREFERENCED_GRACE_SECS, prune};
+pub use prune::{PruneStats, UNREFERENCED_GRACE_SECS, prune, referenced_blocks};
 pub use repack::{RepackOptions, RepackStats, repack};
 pub use repo::{LocalIndex, Repo, SnapshotGone, SnapshotIndex, SnapshotRef};
 pub use restore::{Conflict, Keep, NOTES_NAME, RestoreStats, Scan, restore, restore_choosing, scan};
