@@ -25,6 +25,12 @@ pub struct Health {
     /// Agents pin it when they're set up.
     #[serde(default)]
     pub coordinator_key: Option<String>,
+    /// Set (Unix seconds when it ends) while an admin has recovery mode on
+    /// after restoring an older database: owner devices then claim what the
+    /// database lacks (`POST /v0/recovery/claim`, docs/research/
+    /// piece-map-recovery.md). Absent otherwise and from older coordinators.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_until: Option<i64>,
 }
 
 /// The coordinator's permission for one piece operation
@@ -682,6 +688,49 @@ pub struct SnapshotList {
     pub snapshots: Vec<SnapshotRecord>,
 }
 
+/// Most blocks, and most snapshots, one [`ClaimRequest`] may carry.
+pub const MAX_CLAIM_ITEMS: usize = 100;
+
+/// `POST /v0/recovery/claim`: after the coordinator's database was restored
+/// from an older dump, an owner device replays what it committed since, from
+/// its own journal (docs/research/piece-map-recovery.md). Only while recovery
+/// mode is on (403 otherwise, and for an account created after it started).
+///
+/// Blocks are checked as a commit is (all 16 pieces, every donor's receipt,
+/// every donor known to the coordinator). A snapshot is taken only if its
+/// header's block is the account's, so claim the blocks first.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ClaimRequest {
+    #[serde(default)]
+    pub blocks: Vec<ClaimedBlock>,
+    #[serde(default)]
+    pub snapshots: Vec<SnapshotRecord>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ClaimedBlock {
+    pub block_id: String,
+    /// The commit as the owner sent it, receipts included.
+    pub commit: CommitBlockRequest,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ClaimResponse {
+    pub blocks_adopted: u32,
+    /// Blocks the coordinator already had for this account.
+    pub blocks_present: u32,
+    pub snapshots_adopted: u32,
+    pub snapshots_present: u32,
+    /// Blocks or snapshots (`id`) that were not taken, and why.
+    pub unclaimable: Vec<Unclaimable>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Unclaimable {
+    pub id: String,
+    pub reason: String,
+}
+
 /// A piece a donor actually holds, for reconcile.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HeldPiece {
@@ -964,5 +1013,40 @@ mod tests {
         let again = PlacementRequest { replace: vec![3, 7], exclude: vec!["d".into()], repack: true, ..full };
         let back: PlacementRequest = serde_json::from_str(&serde_json::to_string(&again).unwrap()).unwrap();
         assert_eq!(back, again);
+    }
+
+    /// Recovery mode is invisible to old peers, and a claim round-trips.
+    #[test]
+    fn recovery_claim_types() {
+        let h: Health = serde_json::from_str(r#"{"status":"ok"}"#).unwrap();
+        assert_eq!(h.recovery_until, None);
+        assert!(!serde_json::to_string(&h).unwrap().contains("recovery_until"));
+        let h = Health { recovery_until: Some(9), ..h };
+        assert!(serde_json::to_string(&h).unwrap().contains("\"recovery_until\":9"));
+        let empty: ClaimRequest = serde_json::from_str("{}").unwrap();
+        assert!(empty.blocks.is_empty() && empty.snapshots.is_empty());
+        let claim = ClaimRequest {
+            blocks: vec![ClaimedBlock {
+                block_id: "b".repeat(32),
+                commit: CommitBlockRequest {
+                    kind: BlockKind::Data,
+                    piece_len: 7,
+                    pieces: vec![CommittedPiece {
+                        index: 0,
+                        device_id: "d".into(),
+                        piece_hash: "h".into(),
+                        receipt: "r".into(),
+                    }],
+                },
+            }],
+            snapshots: vec![SnapshotRecord {
+                id: "s".into(),
+                created: 1,
+                source_tag: "t".into(),
+                header: HeaderPointer { block: "b".into(), offset: 1, len: 2, hash: "h".into() },
+            }],
+        };
+        let back: ClaimRequest = serde_json::from_str(&serde_json::to_string(&claim).unwrap()).unwrap();
+        assert_eq!(back, claim);
     }
 }
