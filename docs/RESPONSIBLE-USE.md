@@ -12,7 +12,7 @@ We made choices that make this network **bad for spreading anything**, including
 
 - **No sharing.** There are no share links, no public folders, and no way to browse what's stored. You can only download your own files.
 - **Download limits.** Each account can download up to 1.5× what it stores in any 30 days (at least 5 GB). That's enough to restore everything, with room for retries. Repairing your backups doesn't count, and your backups keep running when you reach the limit. It isn't enough to hand out an account's login as a distribution channel.
-- **Device limits.** Each account has a small number of devices, and a new device has to be approved from one you already have.
+- **Device limits.** Each account has a small number of devices, and a new device has to be approved from one you already have. Removing a device and adding a new one doesn't reset anything: penalties, uptime and how long you've been donating belong to the account.
 - **Accountable accounts.** Every account has a verified email address.
 
 ## We can't see your files, and that cuts both ways
