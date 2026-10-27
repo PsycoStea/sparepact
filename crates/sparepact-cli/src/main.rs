@@ -144,6 +144,9 @@ fn main() -> Result<()> {
                 s.dirs_reused,
                 s.tree_bytes_written as f64 / 1e3
             );
+            if s.no_file_ids > 0 {
+                println!("  {} folder(s) without file IDs: their files compared by size and modified time only", s.no_file_ids);
+            }
             for why in &h.skipped {
                 println!("  skipped {why}");
             }

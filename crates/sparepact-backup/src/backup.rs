@@ -155,6 +155,9 @@ pub struct BackupStats {
     pub rechecked: u64,
     /// Of `rechecked`: same content after all, the parent's bytes reused.
     pub rechecked_same: u64,
+    /// Folders whose files' IDs and change times couldn't be listed
+    /// (Windows): their files are compared by size and modified time only.
+    pub no_file_ids: u64,
     /// Content already stored (parent snapshot or earlier in this run).
     pub deduplicated: u64,
     /// Of `deduplicated`: found in another folder's latest snapshot
@@ -378,6 +381,9 @@ impl Walker<'_> {
         };
         children.sort_by_key(|c| c.file_name());
         let ids = dir_ids(abs);
+        if ids.failed {
+            self.stats.no_file_ids += 1;
+        }
 
         self.frames.push(Frame { meta, entries: Vec::with_capacity(children.len()) });
         for child in children {

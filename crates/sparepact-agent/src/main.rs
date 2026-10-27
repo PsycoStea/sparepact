@@ -571,6 +571,9 @@ async fn real_main() -> Result<()> {
                         mb(s.deduplicated_other_bytes)
                     );
                 }
+                if s.no_file_ids > 0 {
+                    println!("  {} folder(s) without file IDs: their files compared by size and modified time only", s.no_file_ids);
+                }
                 print_net(&r.net);
             }
             if failed > 0 {

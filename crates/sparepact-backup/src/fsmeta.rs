@@ -15,15 +15,26 @@ pub(crate) fn mtime(meta: &Metadata) -> (i64, u32) {
 /// File ID and change time of each entry in one folder, from a single
 /// listing (Windows: research/windows-change-detection.md). Empty on Linux
 /// and macOS, which read both from each file's own metadata.
+/// Name -> (file ID, change time in nanoseconds since 1970).
+type Ids = HashMap<String, (Option<u64>, Option<i64>)>;
+
 #[derive(Default)]
-pub(crate) struct DirIds(#[cfg_attr(unix, allow(dead_code))] HashMap<String, (Option<u64>, Option<i64>)>);
+pub(crate) struct DirIds {
+    #[cfg_attr(unix, allow(dead_code))]
+    ids: Ids,
+    /// The listing failed: this folder's files have neither (the old rule).
+    pub(crate) failed: bool,
+}
 
 /// Lists `dir` for its files' IDs and change times. Taken before the files'
 /// metadata, so a stored change time is never newer than the content read.
 /// A folder that can't be listed this way gives none (the old rule).
 #[cfg(windows)]
 pub(crate) fn dir_ids(dir: &Path) -> DirIds {
-    DirIds(windows_dir_ids(dir).unwrap_or_default())
+    match windows_dir_ids(dir) {
+        Ok(ids) => DirIds { ids, failed: false },
+        Err(_) => DirIds { ids: HashMap::new(), failed: true },
+    }
 }
 
 #[cfg(not(windows))]
@@ -42,11 +53,11 @@ pub(crate) fn ino_ctime(meta: &Metadata, _: &DirIds, _: &str) -> (Option<u64>, O
 /// Windows: from the folder's listing (`dir_ids`).
 #[cfg(not(unix))]
 pub(crate) fn ino_ctime(_: &Metadata, ids: &DirIds, name: &str) -> (Option<u64>, Option<i64>) {
-    ids.0.get(name).copied().unwrap_or((None, None))
+    ids.ids.get(name).copied().unwrap_or((None, None))
 }
 
 #[cfg(windows)]
-fn windows_dir_ids(dir: &Path) -> std::io::Result<HashMap<String, (Option<u64>, Option<i64>)>> {
+fn windows_dir_ids(dir: &Path) -> std::io::Result<Ids> {
     use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
     use windows_sys::Win32::{
         Foundation::ERROR_NO_MORE_FILES,
@@ -105,7 +116,7 @@ const _: () = {
 /// Adds the records of one `FileIdBothDirectoryInfo` buffer to `out`, by
 /// name. A zero file ID or change time (a filesystem without them) is none.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn parse_dir_info(buf: &[u8], out: &mut HashMap<String, (Option<u64>, Option<i64>)>) {
+fn parse_dir_info(buf: &[u8], out: &mut Ids) {
     let u32_at = |o: usize| buf.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
     let i64_at = |o: usize| buf.get(o..o + 8).map(|b| i64::from_le_bytes(b.try_into().unwrap()));
     let mut at = 0;

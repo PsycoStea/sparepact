@@ -442,7 +442,8 @@ fn rewrite_keeping_mtime(root: &Path, rel: &str, data: &[u8]) {
 #[test]
 fn same_size_rewrite_with_the_old_modified_time_is_backed_up() {
     let e = env();
-    let (_, h1, _) = backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
+    let (_, h1, s1) = backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
+    assert_eq!(s1.no_file_ids, 0);
     let a = &listing(&e, &h1)["docs/a.txt"];
     assert!(a.ino.is_some() && a.ctime_ns.is_some(), "file ID and change time recorded: {a:?}");
     rewrite_keeping_mtime(&e.src, "docs/a.txt", b"THE QUICK BROWN FOX JUMPS OVER THE LAZY DOG\n");
