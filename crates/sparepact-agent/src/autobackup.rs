@@ -204,8 +204,11 @@ pub async fn run_folder(state: &State, f: &FolderConfig, waiting: &(dyn Fn() + S
 }
 
 /// The backup lock, waiting while another backup or cleanup on this device
-/// holds it. `waiting` is called once, when it first has to wait.
+/// holds it. `waiting` is called once, when it first has to wait. While it
+/// waits it keeps `lock.wanted` fresh, so the service lets it go before its
+/// next folder or cleanup rather than taking the lock straight back.
 async fn lock_waiting(state: &State, waiting: &(dyn Fn() + Sync)) -> Result<Lock> {
+    let wanted = state.dir.join("lock.wanted");
     let mut told = false;
     loop {
         match state.lock("backup") {
@@ -214,11 +217,25 @@ async fn lock_waiting(state: &State, waiting: &(dyn Fn() + Sync)) -> Result<Lock
                     waiting();
                     told = true;
                 }
+                let _ = fs::write(&wanted, b"");
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }
-            r => return r,
+            r => {
+                if told {
+                    let _ = fs::remove_file(&wanted);
+                }
+                return r;
+            }
         }
     }
+}
+
+/// A manual run is waiting for the lock (touched within the last 10 s; a
+/// waiter that was killed goes stale).
+fn manual_waiting(state: &State) -> bool {
+    fs::metadata(state.dir.join("lock.wanted"))
+        .and_then(|m| m.modified())
+        .is_ok_and(|t| t.elapsed().is_ok_and(|d| d < Duration::from_secs(10)))
 }
 
 /// An automatic run: done, or held back because its changes are small.
@@ -540,6 +557,11 @@ async fn tick(dir: &Path, standing: &SharedStanding) -> Result<()> {
         statuses.folders.retain(|k, _| state.config.folders.iter().any(|f| folder_key(&f.path) == *k));
         // Also done when it's set, but this pass's save would undo that.
         apply_interval(&mut statuses, interval);
+        if manual_waiting(&state) {
+            // Its folders go first; the rest of this pass at the next look.
+            info!("a manual backup is waiting: it goes first");
+            return Ok(());
+        }
         let Some(f) = next_folder(&state.config.folders, &statuses, &seen).cloned() else { break (state, statuses) };
         seen.insert(f.path.clone());
         let f = &f;
@@ -620,7 +642,7 @@ async fn tick(dir: &Path, standing: &SharedStanding) -> Result<()> {
     // only every folder's latest backup.
     let st = standing.lock().unwrap().clone();
     let trimming = st.as_ref().is_some_and(|s| s.grace_ends.is_some_and(|g| g <= now()) && s.used_bytes > s.allowance_bytes);
-    if (ran || trimming) && statuses.last_prune.is_none_or(|p| now() - p >= PRUNE_EVERY_SECS) {
+    if (ran || trimming) && statuses.last_prune.is_none_or(|p| now() - p >= PRUNE_EVERY_SECS) && !manual_waiting(&state) {
         let days = if trimming { 0 } else { keep_days(st.as_ref().map_or(1, |s| s.stars)) };
         if trimming {
             warn!("over the allowance past the grace period: trimming old versions and deleted files (latest backups are kept)");
@@ -938,9 +960,11 @@ mod tests {
         let wait = lock_waiting(&state, &tell);
         tokio::pin!(wait);
         assert!(tokio::time::timeout(Duration::from_secs(5), &mut wait).await.is_err(), "waits while held");
+        assert!(manual_waiting(&state), "the service can see it waiting");
         drop(held);
         let lock = tokio::time::timeout(Duration::from_secs(5), wait).await.expect("takes it once free").unwrap();
         assert_eq!(told.load(std::sync::atomic::Ordering::SeqCst), 1, "told once");
+        assert!(!manual_waiting(&state), "no longer waiting");
         assert!(state.lock("backup").is_err(), "and holds it");
         drop(lock);
     }
