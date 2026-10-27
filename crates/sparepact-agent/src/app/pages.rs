@@ -290,10 +290,17 @@ pub async fn backup_now(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<CsrfOn
     checked!(ctx, me, f.csrf);
     let Some(state) = load(&ctx) else { return see_other("/setup") };
     let folders = state.config.folders.clone();
+    let job = ctx.clone();
     let started = start_job(&ctx, "Back up now", async move {
         let mut ok = true;
         let mut lines = Vec::new();
-        for (path, r) in autobackup::run_now(&state, &folders).await {
+        // Shown while the task runs; the results replace it.
+        let waiting = |p: &Path| {
+            if let Some(j) = job.job.lock().unwrap().as_mut() {
+                j.lines.push(format!("{}: waiting for another backup or cleanup on this device to finish…", p.display()));
+            }
+        };
+        for (path, r) in autobackup::run_now(&state, &folders, &waiting).await {
             match r {
                 Ok(r) if r.stats.new_snapshot => {
                     lines.push(format!(

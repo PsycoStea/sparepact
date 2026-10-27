@@ -529,8 +529,8 @@ async fn real_main() -> Result<()> {
                 None => state.config.folders.clone(),
             };
             let mut failed = 0;
-            for (path, outcome) in autobackup::run_now(&state, &folders).await {
-                let t = Instant::now();
+            let waiting = |p: &Path| println!("{}: waiting for another backup or cleanup on this device to finish…", p.display());
+            for (path, outcome) in autobackup::run_now(&state, &folders, &waiting).await {
                 let r = match outcome {
                     Ok(r) => r,
                     Err(e) => {
@@ -543,7 +543,7 @@ async fn real_main() -> Result<()> {
                 for w in &s.warnings {
                     println!("warning: {w}");
                 }
-                let secs = t.elapsed().as_secs_f64();
+                let secs = r.elapsed.as_secs_f64();
                 if s.new_snapshot {
                     println!("snapshot {} of {} in {secs:.1}s", r.snapshot.id, r.header.source);
                 } else {

@@ -8,11 +8,11 @@
 //! runs at most once a day, keeping replaced versions for 14 days, 30 at ★3+.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, bail};
@@ -32,7 +32,7 @@ use crate::{
     journal::Journal,
     limits::Lane,
     netstore::{CoordIndex, NetStats, NetworkStore},
-    state::State,
+    state::{Lock, State},
 };
 
 /// Local cache of this account's tree blocks (folder lists).
@@ -189,13 +189,35 @@ pub struct RunResult {
     pub header: SnapshotHeader,
     pub stats: BackupStats,
     pub net: NetStats,
+    /// When the run took the lock, and how long it ran from there.
+    pub started: i64,
+    pub elapsed: Duration,
 }
 
-/// Backs up one folder now (holding the device's backup lock).
-pub async fn run_folder(state: &State, f: &FolderConfig) -> Result<RunResult> {
-    match run_or_hold(state, f, false, None).await? {
+/// Backs up one folder now (holding the device's backup lock). If another
+/// backup or cleanup holds it, waits for it, calling `waiting` once.
+pub async fn run_folder(state: &State, f: &FolderConfig, waiting: &(dyn Fn() + Sync)) -> Result<RunResult> {
+    match run_or_hold(state, f, false, None, Some(waiting)).await? {
         Outcome::Done(r) => Ok(*r),
         Outcome::Held(_) => unreachable!("only held when asked to"),
+    }
+}
+
+/// The backup lock, waiting while another backup or cleanup on this device
+/// holds it. `waiting` is called once, when it first has to wait.
+async fn lock_waiting(state: &State, waiting: &(dyn Fn() + Sync)) -> Result<Lock> {
+    let mut told = false;
+    loop {
+        match state.lock("backup") {
+            Err(e) if busy_err(&e) => {
+                if !told {
+                    waiting();
+                    told = true;
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            r => return r,
+        }
     }
 }
 
@@ -208,15 +230,27 @@ pub enum Outcome {
 /// Backs up one folder, or with `may_hold`, first checks by metadata how much
 /// changed and holds small changes back (research/small-changes.md).
 /// `confirmed`: the folder's last good run here (`last_ok`), which no
-/// pending change can be older than.
-pub async fn run_or_hold(state: &State, f: &FolderConfig, may_hold: bool, confirmed: Option<i64>) -> Result<Outcome> {
+/// pending change can be older than. `waiting`: wait for a busy lock (a
+/// manual run) rather than fail.
+pub async fn run_or_hold(
+    state: &State,
+    f: &FolderConfig,
+    may_hold: bool,
+    confirmed: Option<i64>,
+    waiting: Option<&(dyn Fn() + Sync)>,
+) -> Result<Outcome> {
     if !f.path.is_dir() {
         // An unplugged drive or a removed folder is reported, never backed
         // up as empty.
         bail!("folder not found: {} (missing or on a drive that isn't connected)", f.path.display());
     }
-    // The lock first: a busy one returns before any connection is opened.
-    let lock = state.lock("backup")?;
+    // The lock first: a busy one returns (or waits) before any connection is
+    // opened.
+    let lock = match waiting {
+        Some(w) => lock_waiting(state, w).await?,
+        None => state.lock("backup")?,
+    };
+    let (started, timer) = (now(), Instant::now());
     let (repo, ep) = open_repo(state, Lane::Own).await?;
     let key = state.master_key()?;
     let (folder, mut opts) = (f.path.clone(), options(f));
@@ -252,7 +286,9 @@ pub async fn run_or_hold(state: &State, f: &FolderConfig, may_hold: bool, confir
     let net = repo.store().stats();
     ep.close().await;
     match result? {
-        Ok((snapshot, header, stats)) => Ok(Outcome::Done(Box::new(RunResult { snapshot, header, stats, net }))),
+        Ok((snapshot, header, stats)) => {
+            Ok(Outcome::Done(Box::new(RunResult { snapshot, header, stats, net, started, elapsed: timer.elapsed() })))
+        }
         Err(p) => Ok(Outcome::Held(p)),
     }
 }
@@ -417,7 +453,11 @@ pub fn record_held(st: &mut FolderStatus, p: &Pending, t: i64, interval: u64) {
 
 /// Another backup or prune on this device holds the lock: not a failure.
 fn busy<T>(outcome: &Result<T>) -> bool {
-    outcome.as_ref().err().is_some_and(|e| format!("{e:#}").contains("another backup or prune is running"))
+    outcome.as_ref().err().is_some_and(busy_err)
+}
+
+fn busy_err(e: &anyhow::Error) -> bool {
+    format!("{e:#}").contains("another backup or prune is running")
 }
 
 /// Common failures in plain words.
@@ -489,15 +529,20 @@ async fn claim_if_recovering(dir: &Path) -> Result<()> {
 }
 
 async fn tick(dir: &Path, standing: &SharedStanding) -> Result<()> {
-    // Re-read each time: `folder add` may have changed the list.
-    let state = State::load(dir).context("reading this device's state")?;
-    let interval = state.config.backup_interval_secs.unwrap_or(DEFAULT_INTERVAL_SECS);
-    let mut statuses = Statuses::load(&state);
-    statuses.folders.retain(|k, _| state.config.folders.iter().any(|f| folder_key(&f.path) == *k));
-    // Also done when it's set, but this pass's save would undo that.
-    apply_interval(&mut statuses, interval);
     let mut ran = false;
-    for f in &state.config.folders {
+    let mut seen = HashSet::new();
+    let (state, mut statuses) = loop {
+        // Re-read before each folder: `folder add` may have changed the list
+        // during the pass, and a manual run may have recorded its outcome.
+        let state = State::load(dir).context("reading this device's state")?;
+        let interval = state.config.backup_interval_secs.unwrap_or(DEFAULT_INTERVAL_SECS);
+        let mut statuses = Statuses::load(&state);
+        statuses.folders.retain(|k, _| state.config.folders.iter().any(|f| folder_key(&f.path) == *k));
+        // Also done when it's set, but this pass's save would undo that.
+        apply_interval(&mut statuses, interval);
+        let Some(f) = next_folder(&state.config.folders, &statuses, &seen).cloned() else { break (state, statuses) };
+        seen.insert(f.path.clone());
+        let f = &f;
         let key = folder_key(&f.path);
         let t = now();
         let due = statuses.folders.get(&key).and_then(|s| s.next_run).is_none_or(|n| n <= t);
@@ -506,7 +551,7 @@ async fn tick(dir: &Path, standing: &SharedStanding) -> Result<()> {
             // A shorter interval than the default asks for frequent backups:
             // its small changes aren't held.
             let confirmed = statuses.folders.get(&key).and_then(|s| s.last_ok);
-            let outcome = match run_or_hold(&state, f, interval >= DEFAULT_INTERVAL_SECS, confirmed).await {
+            let outcome = match run_or_hold(&state, f, interval >= DEFAULT_INTERVAL_SECS, confirmed, None).await {
                 Ok(Outcome::Held(p)) => {
                     let st = statuses.folders.entry(key.clone()).or_default();
                     record_held(st, &p, now(), interval);
@@ -569,7 +614,7 @@ async fn tick(dir: &Path, standing: &SharedStanding) -> Result<()> {
             st.warned_at = Some(t);
             statuses.save(&state)?;
         }
-    }
+    };
     // Daily prune, after a successful run. Over the allowance past the grace
     // period (credit.md decision 4): keep no old versions or deleted files,
     // only every folder's latest backup.
@@ -599,6 +644,16 @@ async fn tick(dir: &Path, standing: &SharedStanding) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The next folder for this pass: one never tried before goes first (a new
+/// folder is backed up within a minute, not after the others), then the
+/// configured order.
+fn next_folder<'a>(folders: &'a [FolderConfig], statuses: &Statuses, seen: &HashSet<PathBuf>) -> Option<&'a FolderConfig> {
+    let left = || folders.iter().filter(|f| !seen.contains(&f.path));
+    left()
+        .find(|f| statuses.folders.get(&folder_key(&f.path)).is_none_or(|s| s.last_try.is_none()))
+        .or_else(|| left().next())
 }
 
 /// Adds a folder to back up (canonical path; no overlaps). Saves the config.
@@ -677,17 +732,22 @@ fn apply_interval(statuses: &mut Statuses, interval: u64) {
 }
 
 /// Backs these folders up now, one after the other, recording each outcome
-/// for configured folders.
-pub async fn run_now(state: &State, folders: &[FolderConfig]) -> Vec<(PathBuf, Result<RunResult>)> {
+/// for configured folders. A folder that finds another backup or cleanup
+/// running waits for it; `waiting` is told which (once per folder).
+pub async fn run_now(
+    state: &State,
+    folders: &[FolderConfig],
+    waiting: &(dyn Fn(&Path) + Sync),
+) -> Vec<(PathBuf, Result<RunResult>)> {
     let interval = state.config.backup_interval_secs.unwrap_or(DEFAULT_INTERVAL_SECS);
     let mut out = Vec::new();
     for f in folders {
-        let started = now();
-        let outcome = run_folder(state, f).await;
-        // Busy (an automatic run or prune is on): says so, isn't a failure.
-        if !busy(&outcome) && state.config.folders.iter().any(|c| c.path == f.path) {
+        let outcome = run_folder(state, f, &|| waiting(&f.path)).await;
+        if state.config.folders.iter().any(|c| c.path == f.path) {
+            let t = now();
+            let started = outcome.as_ref().map_or(t, |r| r.started);
             let mut statuses = Statuses::load(state);
-            record(statuses.folders.entry(folder_key(&f.path)).or_default(), &outcome, started, now(), interval);
+            record(statuses.folders.entry(folder_key(&f.path)).or_default(), &outcome, started, t, interval);
             if let Err(e) = statuses.save(state) {
                 warn!("saving backup status: {e:#}");
             }
@@ -847,6 +907,8 @@ mod tests {
             },
             stats: BackupStats::default(),
             net: NetStats::default(),
+            started: 1,
+            elapsed: Duration::ZERO,
         });
         record(&mut st, &ok, 20_000, 20_000, 3600);
         assert!(st.waiting.is_none() && st.last_ok == Some(20_000));
@@ -862,6 +924,42 @@ mod tests {
         assert!(busy(&e));
         assert!(!busy(&Err::<(), _>(anyhow::anyhow!("boom"))));
         assert!(!busy(&Ok(())));
+    }
+
+    #[tokio::test]
+    async fn a_manual_run_waits_for_the_lock() {
+        let t = tempfile::tempdir().unwrap();
+        let state = State::create(t.path(), crate::state::tests::cfg(), &sparepact_protocol::auth::DeviceKey::generate(), None).unwrap();
+        let held = state.lock("prune").unwrap();
+        let told = std::sync::atomic::AtomicUsize::new(0);
+        let tell = || {
+            told.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        };
+        let wait = lock_waiting(&state, &tell);
+        tokio::pin!(wait);
+        assert!(tokio::time::timeout(Duration::from_secs(5), &mut wait).await.is_err(), "waits while held");
+        drop(held);
+        let lock = tokio::time::timeout(Duration::from_secs(5), wait).await.expect("takes it once free").unwrap();
+        assert_eq!(told.load(std::sync::atomic::Ordering::SeqCst), 1, "told once");
+        assert!(state.lock("backup").is_err(), "and holds it");
+        drop(lock);
+    }
+
+    #[test]
+    fn a_new_folder_goes_first_then_the_configured_order() {
+        let f = |p: &str| FolderConfig { path: PathBuf::from(p), skip: Vec::new(), builtin_skips: true };
+        let folders = [f("/a"), f("/b"), f("/new")];
+        let mut statuses = Statuses::default();
+        for k in ["/a", "/b"] {
+            statuses.folders.insert(k.into(), FolderStatus { last_try: Some(10_000), ..Default::default() });
+        }
+        let mut seen = HashSet::new();
+        let mut order = Vec::new();
+        while let Some(next) = next_folder(&folders, &statuses, &seen) {
+            seen.insert(next.path.clone());
+            order.push(next.path.to_string_lossy().into_owned());
+        }
+        assert_eq!(order, ["/new", "/a", "/b"]);
     }
 
     #[test]
