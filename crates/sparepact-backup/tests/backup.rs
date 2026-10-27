@@ -427,8 +427,8 @@ fn unreadable_previous_snapshot_falls_back_to_a_full_backup() {
 }
 
 /// Rewrites `rel` with `data` (same size) and puts its modified time back,
-/// as `rsync -t`, `cp -p` or `touch -r` would.
-#[cfg(unix)]
+/// as `rsync -t`, `cp -p`, `touch -r` or `robocopy` would.
+#[cfg(any(unix, windows))]
 fn rewrite_keeping_mtime(root: &Path, rel: &str, data: &[u8]) {
     let p = root.join(rel);
     let before = fs::metadata(&p).unwrap();
@@ -438,11 +438,13 @@ fn rewrite_keeping_mtime(root: &Path, rel: &str, data: &[u8]) {
     assert_eq!(fs::metadata(&p).unwrap().modified().unwrap(), before.modified().unwrap());
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn same_size_rewrite_with_the_old_modified_time_is_backed_up() {
     let e = env();
-    backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
+    let (_, h1, _) = backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
+    let a = &listing(&e, &h1)["docs/a.txt"];
+    assert!(a.ino.is_some() && a.ctime_ns.is_some(), "file ID and change time recorded: {a:?}");
     rewrite_keeping_mtime(&e.src, "docs/a.txt", b"THE QUICK BROWN FOX JUMPS OVER THE LAZY DOG\n");
     rewrite_keeping_mtime(&e.src, "photos/big.bin", &random(300_000, 2));
 
@@ -453,18 +455,35 @@ fn same_size_rewrite_with_the_old_modified_time_is_backed_up() {
     assert_eq!(tree(&e.src), tree(&e.out));
 }
 
-/// Only the change time moves (a `chmod`): every file is read again, but
-/// nothing is stored again, small files included (they aren't deduplicated).
-#[cfg(unix)]
+/// Changes only a file's metadata: `chmod 600`, or on Windows the
+/// read-only attribute.
+#[cfg(any(unix, windows))]
+fn change_metadata(path: &Path, on: bool) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(if on { 0o600 } else { 0o644 })).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        let mut p = fs::metadata(path).unwrap().permissions();
+        p.set_readonly(on);
+        fs::set_permissions(path, p).unwrap();
+    }
+}
+
+/// Only the change time moves (a `chmod`, a read-only attribute): every file
+/// is read again, but nothing is stored again, small files included (they
+/// aren't deduplicated).
+#[cfg(any(unix, windows))]
 #[test]
 fn chmod_reads_files_again_but_stores_nothing() {
-    use std::os::unix::fs::PermissionsExt;
     let e = env();
     let o = BackupOptions { dedup_min_size: 16 * 1024, ..opts() };
     backup(&e.repo, &e.key, &e.src, &o, t0()).unwrap();
     let blocks = e.repo.store().list_blocks().unwrap().len();
     for i in 0..100 {
-        fs::set_permissions(e.src.join(format!("small/f{i:03}.txt")), fs::Permissions::from_mode(0o600)).unwrap();
+        change_metadata(&e.src.join(format!("small/f{i:03}.txt")), true);
     }
 
     let (_, _, s2) = backup(&e.repo, &e.key, &e.src, &o, t0() + 60).unwrap();
@@ -479,6 +498,12 @@ fn chmod_reads_files_again_but_stores_nothing() {
     assert_eq!((s3.rechecked, s3.unchanged, s3.tree_bytes_written), (0, 106, 0));
     restore_latest(&e, &e.out);
     assert_eq!(tree(&e.src), tree(&e.out));
+    // Read-only files would be left behind in the temp folder on Windows.
+    for root in [&e.src, &e.out] {
+        for i in 0..100 {
+            change_metadata(&root.join(format!("small/f{i:03}.txt")), false);
+        }
+    }
 }
 
 /// A `chmod 000` moves the change time and makes the file unreadable: it
@@ -1308,11 +1333,8 @@ fn pending_counts_folder_changes_and_rechecks_but_not_left_out_files() {
     fs::write(e.src.join("docs/notes.md"), &data).unwrap();
     File::options().write(true).open(e.src.join("docs/notes.md")).unwrap().set_modified(m).unwrap();
     let p = pending(&e.repo, &e.key, &e.src, &o).unwrap();
-    if cfg!(unix) {
-        assert_eq!((p.files, p.bytes), (1, data.len() as u64));
-    } else {
-        assert_eq!(p.files, 0);
-    }
+    // Windows too since the file ID comes from the folder listing.
+    assert_eq!((p.files, p.bytes), (1, data.len() as u64));
 }
 
 #[test]

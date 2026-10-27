@@ -22,7 +22,7 @@ use sparepact_core::MasterKey;
 
 use crate::{
     backup::{BUILTIN_SKIPS, BackupOptions, Same, same_file, skip_matches, walk_against},
-    fsmeta::{attrs, ino_ctime, mode, mtime, online_only},
+    fsmeta::{attrs, dir_ids, ino_ctime, mode, mtime, online_only},
     repo::{Repo, SnapshotIndex, SnapshotRef, source_tag},
     store::BlockStore,
     tree::{Entry, Kind, Node, NodeRef, TreeReader},
@@ -134,6 +134,9 @@ impl Walk<'_> {
         let before: HashMap<&str, &Entry> =
             node.iter().flat_map(|n| n.entries.iter().map(|e| (e.name.as_str(), e))).collect();
         let mut here: HashSet<String> = HashSet::new();
+        // The same listing as the backup's, or the two would disagree about
+        // which files moved.
+        let ids = dir_ids(abs);
         // An unreadable folder is reported by the backup itself.
         for child in fs::read_dir(abs).into_iter().flatten().filter_map(Result::ok) {
             let os_name = child.file_name();
@@ -164,7 +167,7 @@ impl Walk<'_> {
                     continue;
                 }
                 let (mtime_secs, mtime_nanos) = mtime(&meta);
-                let (ino, ctime_ns) = ino_ctime(&meta);
+                let (ino, ctime_ns) = ino_ctime(&meta, &ids, name);
                 let cur = Entry {
                     name: name.to_string(),
                     kind: Kind::File,

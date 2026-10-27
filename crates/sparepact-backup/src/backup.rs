@@ -25,7 +25,7 @@ use anyhow::{Context, Result, bail};
 use sparepact_core::{EncodeOptions, MasterKey, keys::random_bytes, suite::DEFAULT_BLOCK_LEN};
 
 use crate::{
-    fsmeta::{attrs, ino_ctime, mode, mtime, online_only},
+    fsmeta::{attrs, dir_ids, ino_ctime, mode, mtime, online_only},
     repo::SnapshotIndex,
     repo::{Repo, SnapshotRef, source_tag},
     store::{BlockKind, BlockSink, BlockStore},
@@ -377,6 +377,7 @@ impl Walker<'_> {
             }
         };
         children.sort_by_key(|c| c.file_name());
+        let ids = dir_ids(abs);
 
         self.frames.push(Frame { meta, entries: Vec::with_capacity(children.len()) });
         for child in children {
@@ -399,7 +400,7 @@ impl Walker<'_> {
                 }
             };
             let (mtime_secs, mtime_nanos) = mtime(&meta);
-            let (ino, ctime_ns) = ino_ctime(&meta);
+            let (ino, ctime_ns) = ino_ctime(&meta, &ids, name);
             let base = Entry {
                 name: name.to_string(),
                 kind: Kind::File,
@@ -944,7 +945,7 @@ mod tests {
         // Only the change time or the inode moved: read again.
         assert_eq!(same_file(&file(10, 100, Some(5), Some(800)), &now, 10), Same::Recheck);
         assert_eq!(same_file(&file(10, 100, Some(6), Some(900)), &now, 10), Same::Recheck);
-        // A parent from before this version (or Windows): the old rule, so the
+        // A parent from before this version (or a filesystem without them): the old rule, so the
         // first backup after the update reads nothing extra.
         assert_eq!(same_file(&file(10, 100, None, None), &now, 10), Same::Unchanged);
         // Recorded in the parent but not available now: read again.

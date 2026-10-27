@@ -1,4 +1,4 @@
-use std::{fs::Metadata, time::UNIX_EPOCH};
+use std::{collections::HashMap, fs::Metadata, path::Path, time::UNIX_EPOCH};
 
 pub(crate) fn mtime(meta: &Metadata) -> (i64, u32) {
     match meta.modified().ok().map(|t| t.duration_since(UNIX_EPOCH)) {
@@ -12,18 +12,127 @@ pub(crate) fn mtime(meta: &Metadata) -> (i64, u32) {
     }
 }
 
-/// Inode number and change time (nanoseconds since 1970), where the
-/// platform gives them from the metadata already read: Linux and macOS.
+/// File ID and change time of each entry in one folder, from a single
+/// listing (Windows: research/windows-change-detection.md). Empty on Linux
+/// and macOS, which read both from each file's own metadata.
+#[derive(Default)]
+pub(crate) struct DirIds(#[cfg_attr(unix, allow(dead_code))] HashMap<String, (Option<u64>, Option<i64>)>);
+
+/// Lists `dir` for its files' IDs and change times. Taken before the files'
+/// metadata, so a stored change time is never newer than the content read.
+/// A folder that can't be listed this way gives none (the old rule).
+#[cfg(windows)]
+pub(crate) fn dir_ids(dir: &Path) -> DirIds {
+    DirIds(windows_dir_ids(dir).unwrap_or_default())
+}
+
+#[cfg(not(windows))]
+pub(crate) fn dir_ids(_: &Path) -> DirIds {
+    DirIds::default()
+}
+
+/// Inode number (Windows: file ID) and change time (nanoseconds since 1970).
+/// Linux and macOS: from the metadata already read.
 #[cfg(unix)]
-pub(crate) fn ino_ctime(meta: &Metadata) -> (Option<u64>, Option<i64>) {
+pub(crate) fn ino_ctime(meta: &Metadata, _: &DirIds, _: &str) -> (Option<u64>, Option<i64>) {
     use std::os::unix::fs::MetadataExt;
     (Some(meta.ino()), Some(meta.ctime().saturating_mul(1_000_000_000).saturating_add(meta.ctime_nsec())))
 }
 
-/// Windows: not yet (research/change-detection.md, decided 2026-10-24).
+/// Windows: from the folder's listing (`dir_ids`).
 #[cfg(not(unix))]
-pub(crate) fn ino_ctime(_: &Metadata) -> (Option<u64>, Option<i64>) {
-    (None, None)
+pub(crate) fn ino_ctime(_: &Metadata, ids: &DirIds, name: &str) -> (Option<u64>, Option<i64>) {
+    ids.0.get(name).copied().unwrap_or((None, None))
+}
+
+#[cfg(windows)]
+fn windows_dir_ids(dir: &Path) -> std::io::Result<HashMap<String, (Option<u64>, Option<i64>)>> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::{
+        Foundation::ERROR_NO_MORE_FILES,
+        Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY, FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo,
+            GetFileInformationByHandleEx,
+        },
+    };
+    // Lists the folder without opening anything in it, so online-only
+    // (OneDrive) files stay online. `std` handles long paths.
+    let f = std::fs::OpenOptions::new()
+        .access_mode(FILE_LIST_DIRECTORY)
+        .share_mode(7) // read, write and delete: never in anyone's way
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(dir)?;
+    let mut buf = vec![0u64; 8 * 1024]; // 64 KiB, aligned for the records
+    let bytes = buf.len() * 8;
+    let mut out = HashMap::new();
+    let mut class = FileIdBothDirectoryRestartInfo;
+    loop {
+        // SAFETY: `buf` is valid for `bytes` bytes for the call.
+        let ok = unsafe { GetFileInformationByHandleEx(f.as_raw_handle(), class, buf.as_mut_ptr().cast(), bytes as u32) };
+        if ok == 0 {
+            let e = std::io::Error::last_os_error();
+            if e.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32) {
+                return Ok(out);
+            }
+            return Err(e);
+        }
+        class = FileIdBothDirectoryInfo;
+        // SAFETY: plain bytes, the same allocation.
+        let raw = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), bytes) };
+        parse_dir_info(raw, &mut out);
+    }
+}
+
+// `FILE_ID_BOTH_DIR_INFO` offsets, checked against windows-sys when built
+// for Windows.
+const NEXT_ENTRY: usize = 0;
+const CHANGE_TIME: usize = 32;
+const NAME_LEN: usize = 60;
+const FILE_ID: usize = 96;
+const NAME: usize = 104;
+
+#[cfg(windows)]
+const _: () = {
+    use std::mem::offset_of;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ID_BOTH_DIR_INFO as I;
+    assert!(offset_of!(I, NextEntryOffset) == NEXT_ENTRY);
+    assert!(offset_of!(I, ChangeTime) == CHANGE_TIME);
+    assert!(offset_of!(I, FileNameLength) == NAME_LEN);
+    assert!(offset_of!(I, FileId) == FILE_ID);
+    assert!(offset_of!(I, FileName) == NAME);
+};
+
+/// Adds the records of one `FileIdBothDirectoryInfo` buffer to `out`, by
+/// name. A zero file ID or change time (a filesystem without them) is none.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn parse_dir_info(buf: &[u8], out: &mut HashMap<String, (Option<u64>, Option<i64>)>) {
+    let u32_at = |o: usize| buf.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+    let i64_at = |o: usize| buf.get(o..o + 8).map(|b| i64::from_le_bytes(b.try_into().unwrap()));
+    let mut at = 0;
+    loop {
+        let (Some(next), Some(change), Some(name_len), Some(id)) =
+            (u32_at(at + NEXT_ENTRY), i64_at(at + CHANGE_TIME), u32_at(at + NAME_LEN), i64_at(at + FILE_ID))
+        else {
+            return;
+        };
+        let Some(name) = buf.get(at + NAME..at + NAME + name_len as usize) else { return };
+        let wide: Vec<u16> = name.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        if let Ok(name) = String::from_utf16(&wide)
+            && name != "."
+            && name != ".."
+        {
+            out.insert(name, ((id != 0).then_some(id as u64), (change != 0).then(|| filetime_ns(change))));
+        }
+        if next == 0 {
+            return;
+        }
+        at += next as usize;
+    }
+}
+
+/// Windows file time (100 ns ticks since 1601) to nanoseconds since 1970.
+fn filetime_ns(ticks: i64) -> i64 {
+    ticks.saturating_sub(116_444_736_000_000_000).saturating_mul(100)
 }
 
 #[cfg(unix)]
@@ -94,5 +203,43 @@ mod tests {
         assert!(!windows_online_only(0x20 | 0x400 | 0x8_0000));
         assert!(!windows_online_only(0x20));
         assert!(mac_dataless(0x4000_0000) && !mac_dataless(0x20));
+    }
+
+    /// One `FILE_ID_BOTH_DIR_INFO` record, padded to 8 bytes as Windows does.
+    fn record(name: &str, change: i64, id: i64, last: bool) -> Vec<u8> {
+        let wide: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let len = (NAME + wide.len()).next_multiple_of(8);
+        let mut r = vec![0u8; len];
+        r[NEXT_ENTRY..NEXT_ENTRY + 4].copy_from_slice(&(if last { 0 } else { len as u32 }).to_le_bytes());
+        r[CHANGE_TIME..CHANGE_TIME + 8].copy_from_slice(&change.to_le_bytes());
+        r[NAME_LEN..NAME_LEN + 4].copy_from_slice(&(wide.len() as u32).to_le_bytes());
+        r[FILE_ID..FILE_ID + 8].copy_from_slice(&id.to_le_bytes());
+        r[NAME..NAME + wide.len()].copy_from_slice(&wide);
+        r
+    }
+
+    #[test]
+    fn folder_listing_records() {
+        // 2026-10-25 12:00:00.1234567 UTC in Windows ticks.
+        let ticks = 116_444_736_000_000_000 + 1_792_929_600 * 10_000_000 + 1_234_567;
+        let mut buf = [
+            record(".", ticks, 1, false),
+            record("..", ticks, 2, false),
+            record("report é.docx", ticks, 0x0005_0000_0000_1234, false),
+            record("fat.txt", 0, 0, true),
+        ]
+        .concat();
+        buf.extend_from_slice(&[0xff; 64]); // the rest of the buffer: not read
+        let mut out = HashMap::new();
+        parse_dir_info(&buf, &mut out);
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert_eq!(out["report é.docx"], (Some(0x0005_0000_0000_1234), Some(1_792_929_600_123_456_700)));
+        assert_eq!(out["fat.txt"], (None, None));
+
+        // A cut-off record is left out, not misread.
+        let mut out = HashMap::new();
+        let cut = record("cut.txt", ticks, 9, true);
+        parse_dir_info(&cut[..cut.len() - 4], &mut out);
+        assert!(out.is_empty());
     }
 }
