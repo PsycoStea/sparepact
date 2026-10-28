@@ -230,8 +230,10 @@ pub fn scan<S: BlockStore, I: SnapshotIndex>(
     include: Option<&str>,
 ) -> Result<Scan> {
     // The probe needs a folder: the nearest one there is, on the same disk
-    // in nearly every case.
-    let near = target.ancestors().find(|p| p.is_dir()).unwrap_or(target);
+    // in nearly every case. A relative target has no folder among its own
+    // ancestors until it exists (the probe then assumed a folding disk).
+    let abs = std::path::absolute(target).unwrap_or_else(|_| target.to_path_buf());
+    let near = abs.ancestors().find(|p| p.is_dir()).unwrap_or(&abs);
     scan_with(repo, key, header, target, include, Rules::probe(near))
 }
 
