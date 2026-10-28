@@ -800,7 +800,10 @@ pub async fn restore_browse(AxState(ctx): AxState<Ctx>, me: Me, UrlPath(id): Url
         let pick = format!(r#"<a href="/restore/{}?path={}&item={}">restore this</a>"#, urlenc(&id), urlenc(&path), urlenc(&child));
         match e.kind {
             Kind::Dir => write!(h, r#"<tr><td>📁 <a href="/restore/{}?path={}">{}</a></td><td></td><td>{pick}</td></tr>"#, urlenc(&id), urlenc(&child), esc(&e.name)).unwrap(),
-            Kind::File => write!(h, r#"<tr><td>{}</td><td class="num">{}</td><td>{pick}</td></tr>"#, esc(&e.name), size(e.size)).unwrap(),
+            Kind::File => match &e.link {
+                Some(l) => write!(h, r#"<tr><td>{} → {}</td><td class="num">link</td><td>{pick}</td></tr>"#, esc(&e.name), esc(&l.target)).unwrap(),
+                None => write!(h, r#"<tr><td>{}</td><td class="num">{}</td><td>{pick}</td></tr>"#, esc(&e.name), size(e.size)).unwrap(),
+            },
         }
     }
     h.push_str("</table></div>");

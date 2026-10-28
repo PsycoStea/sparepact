@@ -3097,6 +3097,7 @@ dependencies = [
  "blake3",
  "fastcdc",
  "hex",
+ "libc",
  "serde",
  "serde_json",
  "sparepact-core",

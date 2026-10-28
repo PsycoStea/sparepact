@@ -22,7 +22,7 @@ use sparepact_core::MasterKey;
 
 use crate::{
     backup::{BUILTIN_SKIPS, BackupOptions, Same, same_file, skip_matches, walk_against},
-    fsmeta::{attrs, dir_ids, ino_ctime, mode, mtime, online_only},
+    fsmeta::{LinkOf, attrs, dir_ids, ino_ctime, link_of, mode, mtime, online_only},
     repo::{Repo, SnapshotIndex, SnapshotRef, source_tag},
     store::BlockStore,
     tree::{Entry, Kind, Node, NodeRef, TreeReader},
@@ -181,6 +181,7 @@ impl Walk<'_> {
                     hash: String::new(),
                     extents: Vec::new(),
                     chunks: Vec::new(),
+                    link: None,
                     subtree: None,
                 };
                 let same = prev.map_or(Same::Changed, |p| same_file(p, &cur, meta.len()));
@@ -191,6 +192,14 @@ impl Walk<'_> {
                 }
                 self.p.files += 1;
                 self.p.bytes += meta.len();
+            } else if ft.is_symlink()
+                && let Ok(LinkOf::Link(link)) = link_of(&path, &meta)
+            {
+                here.insert(name.to_string());
+                // What a backup stores for a link: its target and its time.
+                if prev.is_none_or(|p| p.link.as_ref() != Some(&link) || (p.mtime_secs, p.mtime_nanos) != mtime(&meta)) {
+                    self.p.files += 1;
+                }
             }
         }
         self.p.removed += before.keys().filter(|n| !here.contains(**n)).count() as u64;

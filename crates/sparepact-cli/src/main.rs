@@ -129,7 +129,15 @@ fn main() -> Result<()> {
             } else {
                 println!("no changes since snapshot {} of {} (checked in {secs:.2}s)", r.id, h.source);
             }
-            println!("  {} files ({:.1} MB), {} folders, {} skipped ({} online-only)", s.files, mb(s.bytes), s.dirs, s.skipped, s.online_only);
+            println!(
+                "  {} files ({:.1} MB), {} folders, {}{} skipped ({} online-only)",
+                s.files,
+                mb(s.bytes),
+                s.dirs,
+                if s.links > 0 { format!("{} symbolic link(s), ", s.links) } else { String::new() },
+                s.skipped,
+                s.online_only
+            );
             println!(
                 "  {} unchanged{}, {} deduplicated, {} packed ({:.1} MB into {} new data block(s))",
                 s.unchanged,
@@ -171,7 +179,10 @@ fn main() -> Result<()> {
                 mb(h.bytes)
             );
             walk(&mut TreeReader::new(repo.store(), &key), &h.root, &mut |path, e| match e.kind {
-                Kind::File => println!("{:>12}  {path}", e.size),
+                Kind::File => match &e.link {
+                    Some(l) => println!("{:>12}  {path} -> {}", "link", l.target),
+                    None => println!("{:>12}  {path}", e.size),
+                },
                 Kind::Dir => println!("{:>12}  {path}/", ""),
             })?;
         }

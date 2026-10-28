@@ -550,10 +550,11 @@ async fn real_main() -> Result<()> {
                     println!("{}: no changes since snapshot {} (checked in {secs:.1}s)", path.display(), r.snapshot.id);
                 }
                 println!(
-                    "  {} files ({:.1} MB), {} folders, {} skipped{}, {} left out by skip patterns | {} unchanged{}, {} deduplicated, {} packed ({:.1} MB){}",
+                    "  {} files ({:.1} MB), {} folders, {}{} skipped{}, {} left out by skip patterns | {} unchanged{}, {} deduplicated, {} packed ({:.1} MB){}",
                     s.files,
                     mb(s.bytes),
                     s.dirs,
+                    if s.links > 0 { format!("{} symbolic link(s), ", s.links) } else { String::new() },
                     s.skipped,
                     if s.online_only > 0 { format!(" ({} online-only)", s.online_only) } else { String::new() },
                     s.excluded,
@@ -667,7 +668,10 @@ async fn real_main() -> Result<()> {
                     mb(h.bytes)
                 );
                 walk(&mut TreeReader::new(net.repo.store(), &key), &h.root, &mut |path, e| match e.kind {
-                    Kind::File => println!("{:>12}  {path}", e.size),
+                    Kind::File => match &e.link {
+                        Some(l) => println!("{:>12}  {path} -> {}", "link", l.target),
+                        None => println!("{:>12}  {path}", e.size),
+                    },
                     Kind::Dir => println!("{:>12}  {path}/", ""),
                 })
             })

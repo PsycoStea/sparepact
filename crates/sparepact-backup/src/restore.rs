@@ -33,10 +33,11 @@ use sparepact_core::MasterKey;
 
 use crate::{
     backup::hash_file,
+    fsmeta::{as_stored, os_target},
     names::{Clash, Folder, Placed, Rules, numbered},
     repo::{Repo, SnapshotIndex},
     store::{BlockStore, parse_block_id},
-    tree::{ATTRS_KEPT, Entry, Kind, Node, NodeRef, Seek, SnapshotHeader, TreeReader},
+    tree::{ATTRS_KEPT, Entry, Kind, Link, Node, NodeRef, Seek, SnapshotHeader, TreeReader},
 };
 
 /// About 0.45 KB of memory per queued file (measured 2026-10-24: +32 MB for
@@ -79,6 +80,9 @@ pub struct RestoreStats {
     pub notes: Option<PathBuf>,
     /// Data blocks rebuilt (a block may be rebuilt once per batch that needs it).
     pub block_decodes: usize,
+    /// Symbolic links in place as backed up, made or already there (not in
+    /// `files`).
+    pub links: u64,
 }
 
 impl RestoreStats {
@@ -86,6 +90,9 @@ impl RestoreStats {
     /// terminal and the app.
     pub fn lines(&self) -> Vec<String> {
         let mut out = vec![format!("verified {} of {} files", self.verified, self.files)];
+        if self.links > 0 {
+            out.push(format!("{} symbolic link(s) restored as links", self.links));
+        }
         if self.unchanged > 0 {
             out.push(format!("{} already there with the same content, left as they are", self.unchanged));
         }
@@ -332,6 +339,7 @@ fn run<S: BlockStore, I: SnapshotIndex>(
                 let mut names = r.folder(&dir)?;
                 let Some((path, e, replace)) = r.place(&mut names, &dir, &snap, vec![e]).pop() else { break };
                 match e.kind {
+                    Kind::File if e.link.is_some() => r.link_made(&path, &e),
                     Kind::File => r.add_file(path, e, replace)?,
                     Kind::Dir if last => {
                         let sub = e.subtree.clone().context("folder entry has no node")?;
@@ -415,6 +423,7 @@ impl Restorer<'_> {
         let mut names = self.folder(dir)?;
         for (path, e, replace) in self.place(&mut names, dir, snap, node.entries) {
             match e.kind {
+                Kind::File if e.link.is_some() => self.link_made(&path, &e),
                 Kind::File => self.add_file(path, e, replace)?,
                 Kind::Dir => {
                     let sub = e.subtree.clone().context("folder entry has no node")?;
@@ -438,7 +447,11 @@ impl Restorer<'_> {
             match self.already_there(names, dir, &e) {
                 Some(name) => {
                     names.restored(&name);
-                    self.unchanged(&e);
+                    if e.link.is_some() {
+                        self.stats.links += 1;
+                    } else {
+                        self.unchanged(&e);
+                    }
                 }
                 None => rest.push(e),
             }
@@ -458,7 +471,7 @@ impl Restorer<'_> {
                     (Keep::Other, true) => skip[i] = Some(format!("{} from the backup", c.labels().1)),
                     (Keep::This, true) => {
                         let other = c.other.rsplit('/').next().unwrap_or(&c.other);
-                        if let Some(j) = rest.iter().position(|o| o.kind == Kind::File && o.name == other) {
+                        if let Some(j) = rest.iter().position(|o| o.kind == Kind::File && o.link.is_none() && o.name == other) {
                             skip[j] = Some(format!("{} from the backup", c.labels().0));
                         }
                     }
@@ -476,7 +489,17 @@ impl Restorer<'_> {
             }
         }
 
-        let plan = names.plan(&wanted.iter().map(|(e, _)| (e.name.as_str(), e.kind == Kind::Dir)).collect::<Vec<_>>());
+        let mut plan = names.plan(&wanted.iter().map(|(e, _)| (e.name.as_str(), e.kind == Kind::Dir)).collect::<Vec<_>>());
+        // A link is placed as a file (never merged into a folder), but never
+        // asked about or replaced: a name it meets keeps both, numbered.
+        let is_link: Vec<bool> = wanted.iter().map(|(e, _)| e.link.is_some()).collect();
+        for (i, p) in plan.iter_mut().enumerate() {
+            if let Ok(p) = p
+                && (is_link[i] || matches!(p.clash, Some(Clash::InBackup(j)) if is_link[j]))
+            {
+                p.clash = None;
+            }
+        }
         if let Mode::Check(check) = &mut self.mode {
             for (i, p) in plan.iter().enumerate() {
                 if let Ok(Placed { clash: Some(clash), name, .. }) = p {
@@ -512,6 +535,21 @@ impl Restorer<'_> {
         out
     }
 
+    /// A link just made at `path` (a check makes none): read back, then its
+    /// own time set. Its permissions and attributes aren't kept: setting
+    /// them would go through the link to its target.
+    fn link_made(&mut self, path: &Path, e: &Entry) {
+        let Some(l) = e.link.as_ref().filter(|_| !self.checking()) else { return };
+        if !same_link(path, l) {
+            self.stats.failed.push(format!("{}: the link made doesn't point where the backup's did", path.display()));
+            return;
+        }
+        self.stats.links += 1;
+        if let Err(err) = modified(e).and_then(|t| set_link_time(path, t)) {
+            self.stats.warnings.push(format!("{}: couldn't restore the link's modified time: {err}", path.display()));
+        }
+    }
+
     /// The entry's attributes on its final file; one that can't be set is a warning.
     fn attrs_on(&mut self, path: &Path, e: &Entry) {
         if let Err(err) = set_attrs(path, e) {
@@ -531,6 +569,9 @@ impl Restorer<'_> {
     /// `name (2)`. Hashed, unless a scan already did and the file's size and
     /// modified time haven't changed since.
     fn already_there(&mut self, names: &Folder, dir: &Path, e: &Entry) -> Option<String> {
+        if let Some(l) = &e.link {
+            return names.existing_files(&e.name).into_iter().find(|n| same_link(&dir.join(n), l)).map(str::to_owned);
+        }
         if e.kind != Kind::File {
             return None;
         }
@@ -563,7 +604,7 @@ impl Restorer<'_> {
     /// isn't a rename.
     fn create(&mut self, names: &mut Folder, dir: &Path, e: &Entry, placed: Result<Placed, &str>, replacing: bool) -> Option<PathBuf> {
         let is_dir = e.kind == Kind::Dir;
-        let what = if is_dir { "folder" } else { "file" };
+        let what = if is_dir { "folder" } else if e.link.is_some() { "symbolic link" } else { "file" };
         let mut placed = match placed {
             Ok(p) => p,
             Err(why) => {
@@ -582,7 +623,14 @@ impl Restorer<'_> {
             match retry.filter(|p| make(&dir.join(&p.name), e, p.merge).is_ok()) {
                 Some(p) => placed = p,
                 None => {
-                    let inside = if is_dir { "; nothing inside it was restored" } else { "" };
+                    let inside = if is_dir {
+                        "; nothing inside it was restored"
+                    } else if e.link.is_some() && cfg!(windows) && err.raw_os_error() == Some(1314) {
+                        // ERROR_PRIVILEGE_NOT_HELD
+                        " (Windows only lets programs make links with Developer Mode on, or run as an administrator)"
+                    } else {
+                        ""
+                    };
                     self.stats.failed.push(format!("{}: {what} not restored: {err}{inside}", shown(dir, &e.name)));
                     return None;
                 }
@@ -819,7 +867,66 @@ fn make(path: &Path, e: &Entry, merge: bool) -> io::Result<()> {
     match e.kind {
         Kind::Dir if merge => Ok(()),
         Kind::Dir => fs::create_dir(path),
-        Kind::File => File::create_new(path)?.set_len(e.size),
+        Kind::File => match &e.link {
+            Some(l) => make_link(path, l),
+            None => File::create_new(path)?.set_len(e.size),
+        },
+    }
+}
+
+/// Makes the link `l` at `path`. Never overwrites, like `make`.
+fn make_link(path: &Path, l: &Link) -> io::Result<()> {
+    let target = os_target(&l.target);
+    #[cfg(unix)]
+    {
+        let _ = l.dir;
+        std::os::unix::fs::symlink(target, path)
+    }
+    #[cfg(windows)]
+    {
+        if l.dir { std::os::windows::fs::symlink_dir(target, path) } else { std::os::windows::fs::symlink_file(target, path) }
+    }
+}
+
+/// `path` is a link pointing where `l` does.
+fn same_link(path: &Path, l: &Link) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+        && fs::read_link(path).is_ok_and(|t| t.to_str().is_some_and(|t| as_stored(t) == l.target))
+}
+
+/// Sets a link's own modified time, never its target's.
+fn set_link_time(path: &Path, t: SystemTime) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let c = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+        let (sec, nsec) = match t.duration_since(UNIX_EPOCH) {
+            Ok(d) => (d.as_secs() as i64, i64::from(d.subsec_nanos())),
+            Err(e) => {
+                let d = e.duration();
+                match d.subsec_nanos() {
+                    0 => (-(d.as_secs() as i64), 0),
+                    n => (-(d.as_secs() as i64) - 1, 1_000_000_000 - i64::from(n)),
+                }
+            }
+        };
+        let times = [
+            libc::timespec { tv_sec: 0, tv_nsec: libc::UTIME_OMIT },
+            libc::timespec { tv_sec: sec as libc::time_t, tv_nsec: nsec as _ },
+        ];
+        // SAFETY: `c` is a NUL-terminated path and `times` two timespecs, both
+        // alive for the call.
+        if unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), times.as_ptr(), libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_WRITE_ATTRIBUTES; FILE_FLAG_BACKUP_SEMANTICS (a folder link)
+        // and FILE_FLAG_OPEN_REPARSE_POINT (the link, not its target).
+        OpenOptions::new().access_mode(0x100).custom_flags(0x0200_0000 | 0x0020_0000).open(path)?.set_modified(t)
     }
 }
 
@@ -1053,6 +1160,7 @@ mod tests {
             hash: String::new(),
             extents: Vec::new(),
             chunks: Vec::new(),
+            link: None,
             subtree: None,
         }
     }

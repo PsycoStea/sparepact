@@ -1,5 +1,7 @@
 use std::{collections::HashMap, fs::Metadata, path::Path, time::UNIX_EPOCH};
 
+use crate::tree::Link;
+
 pub(crate) fn mtime(meta: &Metadata) -> (i64, u32) {
     match meta.modified().ok().map(|t| t.duration_since(UNIX_EPOCH)) {
         Some(Ok(d)) => (d.as_secs() as i64, d.subsec_nanos()),
@@ -169,6 +171,99 @@ pub(crate) fn attrs(_: &Metadata) -> Option<u32> {
     None
 }
 
+/// What a symbolic link found by the walk is (research/symlinks.md).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum LinkOf {
+    Link(Link),
+    /// A Windows junction: not backed up (decided 2026-10-28).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Junction,
+}
+
+/// Reads the link at `path` without following it. `meta` is its own
+/// metadata. A target that isn't UTF-8 is an error, like such a name.
+pub(crate) fn link_of(path: &Path, meta: &Metadata) -> std::io::Result<LinkOf> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        match windows_reparse_tag(path)? {
+            IO_REPARSE_TAG_SYMLINK => {}
+            IO_REPARSE_TAG_MOUNT_POINT => return Ok(LinkOf::Junction),
+            tag => return Err(std::io::Error::other(format!("a Windows link of another kind (reparse tag {tag:#x})"))),
+        }
+        let target = std::fs::read_link(path)?;
+        let target = target.to_str().ok_or_else(not_utf8)?;
+        Ok(LinkOf::Link(Link { target: stored_target(target), dir: meta.file_attributes() & 0x10 != 0 }))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        let target = std::fs::read_link(path)?;
+        let target = target.to_str().ok_or_else(not_utf8)?.to_string();
+        // Where it points now; a link pointing nowhere is a file link.
+        Ok(LinkOf::Link(Link { target, dir: std::fs::metadata(path).is_ok_and(|m| m.is_dir()) }))
+    }
+}
+
+fn not_utf8() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, "the link's target is not valid UTF-8")
+}
+
+/// A Windows target as stored: `/` between parts, and a drive path without
+/// its `\\?\` prefix (`\\?\C:\x` -> `C:/x`).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn stored_target(t: &str) -> String {
+    let t = match t.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => rest,
+        _ => t,
+    };
+    t.replace('\\', "/")
+}
+
+/// A target read back from this disk, as it would be stored.
+pub(crate) fn as_stored(t: &str) -> String {
+    if cfg!(windows) { stored_target(t) } else { t.to_string() }
+}
+
+/// The target as this OS writes it: on Windows `/` becomes `\`.
+pub(crate) fn os_target(t: &str) -> std::path::PathBuf {
+    if cfg!(windows) { t.replace('/', "\\").into() } else { t.into() }
+}
+
+#[cfg(windows)]
+const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+#[cfg(windows)]
+const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+
+/// The reparse tag of the link at `path`, opened without following it.
+#[cfg(windows)]
+fn windows_reparse_tag(path: &Path) -> std::io::Result<u32> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        FileAttributeTagInfo, GetFileInformationByHandleEx,
+    };
+    let f = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(7)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let mut info = FILE_ATTRIBUTE_TAG_INFO { FileAttributes: 0, ReparseTag: 0 };
+    // SAFETY: `info` is valid for its size for the call.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            f.as_raw_handle(),
+            FileAttributeTagInfo,
+            (&raw mut info).cast(),
+            size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(info.ReparseTag)
+}
+
 /// The file's content is only in a cloud service (OneDrive or another
 /// Windows cloud provider, iCloud on a Mac), not on this computer: reading
 /// it would download it. Its metadata alone doesn't.
@@ -205,6 +300,14 @@ pub(crate) fn mac_dataless(flags: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_targets_are_stored_with_slashes() {
+        assert_eq!(stored_target(r"..\lib\x.dll"), "../lib/x.dll");
+        assert_eq!(stored_target(r"\\?\C:\Users\me"), "C:/Users/me");
+        assert_eq!(stored_target(r"\\?\UNC\server\share"), "//?/UNC/server/share");
+        assert_eq!(stored_target("plain"), "plain");
+    }
 
     #[test]
     fn online_only_flags() {

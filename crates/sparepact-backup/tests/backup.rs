@@ -10,7 +10,7 @@ use sparepact_backup::{
     backup::skip_matches, prune, referenced_blocks, restore, store::parse_block_id, walk,
 };
 use sparepact_core::{EncodeOptions, MasterKey, suite::PARITY_SHARDS};
-use sparepact_backup::{names::Rules, restore::restore_batched};
+use sparepact_backup::{names::Rules, restore::restore_batched, scan};
 
 /// "Now" for each test. Real time, because prune compares block ages (from
 /// the block store) against the `now` it is given.
@@ -538,15 +538,204 @@ fn unreadable_file_on_recheck_keeps_the_previous_version() {
     assert_eq!(tree(&e.src), tree(&e.out));
 }
 
-#[cfg(unix)]
+// Symbolic links (research/symlinks.md).
+
+/// Makes a link the way this OS can; `false` when Windows doesn't allow it
+/// (no Developer Mode, not an administrator): the test then has nothing to do.
+fn link(target: &str, at: &Path, dir: bool) -> bool {
+    #[cfg(unix)]
+    {
+        let _ = dir;
+        std::os::unix::fs::symlink(target, at).unwrap();
+        true
+    }
+    #[cfg(windows)]
+    {
+        let t = target.replace('/', "\\");
+        let r = if dir { std::os::windows::fs::symlink_dir(t, at) } else { std::os::windows::fs::symlink_file(t, at) };
+        match r {
+            Ok(()) => true,
+            Err(e) if e.raw_os_error() == Some(1314) => {
+                eprintln!("skipped: this Windows doesn't let programs make links");
+                false
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+}
+
+fn target_of(p: &Path) -> String {
+    assert!(fs::symlink_metadata(p).unwrap().file_type().is_symlink(), "{} is not a link", p.display());
+    fs::read_link(p).unwrap().to_string_lossy().replace('\\', "/")
+}
+
+/// Relative, folder, nowhere and outside links in `e.src`, with `outside` a
+/// folder beside it holding `secret.txt`. `false`: links can't be made here.
+fn with_links(e: &Env) -> bool {
+    let outside = e.src.parent().unwrap().join("outside");
+    write(&outside, "secret.txt", b"not part of the backup");
+    let outside_file = outside.join("secret.txt").to_string_lossy().replace('\\', "/");
+    link("a.txt", &e.src.join("docs/to-a"), false)
+        && link("../x/y", &e.src.join("docs/to-y"), true)
+        && link("nowhere/at/all", &e.src.join("docs/dangling"), false)
+        && link(&outside_file, &e.src.join("docs/outside"), false)
+}
+
 #[test]
-fn symlinks_are_reported_not_followed() {
+fn links_are_backed_up_and_restored_as_links() {
     let e = env();
-    std::os::unix::fs::symlink("/etc/passwd", e.src.join("link")).unwrap();
+    if !with_links(&e) {
+        return;
+    }
     let (_, h, s) = backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
-    assert_eq!(s.skipped, 1);
-    assert!(h.skipped[0].starts_with("link: symlinks"));
-    assert!(!listing(&e, &h).contains_key("link"));
+    assert_eq!((s.links, s.skipped, s.files), (4, 0, 106), "{:?}", h.skipped);
+    let l = listing(&e, &h);
+    let to_y = l["docs/to-y"].link.clone().unwrap();
+    assert_eq!((to_y.target.as_str(), to_y.dir), ("../x/y", true));
+    assert!(!l["docs/dangling"].link.as_ref().unwrap().dir);
+    // Nothing of the link's own metadata, no content.
+    let d = &l["docs/to-a"];
+    assert_eq!((d.size, d.hash.as_str(), d.extents.len(), d.mode, d.attrs, d.ino), (0, "", 0, None, None, None));
+
+    let rs = restore(&e.repo, &e.key, &h, &e.out, None).unwrap();
+    assert!(rs.failed.is_empty(), "{:?}", rs.failed);
+    assert_eq!((rs.links, rs.files, rs.verified), (4, 106, 106));
+    for name in ["to-a", "to-y", "dangling", "outside"] {
+        assert_eq!(target_of(&e.out.join("docs").join(name)), target_of(&e.src.join("docs").join(name)), "{name}");
+    }
+    assert_eq!(fs::read(e.out.join("docs/to-a")).unwrap(), fs::read(e.src.join("docs/a.txt")).unwrap(), "followed after restore");
+    #[cfg(unix)]
+    assert_eq!(
+        fs::symlink_metadata(e.out.join("docs/to-a")).unwrap().modified().unwrap(),
+        fs::symlink_metadata(e.src.join("docs/to-a")).unwrap().modified().unwrap(),
+        "the link's own time"
+    );
+}
+
+#[test]
+fn restoring_a_link_never_touches_what_it_points_at() {
+    let e = env();
+    if !with_links(&e) {
+        return;
+    }
+    let secret = e.src.parent().unwrap().join("outside/secret.txt");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    touch(&secret, 1_000_000_000);
+    let (_, h, _) = backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
+    let before = fs::metadata(&secret).unwrap();
+    let rs = restore(&e.repo, &e.key, &h, &e.out, None).unwrap();
+    assert!(rs.failed.is_empty(), "{:?}", rs.failed);
+    let after = fs::metadata(&secret).unwrap();
+    assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+    assert_eq!(after.permissions(), before.permissions());
+    assert_eq!(fs::read(&secret).unwrap(), b"not part of the backup");
+}
+
+#[test]
+fn unchanged_links_reuse_their_folder_and_a_changed_one_is_stored_again() {
+    let e = env();
+    if !with_links(&e) {
+        return;
+    }
+    let (_, h1, _) = backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
+    let (_, _, s) = backup(&e.repo, &e.key, &e.src, &opts(), t0() + 60).unwrap();
+    assert!(!s.new_snapshot, "nothing changed");
+    fs::remove_file(e.src.join("docs/to-a")).unwrap();
+    link("notes.md", &e.src.join("docs/to-a"), false);
+    let (_, h2, s) = backup(&e.repo, &e.key, &e.src, &opts(), t0() + 120).unwrap();
+    assert!(s.new_snapshot);
+    assert_eq!(listing(&e, &h2)["docs/to-a"].link.as_ref().unwrap().target, "notes.md");
+    assert_eq!(listing(&e, &h1)["docs/to-a"].link.as_ref().unwrap().target, "a.txt");
+}
+
+#[test]
+fn a_link_and_a_file_in_its_place_are_never_taken_for_each_other() {
+    let e = env();
+    if !link("a.txt", &e.src.join("docs/swap"), false) {
+        return;
+    }
+    let (_, h1, _) = backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
+    // An empty file where the link was, with the link's time: size 0 and the
+    // same modified time, yet not the link.
+    let t = fs::symlink_metadata(e.src.join("docs/swap")).unwrap().modified().unwrap();
+    fs::remove_file(e.src.join("docs/swap")).unwrap();
+    File::create(e.src.join("docs/swap")).unwrap().set_modified(t).unwrap();
+    let (_, h2, _) = backup(&e.repo, &e.key, &e.src, &opts(), t0() + 60).unwrap();
+    let f = &listing(&e, &h2)["docs/swap"];
+    assert!(f.link.is_none());
+    assert_eq!(f.hash, blake3::hash(b"").to_hex().as_str());
+    // And back: a link where the file was.
+    fs::remove_file(e.src.join("docs/swap")).unwrap();
+    link("a.txt", &e.src.join("docs/swap"), false);
+    let (_, h3, _) = backup(&e.repo, &e.key, &e.src, &opts(), t0() + 120).unwrap();
+    assert_eq!(listing(&e, &h3)["docs/swap"].link, listing(&e, &h1)["docs/swap"].link);
+}
+
+#[test]
+fn unchanged_links_are_no_pending_change() {
+    use sparepact_backup::hold::pending;
+    let e = env();
+    if !with_links(&e) {
+        return;
+    }
+    backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
+    let p = pending(&e.repo, &e.key, &e.src, &opts()).unwrap();
+    assert!(p.is_empty(), "{p:?}");
+    fs::remove_file(e.src.join("docs/to-a")).unwrap();
+    link("notes.md", &e.src.join("docs/to-a"), false);
+    let p = pending(&e.repo, &e.key, &e.src, &opts()).unwrap();
+    assert_eq!((p.files, p.bytes, p.removed), (1, 0, 0), "{p:?}");
+}
+
+#[test]
+fn links_already_in_the_restore_folder_are_left_and_names_they_meet_kept() {
+    let e = env();
+    if !with_links(&e) {
+        return;
+    }
+    let (_, h, _) = backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
+    // A file of mine where a link of the backup goes, and a link of mine
+    // pointing outside where a folder of the backup goes.
+    write(&e.out, "docs/to-a", b"mine");
+    let elsewhere = e.out.parent().unwrap().join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    link(&elsewhere.to_string_lossy().replace('\\', "/"), &e.out.join("x"), true);
+    let s = scan(&e.repo, &e.key, &h, &e.out, None).unwrap();
+    assert!(s.conflicts.is_empty(), "no question about a link: {:?}", s.conflicts);
+    let rs = restore(&e.repo, &e.key, &h, &e.out, None).unwrap();
+    assert!(rs.failed.is_empty(), "{:?}", rs.failed);
+    assert_eq!(fs::read(e.out.join("docs/to-a")).unwrap(), b"mine");
+    assert_eq!(target_of(&e.out.join("docs/to-a (2)")), "a.txt");
+    assert_eq!(fs::read(e.out.join("x (2)/y/z/deep.txt")).unwrap(), b"deep");
+    assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0, "nothing written through my link");
+    // Again: every link is there already. (The folder meeting my link is
+    // numbered again, `x (3)`, as a folder meeting a file always has been.)
+    let again = restore(&e.repo, &e.key, &h, &e.out, None).unwrap();
+    assert!(again.failed.is_empty(), "{:?}", again.failed);
+    assert!(again.renamed.iter().all(|r| r.contains("/x:")), "{:?}", again.renamed);
+    assert_eq!(again.links, 4);
+    assert!(!e.out.join("docs/to-a (3)").exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn junctions_are_reported_not_followed() {
+    let e = env();
+    let st = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(e.src.join("junction"))
+        .arg(e.src.join("x"))
+        .output()
+        .unwrap();
+    assert!(st.status.success(), "{st:?}");
+    let (_, h, s) = backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
+    assert_eq!((s.links, s.skipped), (0, 1));
+    assert!(h.skipped[0].starts_with("junction: a junction"), "{:?}", h.skipped);
+    assert!(!listing(&e, &h).contains_key("junction"));
 }
 
 #[test]
@@ -928,7 +1117,7 @@ fn set_dir_time(dir: &Path, secs: u64) {
 
 // Conflicts: found first, then answered (restore-every-os.md, decision 2).
 
-use sparepact_backup::{Keep, NOTES_NAME, restore_choosing, scan};
+use sparepact_backup::{Keep, NOTES_NAME, restore_choosing};
 
 #[test]
 fn conflicts_are_found_before_anything_is_written() {

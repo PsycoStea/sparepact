@@ -71,6 +71,16 @@ pub const CHUNK_MIN_FILE: u64 = 1024 * 1024;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Chunk(pub u64, pub String);
 
+/// Where a symbolic link points: its target as the OS gave it, never
+/// followed, with `/` between parts (Windows takes either), and whether it
+/// points at a folder (Windows makes file and folder links differently).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Link {
+    pub target: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dir: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Entry {
     pub name: String,
@@ -111,6 +121,11 @@ pub struct Entry {
     /// entry: the file's next change is then uploaded whole.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub chunks: Vec<Chunk>,
+    /// A symbolic link, stored as a file of size 0 with no content so older
+    /// agents can still read the folder (research/symlinks.md): they ignore
+    /// the field and restore an empty file, listed as not verified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<Link>,
     /// Folders: their node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subtree: Option<NodeRef>,
@@ -275,4 +290,38 @@ pub fn walk(reader: &mut TreeReader, root: &NodeRef, f: &mut dyn FnMut(&str, &En
         Ok(())
     }
     go(reader, root, "", f)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_link_reads_as_an_empty_file_to_older_agents() {
+        let e = Entry {
+            name: "python".into(),
+            kind: Kind::File,
+            mtime_secs: 1,
+            mtime_nanos: 0,
+            mode: None,
+            attrs: None,
+            ino: None,
+            ctime_ns: None,
+            size: 0,
+            hash: String::new(),
+            extents: Vec::new(),
+            chunks: Vec::new(),
+            link: Some(Link { target: "/usr/bin/python3".into(), dir: false }),
+            subtree: None,
+        };
+        let json = serde_json::to_string(&e).unwrap();
+        assert_eq!(
+            json,
+            r#"{"name":"python","kind":"file","mtime_secs":1,"mtime_nanos":0,"link":{"target":"/usr/bin/python3"}}"#
+        );
+        assert_eq!(serde_json::from_str::<Entry>(&json).unwrap(), e);
+        // An entry from before links: none.
+        let old: Entry = serde_json::from_str(r#"{"name":"a","kind":"file","mtime_secs":1,"mtime_nanos":0}"#).unwrap();
+        assert!(old.link.is_none());
+    }
 }

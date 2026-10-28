@@ -25,7 +25,7 @@ use anyhow::{Context, Result, bail};
 use sparepact_core::{EncodeOptions, MasterKey, keys::random_bytes, suite::DEFAULT_BLOCK_LEN};
 
 use crate::{
-    fsmeta::{attrs, dir_ids, ino_ctime, mode, mtime, online_only},
+    fsmeta::{LinkOf, attrs, dir_ids, ino_ctime, link_of, mode, mtime, online_only},
     repo::SnapshotIndex,
     repo::{Repo, SnapshotRef, source_tag},
     store::{BlockKind, BlockSink, BlockStore},
@@ -188,6 +188,8 @@ pub struct BackupStats {
     pub excluded: u64,
     /// Partial snapshots saved during this run.
     pub checkpoints: usize,
+    /// Symbolic links kept as links (research/symlinks.md); not in `files`.
+    pub links: u64,
 }
 
 /// Backs up `source` into `repo` as a new snapshot. `now` is Unix seconds.
@@ -426,6 +428,7 @@ impl Walker<'_> {
                 hash: String::new(),
                 extents: Vec::new(),
                 chunks: Vec::new(),
+                link: None,
                 subtree: None,
             };
             let prev = previous.get(name).copied();
@@ -518,7 +521,19 @@ impl Walker<'_> {
                     Err(e) => self.skipped.push(format!("{child_rel}: {e:#}")),
                 }
             } else if ft.is_symlink() {
-                self.skipped.push(format!("{child_rel}: symlinks are not backed up yet"));
+                // The link itself, never what it points at. Its own
+                // permissions, attributes and IDs aren't kept: restoring them
+                // would go through the link to its target.
+                match link_of(&path, &meta) {
+                    Ok(LinkOf::Link(link)) => {
+                        self.stats.links += 1;
+                        self.push(Entry { mode: None, attrs: None, ino: None, ctime_ns: None, link: Some(link), ..base });
+                    }
+                    Ok(LinkOf::Junction) => {
+                        self.skipped.push(format!("{child_rel}: a junction (a Windows folder link); junctions are not backed up"))
+                    }
+                    Err(e) => self.skipped.push(format!("{child_rel}: a link: {e}")),
+                }
             } else {
                 self.skipped.push(format!("{child_rel}: not a regular file"));
             }
@@ -608,7 +623,7 @@ impl Walker<'_> {
         // Only a file that changed is chunked (decided 2026-10-28): files that
         // never change (photos, videos) keep a plain entry and cost their
         // folder's index nothing more.
-        let chunked = size >= CHUNK_MIN_FILE && prev.is_some_and(|p| p.kind == Kind::File);
+        let chunked = size >= CHUNK_MIN_FILE && prev.is_some_and(|p| p.kind == Kind::File && p.link.is_none());
         let plan = if chunked { prev.and_then(ReusePlan::of) } else { None };
         // With a previous chunk list, a first pass decides whether reuse is
         // worth it, and gives the hash for the dedup check too.
@@ -678,7 +693,7 @@ pub(crate) enum Same {
 /// inode and change time (made before they were recorded, or on Windows)
 /// keeps the old rule: size and modified time.
 pub(crate) fn same_file(prev: &Entry, cur: &Entry, size: u64) -> Same {
-    if prev.kind != Kind::File || prev.size != size || (prev.mtime_secs, prev.mtime_nanos) != (cur.mtime_secs, cur.mtime_nanos) {
+    if prev.kind != Kind::File || prev.link.is_some() || prev.size != size || (prev.mtime_secs, prev.mtime_nanos) != (cur.mtime_secs, cur.mtime_nanos) {
         return Same::Changed;
     }
     if prev.ino.is_none() && prev.ctime_ns.is_none() {
@@ -1183,6 +1198,7 @@ mod tests {
             hash: String::new(),
             extents: Vec::new(),
             chunks: Vec::new(),
+            link: None,
             subtree: None,
         }
     }
