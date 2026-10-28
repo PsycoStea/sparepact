@@ -629,7 +629,10 @@ impl Restorer<'_> {
                         "; nothing inside it was restored"
                     } else if e.link.is_some() && cfg!(windows) && err.raw_os_error() == Some(1314) {
                         // ERROR_PRIVILEGE_NOT_HELD
-                        " (Windows only lets programs make links with Developer Mode on, or run as an administrator)"
+                        // The service's agent never holds the right (its token
+                        // is filtered like a normal sign-in's), so for app
+                        // restores Developer Mode is the only way.
+                        " (Windows makes links only with Developer Mode on: Settings, System, For developers; or from a window run as administrator)"
                     } else {
                         ""
                     };
