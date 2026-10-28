@@ -618,6 +618,18 @@ impl Restorer<'_> {
             return Some(dir.join(&placed.name));
         }
         if let Err(err) = make(&dir.join(&placed.name), e, placed.merge) {
+            // Windows without Developer Mode makes no links for a program that
+            // isn't elevated, and the service's agent never is (its token is
+            // filtered like a normal sign-in's): a warning, not a failed
+            // restore (decided 2026-10-28). Another name wouldn't help.
+            if e.link.is_some() && cfg!(windows) && err.raw_os_error() == Some(1314) {
+                // ERROR_PRIVILEGE_NOT_HELD
+                self.stats.warnings.push(format!(
+                    "{}: symbolic link not restored: Windows makes links only with Developer Mode on (Settings, System, For developers), or from a window run as administrator",
+                    shown(dir, &e.name)
+                ));
+                return None;
+            }
             // A name this OS allows can still be one the disk refuses (exFAT
             // or NTFS on Linux and macOS, a network share), and a disk can
             // fold names the probe didn't see folded: one more try.
@@ -625,17 +637,7 @@ impl Restorer<'_> {
             match retry.filter(|p| make(&dir.join(&p.name), e, p.merge).is_ok()) {
                 Some(p) => placed = p,
                 None => {
-                    let inside = if is_dir {
-                        "; nothing inside it was restored"
-                    } else if e.link.is_some() && cfg!(windows) && err.raw_os_error() == Some(1314) {
-                        // ERROR_PRIVILEGE_NOT_HELD
-                        // The service's agent never holds the right (its token
-                        // is filtered like a normal sign-in's), so for app
-                        // restores Developer Mode is the only way.
-                        " (Windows makes links only with Developer Mode on: Settings, System, For developers; or from a window run as administrator)"
-                    } else {
-                        ""
-                    };
+                    let inside = if is_dir { "; nothing inside it was restored" } else { "" };
                     self.stats.failed.push(format!("{}: {what} not restored: {err}{inside}", shown(dir, &e.name)));
                     return None;
                 }
