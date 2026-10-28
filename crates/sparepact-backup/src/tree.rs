@@ -241,8 +241,15 @@ impl<'s> TreeReader<'s> {
     /// Keeps up to `blocks` tree blocks decoded (4 by default), for walks
     /// that visit many snapshots of a folder.
     pub fn with_cache(mut self, blocks: usize) -> Self {
-        self.cache_blocks = blocks.max(1);
+        self.set_cache(blocks);
         self
+    }
+
+    /// As [`Self::with_cache`], for a reader in use (a backup reading its
+    /// older snapshots).
+    pub fn set_cache(&mut self, blocks: usize) {
+        self.cache_blocks = blocks.max(1);
+        self.cache.truncate(self.cache_blocks);
     }
 
     pub fn read<T: DeserializeOwned>(&mut self, r: &NodeRef) -> Result<T> {

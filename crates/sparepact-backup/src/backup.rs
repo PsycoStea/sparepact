@@ -384,6 +384,11 @@ struct History {
 /// included. After the snapshot is saved, its own tree keeps the blocks.
 pub const PIN_SECS: i64 = 48 * 3600;
 
+/// Tree blocks a backup keeps decoded: as [`TreeReader::new`], and more
+/// while it reads older snapshots (at most 4 MB each).
+const TREE_CACHE: usize = 4;
+const HISTORY_TREE_CACHE: usize = 16;
+
 struct Frame {
     /// The folder's own entry in its parent (`None` for the root).
     meta: Option<Entry>,
@@ -679,6 +684,9 @@ impl Walker<'_> {
             }
         }
         self.index.history_from = Some(self.index.parent_nodes.len() as u32);
+        // Each older snapshot adds its own tree blocks: keep more decoded
+        // while reading them (measured: research/dedup-leftovers.md).
+        self.reader.set_cache(HISTORY_TREE_CACHE);
         for r in std::mem::take(&mut h.earlier) {
             let me = self.opts.device.as_deref();
             let root = match self.reader.read::<SnapshotHeader>(&r.header) {
@@ -695,6 +703,7 @@ impl Walker<'_> {
                 self.stats.warnings.push(format!("earlier snapshot {}'s file list unreadable ({e:#}); not using it", r.id));
             }
         }
+        self.reader.set_cache(TREE_CACHE);
     }
 
     /// Pins the blocks of content found only in an older snapshot. `false`
