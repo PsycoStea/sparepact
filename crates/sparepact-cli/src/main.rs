@@ -144,6 +144,9 @@ fn main() -> Result<()> {
                 s.dirs_reused,
                 s.tree_bytes_written as f64 / 1e3
             );
+            if s.reused_files > 0 {
+                println!("  {} changed file(s) kept {:.1} MB of their previous version, not uploaded again", s.reused_files, mb(s.reused_bytes));
+            }
             if s.no_file_ids > 0 {
                 println!("  {} folder(s) without file IDs: their files compared by size and modified time only", s.no_file_ids);
             }
