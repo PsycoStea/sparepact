@@ -688,6 +688,39 @@ pub struct SnapshotList {
     pub snapshots: Vec<SnapshotRecord>,
 }
 
+/// Most blocks one [`PinRequest`] may name, and the longest pin.
+pub const MAX_PIN_IDS: usize = 1000;
+pub const MAX_PIN_SECS: i64 = 7 * 86_400;
+
+/// `POST /v0/blocks/pin` (docs/research/dedup-leftovers.md): a backup about
+/// to reuse content that only an older snapshot reaches pins those blocks,
+/// so no prune (on any device of the account) deletes them before its own
+/// snapshot is saved. Pinning and deleting take the same row lock: a block
+/// is either pinned or reported missing, never deleted after the answer.
+/// Older coordinators answer 404 or 405: nothing is pinned, and the backup
+/// reuses only what latest snapshots reach, as before.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PinRequest {
+    pub block_ids: Vec<String>,
+    pub secs: i64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PinResponse {
+    /// The account's blocks, pinned until at least now + `secs`.
+    pub pinned: Vec<String>,
+    /// Not (or no longer) stored for the account.
+    pub missing: Vec<String>,
+}
+
+/// `DELETE /v0/blocks/{id}` on a pinned block: 200 with this body and
+/// nothing deleted (204 and no body when deleted). Older agents see a
+/// success either way, so their prune carries on.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeleteKept {
+    pub kept: String,
+}
+
 /// Most blocks, and most snapshots, one [`ClaimRequest`] may carry.
 pub const MAX_CLAIM_ITEMS: usize = 100;
 
