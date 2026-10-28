@@ -716,7 +716,8 @@ fn links_already_in_the_restore_folder_are_left_and_names_they_meet_kept() {
     // numbered again, `x (3)`, as a folder meeting a file always has been.)
     let again = restore(&e.repo, &e.key, &h, &e.out, None).unwrap();
     assert!(again.failed.is_empty(), "{:?}", again.failed);
-    assert!(again.renamed.iter().all(|r| r.contains("/x:")), "{:?}", again.renamed);
+    let x = format!("{}x:", std::path::MAIN_SEPARATOR);
+    assert!(again.renamed.iter().all(|r| r.contains(&x)), "{:?}", again.renamed);
     assert_eq!(again.links, 4);
     assert!(!e.out.join("docs/to-a (3)").exists());
 }
