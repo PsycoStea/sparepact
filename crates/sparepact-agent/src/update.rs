@@ -700,7 +700,13 @@ impl Drop for JobGuard {
 /// The backup lock, if nothing is running that an update would cut off (no
 /// app job, no backup or prune here or in another process).
 fn idle_lock(dir: &Path) -> Option<crate::state::Lock> {
-    if APP_JOBS.load(Ordering::SeqCst) > 0 {
+    idle_lock_with(APP_JOBS.load(Ordering::SeqCst), dir)
+}
+
+/// [`idle_lock`] given how many app jobs run (a count of its own in tests:
+/// the app's tests start real jobs at the same time).
+fn idle_lock_with(app_jobs: usize, dir: &Path) -> Option<crate::state::Lock> {
+    if app_jobs > 0 {
         return None;
     }
     crate::state::State::load(dir).ok()?.lock("update").ok()
@@ -1287,14 +1293,17 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let dir = d.path().join("dev");
         let st = crate::state::State::create(&dir, crate::state::tests::cfg(), &sparepact_protocol::auth::DeviceKey::generate(), None).unwrap();
-        assert!(idle_lock(&dir).is_some());
+        assert!(idle_lock_with(0, &dir).is_some());
+        assert!(idle_lock_with(1, &dir).is_none(), "an app job is running");
+        // A job counts while its guard lives (other tests' jobs may count too).
         let job = JobGuard::new();
-        assert!(idle_lock(&dir).is_none(), "an app job is running");
+        assert!(APP_JOBS.load(Ordering::SeqCst) >= 1);
+        assert!(idle_lock(&dir).is_none());
         drop(job);
         let backup = st.lock("backup").unwrap();
-        assert!(idle_lock(&dir).is_none(), "a backup holds the lock");
+        assert!(idle_lock_with(0, &dir).is_none(), "a backup holds the lock");
         drop(backup);
-        let held = idle_lock(&dir).unwrap();
+        let held = idle_lock_with(0, &dir).unwrap();
         assert!(st.lock("backup").is_err(), "no backup starts during the swap");
         drop(held);
     }

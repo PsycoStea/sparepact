@@ -118,6 +118,10 @@ impl State {
         let config = serde_json::from_slice(
             &fs::read(&path).with_context(|| format!("no Sparepact device in {} (run init or join)", dir.display()))?,
         )?;
+        // The relay list is one per process (the agent has one state folder).
+        // Unit tests load many folders at once, and only the relays tests set
+        // it, taking turns.
+        #[cfg(not(test))]
         crate::relays::load(dir);
         Ok(Self { dir: dir.to_path_buf(), config })
     }
