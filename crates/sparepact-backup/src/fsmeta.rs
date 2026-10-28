@@ -181,8 +181,9 @@ pub(crate) enum LinkOf {
 }
 
 /// Reads the link at `path` without following it. `meta` is its own
-/// metadata. A target that isn't UTF-8 is an error, like such a name.
-pub(crate) fn link_of(path: &Path, meta: &Metadata) -> std::io::Result<LinkOf> {
+/// metadata; `depth` is how many folders down the backed-up folder its own
+/// folder is. A target that isn't UTF-8 is an error, like such a name.
+pub(crate) fn link_of(path: &Path, meta: &Metadata, depth: usize) -> std::io::Result<LinkOf> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -191,6 +192,7 @@ pub(crate) fn link_of(path: &Path, meta: &Metadata) -> std::io::Result<LinkOf> {
             IO_REPARSE_TAG_MOUNT_POINT => return Ok(LinkOf::Junction),
             tag => return Err(std::io::Error::other(format!("a Windows link of another kind (reparse tag {tag:#x})"))),
         }
+        let _ = depth;
         let target = std::fs::read_link(path)?;
         let target = target.to_str().ok_or_else(not_utf8)?;
         Ok(LinkOf::Link(Link { target: stored_target(target), dir: meta.file_attributes() & 0x10 != 0 }))
@@ -200,9 +202,42 @@ pub(crate) fn link_of(path: &Path, meta: &Metadata) -> std::io::Result<LinkOf> {
         let _ = meta;
         let target = std::fs::read_link(path)?;
         let target = target.to_str().ok_or_else(not_utf8)?.to_string();
-        // Where it points now; a link pointing nowhere is a file link.
-        Ok(LinkOf::Link(Link { target, dir: std::fs::metadata(path).is_ok_and(|m| m.is_dir()) }))
+        let dir = path.parent().is_some_and(|from| folder_inside(from, Path::new(&target), depth));
+        Ok(LinkOf::Link(Link { dir, target }))
     }
+}
+
+/// Whether the relative `target`, from the folder `from` (`depth` folders
+/// down the backed-up folder), is a folder inside the backed-up folder,
+/// found without following anything: one `lstat` per step, never past
+/// another link, never out of the folder the backup reads anyway. Absolute
+/// targets and the rest are "not a folder": stat-ing them could hang on a
+/// dead network mount. Only Windows uses the answer, to make a folder link.
+#[cfg_attr(windows, allow(dead_code))]
+fn folder_inside(from: &Path, target: &Path, depth: usize) -> bool {
+    use std::path::Component;
+    let (mut cur, mut level) = (from.to_path_buf(), depth);
+    if target.as_os_str().is_empty() {
+        return false;
+    }
+    for c in target.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir if level > 0 => {
+                cur.pop();
+                level -= 1;
+            }
+            Component::Normal(n) => {
+                cur.push(n);
+                if !std::fs::symlink_metadata(&cur).is_ok_and(|m| m.is_dir()) {
+                    return false;
+                }
+                level += 1;
+            }
+            _ => return false,
+        }
+    }
+    true
 }
 
 fn not_utf8() -> std::io::Error {
@@ -300,6 +335,27 @@ pub(crate) fn mac_dataless(flags: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_link_is_a_folder_link_only_when_its_folder_is_inside_and_reached_without_links() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        std::fs::write(root.join("a/f"), b"").unwrap();
+        let inside = |from: &str, target: &str, depth| folder_inside(&root.join(from), Path::new(target), depth);
+        assert!(inside("a", "b", 1));
+        assert!(inside("a/b", "../../a", 2));
+        assert!(inside("a", ".", 1));
+        assert!(!inside("a", "f", 1), "a file");
+        assert!(!inside("a", "missing", 1));
+        assert!(!inside("a", "../..", 1), "leaves the backed-up folder");
+        assert!(!inside("a", "/tmp", 1), "absolute: never looked at");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("b", root.join("a/via")).unwrap();
+            assert!(!inside("a", "via", 1), "through another link");
+        }
+    }
 
     #[test]
     fn windows_targets_are_stored_with_slashes() {

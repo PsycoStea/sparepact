@@ -524,7 +524,7 @@ impl Walker<'_> {
                 // The link itself, never what it points at. Its own
                 // permissions, attributes and IDs aren't kept: restoring them
                 // would go through the link to its target.
-                match link_of(&path, &meta) {
+                match link_of(&path, &meta, rel.split('/').filter(|p| !p.is_empty()).count()) {
                     Ok(LinkOf::Link(link)) => {
                         self.stats.links += 1;
                         self.push(Entry { mode: None, attrs: None, ino: None, ctime_ns: None, link: Some(link), ..base });

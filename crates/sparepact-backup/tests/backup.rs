@@ -610,6 +610,13 @@ fn links_are_backed_up_and_restored_as_links() {
         fs::symlink_metadata(e.src.join("docs/to-a")).unwrap().modified().unwrap(),
         "the link's own time"
     );
+
+    // One link alone, as the app's "restore this" does.
+    let one = e.out.parent().unwrap().join("one");
+    let rs = restore(&e.repo, &e.key, &h, &one, Some("docs/to-y")).unwrap();
+    assert!(rs.failed.is_empty(), "{:?}", rs.failed);
+    assert_eq!((rs.links, rs.files), (1, 0));
+    assert_eq!(target_of(&one.join("docs/to-y")), "../x/y");
 }
 
 #[test]
