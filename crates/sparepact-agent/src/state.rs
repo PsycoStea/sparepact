@@ -210,21 +210,22 @@ impl State {
 pub fn service_lock(dir: &Path, wait: std::time::Duration) -> Result<Lock> {
     fs::create_dir_all(dir)?;
     let path = dir.join("service.lock");
-    let mut f = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path)?;
+    // The holder's process ID goes in a file of its own: Windows won't let
+    // another process read a locked file.
+    let pid = dir.join("service.pid");
+    let f = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path)?;
     let until = std::time::Instant::now() + wait;
     loop {
         match fs4::FileExt::try_lock(&f) {
             Ok(()) => {
-                f.set_len(0)?;
-                writeln!(f, "{}", std::process::id())?;
+                fs::write(&pid, format!("{}\n", std::process::id()))?;
                 return Ok(Lock { _file: f });
             }
             Err(fs4::TryLockError::WouldBlock) if std::time::Instant::now() < until => {
                 std::thread::sleep(std::time::Duration::from_millis(500));
             }
             Err(fs4::TryLockError::WouldBlock) => {
-                // Windows won't let another process read a locked file.
-                let holder = fs::read_to_string(&path).unwrap_or_default();
+                let holder = fs::read_to_string(&pid).unwrap_or_default();
                 let holder = match holder.trim() {
                     "" => String::new(),
                     pid => format!(" (process {pid})"),

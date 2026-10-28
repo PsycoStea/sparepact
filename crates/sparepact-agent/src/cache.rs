@@ -61,7 +61,9 @@ impl BlockCache {
             }
             let dest = self.entry(block_id);
             let _ = fs::remove_dir_all(&dest);
-            fs::rename(&tmp, dest)
+            fs::rename(&tmp, &dest)?;
+            touch(&dest);
+            Ok(())
         })();
         if ok.is_err() {
             let _ = fs::remove_dir_all(&tmp);
@@ -82,7 +84,10 @@ impl BlockCache {
             .filter(|e| e.file_name().to_str().is_some_and(|n| !n.starts_with('.')))
             .map(|e| {
                 let path = e.path();
-                let used = e.metadata().and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
+                let used = fs::metadata(path.join(USED))
+                    .or_else(|_| e.metadata())
+                    .and_then(|m| m.modified())
+                    .unwrap_or(SystemTime::UNIX_EPOCH);
                 (used, dir_size(&path), path)
             })
             .collect();
@@ -116,9 +121,14 @@ fn dir_size(dir: &Path) -> u64 {
         .unwrap_or(0)
 }
 
+/// A cache entry's marker file: its modified time is when the entry was
+/// last used. (A folder's own time can't be set on Windows through a plain
+/// open, so the marker works the same everywhere.)
+const USED: &str = ".used";
+
 /// Marks a cache entry as just used.
 fn touch(dir: &Path) {
-    if let Ok(f) = fs::File::open(dir) {
+    if let Ok(f) = fs::OpenOptions::new().write(true).create(true).truncate(false).open(dir.join(USED)) {
         let _ = f.set_modified(SystemTime::now());
     }
 }
