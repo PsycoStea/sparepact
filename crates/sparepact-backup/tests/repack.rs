@@ -573,3 +573,72 @@ fn a_swap_that_fails_stops_the_run_and_keeps_what_is_used() {
     e.restore_all(&repo, &out);
     assert_eq!(files(&out.join(&snaps[1].id)), files(&e.src));
 }
+
+/// A chunked file whose changed version keeps slices of the old one
+/// (research/content-defined-chunking.md). Once the old snapshot is pruned,
+/// blocks holding a few live slices are repacked (the big-file limit is
+/// lifted here so they're candidates at all), and every version still
+/// restores exactly.
+#[test]
+fn slices_of_a_chunked_file_are_repacked_and_everything_restores() {
+    let e = env();
+    let repo = e.repo();
+    let t = t0();
+    let v1 = random(8 * 1024 * 1024, 99);
+    fs::write(e.src.join("big.bin"), &v1).unwrap();
+    backup(&repo, &e.key, &e.src, &opts(Some(DEV)), t).unwrap();
+
+    // Two small overwrites: each kills the chunk around it (about 1 MiB of
+    // 8), leaving the 64 KiB blocks at those chunks' edges partly used.
+    let mut v2 = v1.clone();
+    for at in [2_000_000, 6_000_000] {
+        v2[at..at + 20_000].copy_from_slice(&random(20_000, at as u64));
+    }
+    fs::write(e.src.join("big.bin"), &v2).unwrap();
+    delete_most(&e.src);
+    let (r2, _, s2) = backup(&repo, &e.key, &e.src, &opts(Some(DEV)), t + DAY).unwrap();
+    assert_eq!(s2.reused_files, 1, "{s2:?}");
+    assert!(s2.reused_bytes > 3 * 1024 * 1024, "{s2:?}");
+    prune(&repo, &e.key, 14 * DAY, t + 16 * DAY).unwrap();
+
+    let extents_of = |r: &SnapshotRef| {
+        let h = repo.load_header(&e.key, r).unwrap();
+        let mut out = Vec::new();
+        walk(&mut TreeReader::new(repo.store(), &e.key), &h.root, &mut |p, en| {
+            if p == "big.bin" {
+                out = en.extents.clone();
+                assert!(!en.chunks.is_empty(), "repack keeps the chunk list");
+            }
+        })
+        .unwrap();
+        out
+    };
+    let before = extents_of(&r2);
+    let o = RepackOptions { max_mixed_file: u64::MAX, ..repack_opts(&e.key, &e.src) };
+    let mut repacked = 0;
+    for day in 16..22 {
+        let s = repack(&repo, &e.key, &o, t + day * DAY).unwrap();
+        assert!(s.warnings.is_empty(), "{s:?}");
+        repacked += s.blocks_repacked;
+    }
+    let after_ref = repo.snapshots().unwrap().into_iter().find(|r| r.id == r2.id).unwrap();
+    let after = extents_of(&after_ref);
+    assert!(repacked >= 1, "nothing repacked");
+    assert_ne!(before, after, "slices of the chunked file moved");
+
+    let out = e.tmp.path().join("out");
+    e.restore_all(&repo, &out);
+    assert_eq!(fs::read(out.join(&r2.id).join("big.bin")).unwrap(), v2);
+    assert_eq!(files(&out.join(&r2.id)), files(&e.src));
+
+    // The next change still reuses parts, now from the repacked blocks.
+    let mut v3 = v2.clone();
+    v3[4_000_000..4_010_000].copy_from_slice(&random(10_000, 3));
+    fs::write(e.src.join("big.bin"), &v3).unwrap();
+    let (r3, _, s3) = backup(&repo, &e.key, &e.src, &opts(Some(DEV)), t + 23 * DAY).unwrap();
+    assert_eq!(s3.reused_files, 1, "{s3:?}");
+    let h3 = repo.load_header(&e.key, &r3).unwrap();
+    let rs = restore(&repo, &e.key, &h3, &out.join("v3"), Some("big.bin")).unwrap();
+    assert!(rs.failed.is_empty(), "{:?}", rs.failed);
+    assert_eq!(fs::read(out.join("v3/big.bin")).unwrap(), v3);
+}

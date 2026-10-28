@@ -29,7 +29,7 @@ use crate::{
     repo::SnapshotIndex,
     repo::{Repo, SnapshotRef, source_tag},
     store::{BlockKind, BlockSink, BlockStore},
-    tree::{Entry, Extent, Kind, Node, NodeRef, Seek, SnapshotHeader, TREE_FORMAT, TreeReader, TreeWriter},
+    tree::{CHUNK_MIN_FILE, Chunk, Entry, Extent, Kind, Node, NodeRef, Seek, SnapshotHeader, TREE_FORMAT, TreeReader, TreeWriter},
 };
 
 #[derive(Clone, Debug)]
@@ -166,7 +166,13 @@ pub struct BackupStats {
     pub deduplicated_other_bytes: u64,
     /// Files whose bytes went into new data blocks.
     pub packed_files: u64,
+    /// Bytes that went into new data blocks.
     pub packed_bytes: u64,
+    /// Of `packed_files`: changed files that kept unchanged parts of their
+    /// previous version (research/content-defined-chunking.md), and the bytes
+    /// kept, not uploaded again.
+    pub reused_files: u64,
+    pub reused_bytes: u64,
     pub new_data_blocks: usize,
     /// Folders identical to the previous snapshot, reused without rewriting.
     pub dirs_reused: u64,
@@ -419,6 +425,7 @@ impl Walker<'_> {
                 size: 0,
                 hash: String::new(),
                 extents: Vec::new(),
+                chunks: Vec::new(),
                 subtree: None,
             };
             let prev = previous.get(name).copied();
@@ -445,7 +452,7 @@ impl Walker<'_> {
                 {
                     self.stats.unchanged += 1;
                     self.count_file(p.size);
-                    self.push(Entry { hash: p.hash.clone(), size: p.size, extents: p.extents.clone(), ..base });
+                    self.push(Entry { hash: p.hash.clone(), size: p.size, extents: p.extents.clone(), chunks: p.chunks.clone(), ..base });
                     continue;
                 }
                 // Read it again; the same content keeps the parent's bytes
@@ -459,7 +466,7 @@ impl Walker<'_> {
                         Ok(h) if h.to_hex().as_str() == p.hash => {
                             self.stats.rechecked_same += 1;
                             self.count_file(p.size);
-                            self.push(Entry { hash: p.hash.clone(), size: p.size, extents: p.extents.clone(), ..base });
+                            self.push(Entry { hash: p.hash.clone(), size: p.size, extents: p.extents.clone(), chunks: p.chunks.clone(), ..base });
                             continue;
                         }
                         Ok(_) => {}
@@ -481,6 +488,7 @@ impl Walker<'_> {
                                 hash: p.hash.clone(),
                                 size: p.size,
                                 extents: p.extents.clone(),
+                                chunks: p.chunks.clone(),
                                 ino: p.ino,
                                 ctime_ns: p.ctime_ns,
                                 ..base
@@ -499,10 +507,10 @@ impl Walker<'_> {
                     ));
                     continue;
                 }
-                match self.store_file(&path, meta.len()) {
-                    Ok((hash, size, extents)) => {
+                match self.store_file(&path, meta.len(), prev) {
+                    Ok(Stored { hash, size, extents, chunks }) => {
                         self.count_file(size);
-                        self.push(Entry { hash, size, extents, ..base });
+                        self.push(Entry { hash, size, extents, chunks, ..base });
                         self.maybe_checkpoint()?;
                     }
                     // Earlier files point into the block: the run can't go on.
@@ -588,33 +596,57 @@ impl Walker<'_> {
         self.stats.bytes += size;
     }
 
-    /// Returns (hash, size, extents) for a new or changed file, packing its
-    /// bytes unless the same content is already stored.
-    fn store_file(&mut self, path: &Path, size: u64) -> Result<(String, u64, Vec<Extent>)> {
+    /// A new or changed file: its bytes are packed unless the same content
+    /// is already stored. A file of [`CHUNK_MIN_FILE`] or more is chunked,
+    /// keeping the parts unchanged since `prev`, its previous version, when
+    /// [`worth_reusing`] says so.
+    fn store_file(&mut self, path: &Path, size: u64, prev: Option<&Entry>) -> Result<Stored> {
         if size == 0 {
-            return Ok((blake3::hash(b"").to_hex().to_string(), 0, Vec::new()));
+            return Ok(Stored { hash: blake3::hash(b"").to_hex().to_string(), size: 0, extents: Vec::new(), chunks: Vec::new() });
         }
         let min = self.opts.dedup_min_size;
         if size >= min && self.index.sizes.contains(&size) {
             let hash = hash_file(path)?;
-            if let Some((extents, other)) = self.index.lookup(&hash, size, &mut self.reader)? {
+            if let Some((extents, chunks, other)) = self.index.lookup(&hash, size, &mut self.reader)? {
                 self.stats.deduplicated += 1;
                 if other {
                     self.stats.deduplicated_other += 1;
                     self.stats.deduplicated_other_bytes += size;
                 }
-                return Ok((hash.to_hex().to_string(), size, extents));
+                return Ok(Stored { hash: hash.to_hex().to_string(), size, extents, chunks });
             }
         }
-        let (hash, read, extents) = self.data.pack_file(path)?;
+        let packed = if size >= CHUNK_MIN_FILE {
+            let reuse = match prev.and_then(ReusePlan::of) {
+                Some(plan) if worth_reusing(&plan, &chunk_file(path)?, self.opts.block_len) => Some(plan),
+                _ => None,
+            };
+            self.data.pack_chunked(path, reuse.as_ref())?
+        } else {
+            let (hash, read, extents) = self.data.pack_file(path)?;
+            Packed { hash, read, reused: 0, extents, chunks: Vec::new() }
+        };
+        let (hash, read, extents, chunks) = (packed.hash, packed.read, packed.extents, packed.chunks);
         self.stats.packed_files += 1;
-        self.stats.packed_bytes += read;
-        self.ckpt.since_bytes += read;
-        if read >= min && read > 0 {
-            self.index.add_run(hash, read, extents.clone());
+        self.stats.packed_bytes += read - packed.reused;
+        if packed.reused > 0 {
+            self.stats.reused_files += 1;
+            self.stats.reused_bytes += packed.reused;
         }
-        Ok((hash.to_hex().to_string(), read, extents))
+        self.ckpt.since_bytes += read - packed.reused;
+        if read >= min && read > 0 {
+            self.index.add_run(hash, read, extents.clone(), chunks.clone());
+        }
+        Ok(Stored { hash: hash.to_hex().to_string(), size: read, extents, chunks })
     }
+}
+
+/// What [`Walker::store_file`] recorded for a file.
+struct Stored {
+    hash: String,
+    size: u64,
+    extents: Vec<Extent>,
+    chunks: Vec<Chunk>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -685,6 +717,10 @@ pub(crate) fn walk_against<S: BlockStore, I: SnapshotIndex>(
     found
 }
 
+/// Stored content found by [`DedupIndex::lookup`]: its extents and chunks,
+/// and whether it's in another folder.
+type Found = (Vec<Extent>, Vec<Chunk>, bool);
+
 /// Content seen before, keyed by the first 16 bytes of its hash. Only files
 /// of at least `dedup_min_size` are tracked, keeping this small.
 #[derive(Default)]
@@ -707,6 +743,7 @@ struct RunSeen {
     size: u64,
     hash: blake3::Hash,
     extents: Vec<Extent>,
+    chunks: Vec<Chunk>,
 }
 
 impl DedupIndex {
@@ -743,27 +780,27 @@ impl DedupIndex {
         Ok(())
     }
 
-    fn add_run(&mut self, hash: blake3::Hash, size: u64, extents: Vec<Extent>) {
+    fn add_run(&mut self, hash: blake3::Hash, size: u64, extents: Vec<Extent>, chunks: Vec<Chunk>) {
         let mut p = [0u8; 16];
         p.copy_from_slice(&hash.as_bytes()[..16]);
         self.sizes.insert(size);
-        self.by_hash.insert(p, Seen::Run(Box::new(RunSeen { size, hash, extents })));
+        self.by_hash.insert(p, Seen::Run(Box::new(RunSeen { size, hash, extents, chunks })));
     }
 
-    /// The extents of stored content with this hash and size, and whether
-    /// they were found in another folder.
-    fn lookup(&self, hash: &blake3::Hash, size: u64, reader: &mut TreeReader) -> Result<Option<(Vec<Extent>, bool)>> {
+    /// The extents and chunks of stored content with this hash and size, and
+    /// whether they were found in another folder.
+    fn lookup(&self, hash: &blake3::Hash, size: u64, reader: &mut TreeReader) -> Result<Option<Found>> {
         let mut p = [0u8; 16];
         p.copy_from_slice(&hash.as_bytes()[..16]);
         match self.by_hash.get(&p) {
-            Some(Seen::Run(r)) if r.size == size && r.hash == *hash => Ok(Some((r.extents.clone(), false))),
+            Some(Seen::Run(r)) if r.size == size && r.hash == *hash => Ok(Some((r.extents.clone(), r.chunks.clone(), false))),
             Some(Seen::Parent { node, entry }) => {
                 let n: Node = reader.read(&self.parent_nodes[*node as usize])?;
                 let other = self.others_from.is_some_and(|f| *node >= f);
                 Ok(n.entries
                     .get(*entry as usize)
                     .filter(|e| e.size == size && e.hash == hash.to_hex().as_str())
-                    .map(|e| (e.extents.clone(), other)))
+                    .map(|e| (e.extents.clone(), e.chunks.clone(), other)))
             }
             _ => Ok(None),
         }
@@ -845,44 +882,104 @@ impl<'s> DataPacker<'s> {
             };
             hasher.update(&buf[..n]);
             read += n as u64;
-            let mut chunk = &buf[..n];
-            while !chunk.is_empty() {
-                if self.sink.is_none() {
-                    self.sink = Some(self.store.begin_block(self.key, &self.opts, BlockKind::Data).context(BlockFailed)?);
-                    self.frame = Some((0, 0));
+            self.push_bytes(&buf[..n], &mut extents, false)?;
+        }
+        self.close_run(&mut extents)?;
+        Ok((hasher.finalize(), read, extents))
+    }
+
+    /// Packs a file in content-defined chunks (research/content-defined-chunking.md),
+    /// reading it once. With `reuse`, a chunk whose length and hash match a
+    /// chunk of the previous version becomes a slice of that version's
+    /// extents instead of being packed again.
+    fn pack_chunked(&mut self, path: &Path, reuse: Option<&ReusePlan>) -> Result<Packed> {
+        let mut hasher = blake3::Hasher::new();
+        let (mut extents, mut chunks) = (Vec::new(), Vec::new());
+        let (mut read, mut reused) = (0u64, 0u64);
+        for c in chunker(File::open(path)?) {
+            let c = c.map_err(io::Error::from)?;
+            let len = c.data.len() as u64;
+            hasher.update(&c.data);
+            read += len;
+            let chunk = Chunk(len, hex::encode(&blake3::hash(&c.data).as_bytes()[..16]));
+            match reuse.and_then(|r| r.slices(&chunk)) {
+                Some(slices) => {
+                    self.close_run(&mut extents)?;
+                    for x in slices {
+                        push_extent(&mut extents, x);
+                    }
+                    reused += len;
                 }
-                let sink = self.sink.as_mut().unwrap();
-                let offset = sink.plain_len();
-                if let Some((_, p)) = self.frame
-                    && offset - p >= self.frame_len.max(1)
-                {
-                    self.frame = sink.cut_frame().context(BlockFailed)?.map(|z| (z, offset));
-                }
-                let room = usize::try_from(self.cap.saturating_sub(offset)).unwrap_or(usize::MAX).max(1);
-                let take = chunk.len().min(room);
-                sink.write_all(&chunk[..take]).context(BlockFailed)?;
-                let block = hex::encode(sink.block_id());
-                let full = sink.plain_len() >= self.cap;
-                match extents.last_mut() {
-                    Some(last) if last.block == block && last.offset + last.len == offset => last.len += take as u64,
-                    _ => {
-                        let seek = self.frame.map(|(z, p)| Seek { z, p, end: 0 });
-                        extents.push(Extent { block, offset, len: take as u64, seek });
+                None => {
+                    for part in c.data.chunks(256 * 1024) {
+                        self.push_bytes(part, &mut extents, true)?;
                     }
                 }
-                chunk = &chunk[take..];
-                if full {
-                    end_extent(&mut extents, sink.as_mut()).context(BlockFailed)?;
-                    self.finish_block().context(BlockFailed)?;
+            }
+            chunks.push(chunk);
+        }
+        self.close_run(&mut extents)?;
+        Ok(Packed { hash: hasher.finalize(), read, reused, extents, chunks })
+    }
+
+    /// Writes one file's next bytes into the open block (starting blocks as
+    /// they fill), extending `extents`. `split`: start a new extent at each
+    /// frame cut, so every extent's seek is within a frame of its bytes.
+    fn push_bytes(&mut self, mut bytes: &[u8], extents: &mut Vec<Extent>, split: bool) -> Result<()> {
+        while !bytes.is_empty() {
+            if self.sink.is_none() {
+                self.sink = Some(self.store.begin_block(self.key, &self.opts, BlockKind::Data).context(BlockFailed)?);
+                self.frame = Some((0, 0));
+            }
+            let sink = self.sink.as_mut().unwrap();
+            let offset = sink.plain_len();
+            let mut cut = false;
+            if let Some((_, p)) = self.frame
+                && offset - p >= self.frame_len.max(1)
+            {
+                self.frame = sink.cut_frame().context(BlockFailed)?.map(|z| (z, offset));
+                cut = split && self.frame.is_some();
+            }
+            let room = usize::try_from(self.cap.saturating_sub(offset)).unwrap_or(usize::MAX).max(1);
+            let take = bytes.len().min(room);
+            sink.write_all(&bytes[..take]).context(BlockFailed)?;
+            let block = hex::encode(sink.block_id());
+            let full = sink.plain_len() >= self.cap;
+            match extents.last_mut() {
+                Some(last) if last.block == block && last.offset + last.len == offset && !cut => last.len += take as u64,
+                last => {
+                    // Everything before a new frame is in the compressed
+                    // bytes before it.
+                    if cut
+                        && let Some(last) = last
+                        && last.block == block
+                        && let (Some(seek), Some((z, _))) = (last.seek.as_mut(), self.frame)
+                        && seek.end == 0
+                    {
+                        seek.end = z;
+                    }
+                    let seek = self.frame.map(|(z, p)| Seek { z, p, end: 0 });
+                    extents.push(Extent { block, offset, len: take as u64, seek });
                 }
             }
+            bytes = &bytes[take..];
+            if full {
+                end_extent(extents, sink.as_mut()).context(BlockFailed)?;
+                self.finish_block().context(BlockFailed)?;
+            }
         }
+        Ok(())
+    }
+
+    /// Ends a run of bytes written by [`Self::push_bytes`]: records where
+    /// the last extent's bytes are all in, if it's in the open block.
+    fn close_run(&mut self, extents: &mut [Extent]) -> Result<()> {
         if let Some(sink) = self.sink.as_mut()
-            && extents.last().is_some_and(|x| x.block == hex::encode(sink.block_id()))
+            && extents.last().is_some_and(|x| x.block == hex::encode(sink.block_id()) && x.seek.is_some_and(|s| s.end == 0))
         {
-            end_extent(&mut extents, sink.as_mut()).context(BlockFailed)?;
+            end_extent(extents, sink.as_mut()).context(BlockFailed)?;
         }
-        Ok((hasher.finalize(), read, extents))
+        Ok(())
     }
 
     pub(crate) fn finish_block(&mut self) -> Result<()> {
@@ -893,6 +990,128 @@ impl<'s> DataPacker<'s> {
         }
         Ok(())
     }
+}
+
+/// A file packed by [`DataPacker::pack_chunked`]: `reused` of the `read`
+/// bytes are slices of the previous version.
+struct Packed {
+    hash: blake3::Hash,
+    read: u64,
+    reused: u64,
+    extents: Vec<Extent>,
+    chunks: Vec<Chunk>,
+}
+
+/// The content-defined chunker, with its parameters pinned: other
+/// boundaries would stop every file's next change from reusing anything.
+fn chunker<R: Read>(r: R) -> fastcdc::v2020::StreamCDC<R> {
+    fastcdc::v2020::StreamCDC::new(r, 256 * 1024, 1024 * 1024, 4 * 1024 * 1024)
+}
+
+/// A file's chunks, without packing it.
+fn chunk_file(path: &Path) -> Result<Vec<Chunk>> {
+    chunker(File::open(path)?)
+        .map(|c| {
+            let c = c.map_err(io::Error::from)?;
+            Ok(Chunk(c.data.len() as u64, hex::encode(&blake3::hash(&c.data).as_bytes()[..16])))
+        })
+        .collect()
+}
+
+/// Where a previous version's chunks are, for reusing them.
+pub(crate) struct ReusePlan<'e> {
+    extents: &'e [Extent],
+    /// (length, hash) -> offset in the file.
+    at: HashMap<(u64, &'e str), u64>,
+}
+
+impl<'e> ReusePlan<'e> {
+    /// `None` when `prev` has no chunk list, or one that doesn't add up.
+    pub(crate) fn of(prev: &'e Entry) -> Option<Self> {
+        if prev.kind != Kind::File || prev.chunks.is_empty() {
+            return None;
+        }
+        let chunked = prev.chunks.iter().try_fold(0u64, |t, c| t.checked_add(c.0));
+        let stored = prev.extents.iter().try_fold(0u64, |t, x| t.checked_add(x.len));
+        if chunked != Some(prev.size) || stored != Some(prev.size) {
+            return None;
+        }
+        let mut at = HashMap::new();
+        let mut offset = 0;
+        for c in &prev.chunks {
+            at.entry((c.0, c.1.as_str())).or_insert(offset);
+            offset += c.0;
+        }
+        Some(Self { extents: &prev.extents, at })
+    }
+
+    /// The previous version's extents holding `chunk`, if it had it.
+    pub(crate) fn slices(&self, chunk: &Chunk) -> Option<Vec<Extent>> {
+        let from = *self.at.get(&(chunk.0, chunk.1.as_str()))?;
+        slice_extents(self.extents, from, chunk.0)
+    }
+}
+
+/// Whether a changed file should keep parts of its previous version
+/// (decided 2026-10-28): at least half of it unchanged, and the blocks it
+/// would point into no more than 4× the blocks it fills on its own (a block
+/// shared with other files counts whole: the rule errs towards uploading
+/// whole, whose old blocks then age out with retention).
+pub(crate) fn worth_reusing(plan: &ReusePlan, chunks: &[Chunk], block_len: u64) -> bool {
+    let size: u64 = chunks.iter().map(|c| c.0).sum();
+    let mut kept = 0u64;
+    let mut blocks: HashSet<&str> = HashSet::new();
+    for c in chunks {
+        if let Some(&from) = plan.at.get(&(c.0, c.1.as_str())) {
+            kept += c.0;
+            let end = from + c.0;
+            let mut at = 0u64;
+            for x in plan.extents {
+                if at < end && from < at + x.len {
+                    blocks.insert(&x.block);
+                }
+                at += x.len;
+            }
+        }
+    }
+    let new_blocks = (size - kept).div_ceil(block_len.max(1));
+    kept * 2 >= size && blocks.len() as u64 + new_blocks <= 4 * size.div_ceil(block_len.max(1))
+}
+
+/// The extents holding bytes `from..from + len` of a file stored as `extents`.
+pub(crate) fn slice_extents(extents: &[Extent], from: u64, len: u64) -> Option<Vec<Extent>> {
+    let end = from.checked_add(len)?;
+    let mut out: Vec<Extent> = Vec::new();
+    let mut at = 0u64;
+    for x in extents {
+        let (lo, hi) = (from.max(at), end.min(at + x.len));
+        if lo < hi {
+            push_extent(&mut out, Extent { block: x.block.clone(), offset: x.offset + (lo - at), len: hi - lo, seek: x.seek });
+        }
+        at += x.len;
+        if at >= end {
+            break;
+        }
+    }
+    (len > 0 && out.iter().map(|x| x.len).sum::<u64>() == len).then_some(out)
+}
+
+/// Appends `x`, merging it into the last extent when it carries on right
+/// after it in the same block. The merged extent decodes from the earlier
+/// frame, and needs the compressed bytes up to the later end.
+fn push_extent(extents: &mut Vec<Extent>, x: Extent) {
+    if let Some(last) = extents.last_mut()
+        && last.block == x.block
+        && last.offset + last.len == x.offset
+    {
+        last.len += x.len;
+        last.seek = match (last.seek, x.seek) {
+            (Some(a), Some(b)) if a.end > 0 && b.end > 0 => Some(Seek { end: a.end.max(b.end), ..a }),
+            _ => None,
+        };
+        return;
+    }
+    extents.push(x);
 }
 
 /// Writing the open data block failed. Files already packed point into it,
@@ -936,6 +1155,7 @@ mod tests {
             size,
             hash: String::new(),
             extents: Vec::new(),
+            chunks: Vec::new(),
             subtree: None,
         }
     }
@@ -958,5 +1178,101 @@ mod tests {
         assert_eq!(same_file(&now, &file(10, 100, None, None), 10), Same::Recheck);
         // A folder in the parent under a file's name: changed.
         assert_eq!(same_file(&Entry { kind: Kind::Dir, ..now.clone() }, &now, 10), Same::Changed);
+    }
+
+    fn xs(s: &mut u64) -> u64 {
+        *s ^= *s << 13;
+        *s ^= *s >> 7;
+        *s ^= *s << 17;
+        *s
+    }
+
+    /// Slices of random extent lists, against a model of the blocks' bytes:
+    /// the slices hold exactly the file's bytes in that range.
+    #[test]
+    fn slices_hold_exactly_the_bytes_of_their_range() {
+        let mut r = 7u64;
+        for _ in 0..300 {
+            // Blocks of distinct byte patterns; a file of extents from them.
+            let blocks: Vec<Vec<u8>> = (0..4).map(|b| (0..4000u32).map(|i| (i * 31 + b * 7) as u8 ^ (i / 251) as u8).collect()).collect();
+            let mut extents = Vec::new();
+            let mut file = Vec::new();
+            for _ in 0..1 + xs(&mut r) % 6 {
+                let b = (xs(&mut r) % 4) as usize;
+                let offset = xs(&mut r) % 3000;
+                let len = 1 + xs(&mut r) % (4000 - offset).min(900);
+                file.extend_from_slice(&blocks[b][offset as usize..(offset + len) as usize]);
+                let seek = (xs(&mut r) % 2 == 0).then_some(Seek { z: 1, p: 0, end: 9 });
+                push_extent(&mut extents, Extent { block: b.to_string(), offset, len, seek });
+            }
+            let size = file.len() as u64;
+            for _ in 0..20 {
+                let from = xs(&mut r) % size;
+                let len = 1 + xs(&mut r) % (size - from);
+                let got: Vec<u8> = slice_extents(&extents, from, len)
+                    .unwrap()
+                    .iter()
+                    .flat_map(|x| blocks[x.block.parse::<usize>().unwrap()][x.offset as usize..(x.offset + x.len) as usize].to_vec())
+                    .collect();
+                assert_eq!(got, file[from as usize..(from + len) as usize]);
+            }
+            assert!(slice_extents(&extents, size - 1, 2).is_none(), "past the end");
+            assert!(slice_extents(&extents, 0, 0).is_none());
+        }
+    }
+
+    #[test]
+    fn merged_extents_keep_the_earlier_frame_and_the_later_end() {
+        let x = |offset, len, seek| Extent { block: "b".into(), offset, len, seek };
+        let mut v = vec![x(0, 10, Some(Seek { z: 0, p: 0, end: 5 }))];
+        push_extent(&mut v, x(10, 10, Some(Seek { z: 4, p: 8, end: 9 })));
+        assert_eq!(v, vec![x(0, 20, Some(Seek { z: 0, p: 0, end: 9 }))]);
+        // Not right after it, or another block: a new extent.
+        push_extent(&mut v, x(30, 5, None));
+        push_extent(&mut v, Extent { block: "c".into(), ..x(35, 5, None) });
+        assert_eq!(v.len(), 3);
+        // Merging with one that can't seek: the merged one can't either.
+        push_extent(&mut v, Extent { block: "c".into(), ..x(40, 5, Some(Seek { z: 0, p: 0, end: 3 })) });
+        assert_eq!((v.len(), v[2].seek), (3, None));
+    }
+
+    fn chunked(chunks: &[(u64, &str)], extents: Vec<Extent>) -> Entry {
+        Entry {
+            size: chunks.iter().map(|c| c.0).sum(),
+            chunks: chunks.iter().map(|&(l, h)| Chunk(l, h.into())).collect(),
+            extents,
+            ..file(0, 0, None, None)
+        }
+    }
+
+    #[test]
+    fn a_previous_version_is_reused_only_when_its_chunk_list_adds_up() {
+        let x = |block: &str, len| Extent { block: block.into(), offset: 0, len, seek: None };
+        let ok = chunked(&[(4, "a"), (6, "b")], vec![x("1", 7), x("2", 3)]);
+        let plan = ReusePlan::of(&ok).unwrap();
+        assert_eq!(plan.slices(&Chunk(6, "b".into())).unwrap(), vec![Extent { offset: 4, len: 3, ..x("1", 0) }, x("2", 3)]);
+        assert!(plan.slices(&Chunk(5, "b".into())).is_none(), "same hash, other length");
+        assert!(ReusePlan::of(&Entry { chunks: Vec::new(), ..ok.clone() }).is_none(), "no chunk list (an older agent's copy)");
+        assert!(ReusePlan::of(&Entry { size: 11, ..ok.clone() }).is_none());
+        assert!(ReusePlan::of(&Entry { extents: vec![x("1", 7)], ..ok.clone() }).is_none());
+    }
+
+    #[test]
+    fn reuse_needs_half_unchanged_and_few_blocks() {
+        // A 10-unit file in blocks of 4: 3 blocks on its own, 12 at most.
+        let x = |block: &str, len| Extent { block: block.into(), offset: 0, len, seek: None };
+        let prev = chunked(&[(5, "a"), (5, "b")], vec![x("1", 5), x("2", 5)]);
+        let plan = ReusePlan::of(&prev).unwrap();
+        let new = |hs: &[&str]| -> Vec<Chunk> { hs.iter().map(|h| Chunk(5, (*h).into())).collect() };
+        assert!(worth_reusing(&plan, &new(&["a", "c"]), 4), "half unchanged");
+        assert!(!worth_reusing(&plan, &new(&["c", "d", "a"]), 4), "a third unchanged");
+        // Unchanged parts spread over many blocks: upload whole.
+        let spread: Vec<Extent> = (0..13).map(|i| x(&i.to_string(), 1)).collect();
+        let hs: Vec<String> = (0..13).map(|i| format!("h{i}")).collect();
+        let prev = Entry { size: 13, chunks: hs.iter().map(|h| Chunk(1, h.clone())).collect(), extents: spread, ..prev };
+        let plan = ReusePlan::of(&prev).unwrap();
+        let same: Vec<Chunk> = hs.iter().map(|h| Chunk(1, h.clone())).collect();
+        assert!(worth_reusing(&plan, &same, 4), "13 blocks for a file that fills 4: within 16");
+        assert!(!worth_reusing(&plan, &same, 13), "13 blocks for a file that fills one: more than 4");
     }
 }

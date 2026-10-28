@@ -180,6 +180,7 @@ impl Walk<'_> {
                     size: meta.len(),
                     hash: String::new(),
                     extents: Vec::new(),
+                    chunks: Vec::new(),
                     subtree: None,
                 };
                 let same = prev.map_or(Same::Changed, |p| same_file(p, &cur, meta.len()));

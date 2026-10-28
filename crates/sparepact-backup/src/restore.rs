@@ -1052,6 +1052,7 @@ mod tests {
             size: 0,
             hash: String::new(),
             extents: Vec::new(),
+            chunks: Vec::new(),
             subtree: None,
         }
     }

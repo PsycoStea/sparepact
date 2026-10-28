@@ -602,7 +602,7 @@ async fn tick(dir: &Path, standing: &SharedStanding) -> Result<()> {
                     info!(
                         folder = %f.path.display(), snapshot = %r.snapshot.id, files = r.stats.files,
                         packed_bytes = r.stats.packed_bytes, excluded = r.stats.excluded, checkpoints = r.stats.checkpoints,
-                        from_other_folders = r.stats.deduplicated_other,
+                        from_other_folders = r.stats.deduplicated_other, reused_bytes = r.stats.reused_bytes,
                         "automatic backup done"
                     );
                     if r.net.pieces_replaced > 0 {

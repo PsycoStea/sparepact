@@ -1719,3 +1719,159 @@ fn a_data_block_that_fails_mid_run_stops_the_backup() {
     assert!(r.is_err(), "the run must fail, not skip a file and save a snapshot");
     assert!(repo.snapshots().unwrap().is_empty());
 }
+
+// ---- Content-defined chunking (docs/research/content-defined-chunking.md) ----
+
+fn cdc_opts() -> BackupOptions {
+    BackupOptions { block_len: 4 * 1024 * 1024, encode: EncodeOptions { stripe_len: 1024, ..Default::default() }, ..Default::default() }
+}
+
+/// Bytes of a big "mailbox": compressible text with incompressible runs.
+fn mailbox(n: usize, seed: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(n + 100_000);
+    let mut i = 0;
+    while out.len() < n {
+        out.extend(text(seed as usize * 100_000 + i, 300));
+        i += 1;
+    }
+    out.truncate(n);
+    out
+}
+
+#[test]
+fn a_big_file_with_an_insert_uploads_only_its_changed_parts() {
+    let e = spy_env();
+    let v1 = mailbox(12_000_000, 1);
+    write(&e.src, "mail.mbox", &v1);
+    let (r1, h1, s1) = backup(&e.repo, &e.key, &e.src, &cdc_opts(), t0()).unwrap();
+    assert_eq!((s1.reused_files, s1.packed_bytes), (0, 12_000_000));
+    let en1 = spy_listing(&e, &h1).remove("mail.mbox").unwrap();
+    assert!(en1.chunks.len() >= 3, "{} chunks", en1.chunks.len());
+    assert_eq!(en1.chunks.iter().map(|c| c.0).sum::<u64>(), 12_000_000);
+
+    // 50 KB inserted near the start shifts everything after it.
+    let mut v2 = v1[..1_000_000].to_vec();
+    v2.extend(random(50_000, 77));
+    v2.extend_from_slice(&v1[1_000_000..]);
+    write(&e.src, "mail.mbox", &v2);
+    touch(&e.src.join("mail.mbox"), 2_000_000_000);
+    let (_, h2, s2) = backup(&e.repo, &e.key, &e.src, &cdc_opts(), t0() + 60).unwrap();
+    assert_eq!(s2.reused_files, 1);
+    assert!(s2.packed_bytes < 3_000_000, "packed {} of {}", s2.packed_bytes, v2.len());
+    assert_eq!(s2.packed_bytes + s2.reused_bytes, v2.len() as u64);
+
+    // Both versions restore whole, the new one by frame, with no read from a block's start.
+    let to = spy_restore(&e, &h2, None, "v2");
+    assert_eq!(fs::read(to.join("mail.mbox")).unwrap(), v2);
+    assert!(e.repo.store().reads.borrow().iter().all(Option::is_some));
+    let h1 = e.repo.load_header(&e.key, &r1).unwrap();
+    let to = spy_restore(&e, &h1, None, "v1");
+    assert_eq!(fs::read(to.join("mail.mbox")).unwrap(), v1);
+    assert_eq!(e.repo.store().inner.fallbacks(), 0);
+}
+
+#[test]
+fn a_mostly_rewritten_file_is_uploaded_whole() {
+    let e = spy_env();
+    let v1 = mailbox(6_000_000, 2);
+    write(&e.src, "db.sqlite", &v1);
+    backup(&e.repo, &e.key, &e.src, &cdc_opts(), t0()).unwrap();
+    let mut v2 = random(4_000_000, 5);
+    v2.extend_from_slice(&v1[4_000_000..]);
+    write(&e.src, "db.sqlite", &v2);
+    touch(&e.src.join("db.sqlite"), 2_000_000_000);
+    let (_, h2, s2) = backup(&e.repo, &e.key, &e.src, &cdc_opts(), t0() + 60).unwrap();
+    assert_eq!((s2.reused_files, s2.reused_bytes, s2.packed_bytes), (0, 0, 6_000_000));
+    assert!(!spy_listing(&e, &h2)["db.sqlite"].chunks.is_empty(), "still chunked, for the next change");
+}
+
+/// Random inserts, deletes and overwrites over many versions, in blocks
+/// smaller than the file, so slices cross blocks and versions: every
+/// version restores byte for byte.
+#[test]
+fn every_version_of_a_file_edited_at_random_restores_exactly() {
+    let e = spy_env();
+    let o = BackupOptions { block_len: 1024 * 1024, ..cdc_opts() };
+    let mut s = 0x5eed_u64;
+    let mut rnd = |n: u64| {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        s % n.max(1)
+    };
+    let mut data = mailbox(6_000_000, 3);
+    let mut versions = Vec::new();
+    let mut reused = 0;
+    for v in 0..12u64 {
+        if v > 0 {
+            for _ in 0..1 + rnd(3) {
+                let at = rnd(data.len() as u64) as usize;
+                let n = 1 + rnd(200_000) as usize;
+                match rnd(3) {
+                    0 => {
+                        let ins = random(n, v * 31 + at as u64);
+                        data.splice(at..at, ins);
+                    }
+                    1 => {
+                        data.drain(at..(at + n).min(data.len()));
+                    }
+                    _ => {
+                        let end = (at + n).min(data.len());
+                        data[at..end].copy_from_slice(&random(end - at, v * 7 + 1));
+                    }
+                }
+            }
+        }
+        write(&e.src, "vm.img", &data);
+        touch(&e.src.join("vm.img"), 2_000_000_000 + v);
+        write(&e.src, &format!("note{v}.txt"), &text(v as usize, 50));
+        let (r, _, st) = backup(&e.repo, &e.key, &e.src, &o, t0() + v as i64 * 60).unwrap();
+        reused += st.reused_files;
+        versions.push((r, data.clone()));
+    }
+    // At 1 MiB chunks, up to three edits of up to 200 KB often leave less
+    // than half of a 6 MB file unchanged: those versions upload whole.
+    assert!(reused >= 5, "reused in {reused} of 11 changed versions");
+    for (i, (r, want)) in versions.iter().enumerate() {
+        let h = e.repo.load_header(&e.key, r).unwrap();
+        let en = &spy_listing(&e, &h)["vm.img"];
+        assert_eq!(en.chunks.iter().map(|c| c.0).sum::<u64>(), want.len() as u64);
+        for x in &en.extents {
+            let sk = x.seek.expect("every extent says where to read from");
+            assert!(sk.p <= x.offset && sk.z < sk.end, "{x:?}");
+        }
+        let to = spy_restore(&e, &h, Some("vm.img"), &format!("v{i}"));
+        assert_eq!(&fs::read(to.join("vm.img")).unwrap(), want, "version {i}");
+    }
+    assert_eq!(e.repo.store().inner.fallbacks(), 0);
+}
+
+/// A part reused from deep inside the previous version's extent reads from
+/// a frame near it, not from the old file's first frame.
+#[test]
+fn a_reused_part_restores_from_its_own_frame() {
+    let e = spy_env();
+    let v1 = mailbox(24_000_000, 4);
+    write(&e.src, "big.bin", &v1);
+    backup(&e.repo, &e.key, &e.src, &cdc_opts(), t0()).unwrap();
+    // After a cut, chunk boundaries line up again within a few chunks.
+    let v2 = [random(300_000, 9), v1[10_000_000..].to_vec()].concat();
+    write(&e.src, "big.bin", &v2);
+    touch(&e.src.join("big.bin"), 2_000_000_000);
+    let (_, h2, s2) = backup(&e.repo, &e.key, &e.src, &cdc_opts(), t0() + 60).unwrap();
+    assert_eq!(s2.reused_files, 1);
+    // Every extent decodes from a frame at most one frame (plus a 256 KiB
+    // write) before its bytes.
+    for x in &spy_listing(&e, &h2)["big.bin"].extents {
+        let sk = x.seek.unwrap();
+        assert!(sk.p <= x.offset && x.offset - sk.p < 1024 * 1024 + 256 * 1024, "{x:?}");
+    }
+    let to = spy_restore(&e, &h2, Some("big.bin"), "v2");
+    assert_eq!(fs::read(to.join("big.bin")).unwrap(), v2);
+    let reads = e.repo.store().reads.borrow().clone();
+    assert!(reads.iter().all(Option::is_some), "{reads:?}");
+    // v2 needs v1's bytes from about 10 MB on, 1.6 MB into its third block:
+    // that block is read from a frame past its first.
+    assert!(reads.iter().flatten().any(|(from, _)| from.p >= 1024 * 1024), "{reads:?}");
+    assert_eq!(e.repo.store().inner.fallbacks(), 0);
+}
