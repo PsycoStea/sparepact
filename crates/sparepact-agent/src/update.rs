@@ -1288,6 +1288,19 @@ mod tests {
         assert!(prev_path(&exe).exists());
     }
 
+    /// A lock just let go, once it's free. Another test starting a process
+    /// at that moment can hold a copy of the lock file until the child execs
+    /// (and drops it), which keeps the lock for a few milliseconds.
+    fn soon<T>(take: impl Fn() -> Option<T>) -> T {
+        for _ in 0..100 {
+            if let Some(t) = take() {
+                return t;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        take().expect("still held after 2 s")
+    }
+
     #[test]
     fn updates_wait_for_backups_and_app_jobs() {
         let d = tempfile::tempdir().unwrap();
@@ -1300,10 +1313,10 @@ mod tests {
         assert!(APP_JOBS.load(Ordering::SeqCst) >= 1);
         assert!(idle_lock(&dir).is_none());
         drop(job);
-        let backup = st.lock("backup").unwrap();
+        let backup = soon(|| st.lock("backup").ok());
         assert!(idle_lock_with(0, &dir).is_none(), "a backup holds the lock");
         drop(backup);
-        let held = idle_lock_with(0, &dir).unwrap();
+        let held = soon(|| idle_lock_with(0, &dir));
         assert!(st.lock("backup").is_err(), "no backup starts during the swap");
         drop(held);
     }
