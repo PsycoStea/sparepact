@@ -60,16 +60,16 @@ use sparepact_core::{
     suite::{DATA_SHARDS, DEFAULT_BLOCK_LEN, DEFAULT_STRIPE_LEN, SEGMENT_LEN, TAG_LEN, TOTAL_SHARDS},
 };
 use sparepact_protocol::{
-    BlockKind as WireKind, BlockList, BlockLocation, CommitBlockRequest, CommittedPiece, DialInfo, HeaderPointer,
-    PieceLocation, PieceTarget, Placement, PlacementRequest, RepairCommitRequest, RepairJob, RepairPlacementRequest,
-    SnapshotList, SnapshotRecord, SnapshotSwap,
+    BlockKind as WireKind, BlockList, BlockLocation, CommitBlockRequest, CommittedPiece, DeleteKept, DialInfo,
+    HeaderPointer, MAX_PIN_IDS, PieceLocation, PieceTarget, PinRequest, PinResponse, Placement, PlacementRequest,
+    RepairCommitRequest, RepairJob, RepairPlacementRequest, SnapshotList, SnapshotRecord, SnapshotSwap,
 };
 use tokio::{runtime::Handle, sync::Semaphore, task::JoinHandle};
 use tracing::warn;
 
 use crate::{
     cache::BlockCache,
-    coord::Coordinator,
+    coord::{Coordinator, Refused},
     endpoint_addr,
     journal::{Entry, Journal},
     limits::{Dir, Lane},
@@ -1502,14 +1502,38 @@ impl BlockStore for NetworkStore {
     }
 
     fn delete_block(&self, id: &BlockId) -> Result<()> {
+        self.delete_unless_pinned(id).map(|_| ())
+    }
+
+    /// The coordinator keeps a block a backup has pinned, answering 200
+    /// with `kept` instead of 204 (research/dedup-leftovers.md).
+    fn delete_unless_pinned(&self, id: &BlockId) -> Result<bool> {
+        let path = format!("/v0/blocks/{}", hex::encode(id));
+        if self.rt.block_on(self.coord.send_maybe::<(), DeleteKept>("DELETE", &path, None))?.is_some() {
+            return Ok(false);
+        }
         if let Some(cache) = &self.cache {
             cache.remove(&hex::encode(id));
         }
-        self.rt.block_on(self.coord.send_empty::<()>("DELETE", &format!("/v0/blocks/{}", hex::encode(id)), None))?;
         if let Some(j) = &self.journal {
             j.record(&Entry::DelBlock { block_id: hex::encode(id) });
         }
-        Ok(())
+        Ok(true)
+    }
+
+    fn pin(&self, ids: &[BlockId], secs: i64) -> Result<Option<HashSet<BlockId>>> {
+        let mut pinned = HashSet::new();
+        // An empty list still asks: it's how a backup learns pins work.
+        for part in ids.chunks(MAX_PIN_IDS).chain(ids.is_empty().then_some(&[][..])) {
+            let req = PinRequest { block_ids: part.iter().map(hex::encode).collect(), secs };
+            match self.rt.block_on(self.coord.send::<_, PinResponse>("POST", "/v0/pins", Some(&req))) {
+                Ok(r) => pinned.extend(r.pinned.iter().filter_map(|b| BlockId::try_from(hex::decode(b).ok()?).ok())),
+                // An older coordinator: no pins.
+                Err(e) if e.downcast_ref::<Refused>().is_some_and(|r| r.status == 404) => return Ok(None),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(Some(pinned))
     }
 
     fn repacking(&self, on: bool) {

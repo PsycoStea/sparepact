@@ -1456,18 +1456,26 @@ fn a_folder_listed_as_its_own_other_folder_changes_nothing() {
     assert_eq!((s.packed_bytes, s.deduplicated, s.deduplicated_other), (0, 1, 0));
 }
 
-/// The limit of looking only at latest snapshots: a move from A to B, when A
-/// is backed up first, is no longer in A's latest snapshot when B runs.
+/// A move from A to B, when A is backed up first: no longer in A's latest
+/// snapshot when B runs, but in A's previous one, whose block gets pinned
+/// (research/dedup-leftovers.md). Without that search it's uploaded again.
 #[test]
-fn a_move_is_uploaded_again_when_the_old_folder_runs_first() {
-    let e = env();
-    backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
-    let (b, also) = second_folder(&e);
-    fs::rename(e.src.join("photos/big.bin"), b.join("big.bin")).unwrap();
-    let also_b = BackupOptions { dedup_also: vec![b.clone()], ..opts() };
-    backup(&e.repo, &e.key, &e.src, &also_b, t0() + 60).unwrap();
-    let (_, _, s) = backup(&e.repo, &e.key, &b, &also, t0() + 120).unwrap();
-    assert_eq!((s.packed_bytes, s.deduplicated_other), (300_000, 0));
+fn a_move_is_found_when_the_old_folder_runs_first() {
+    for history in [true, false] {
+        let e = env();
+        let opts = || BackupOptions { dedup_history: history, ..opts() };
+        backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
+        let (b, also) = second_folder(&e);
+        let also = BackupOptions { dedup_history: history, ..also };
+        fs::rename(e.src.join("photos/big.bin"), b.join("big.bin")).unwrap();
+        let also_b = BackupOptions { dedup_also: vec![b.clone()], ..opts() };
+        backup(&e.repo, &e.key, &e.src, &also_b, t0() + 60).unwrap();
+        let (_, _, s) = backup(&e.repo, &e.key, &b, &also, t0() + 120).unwrap();
+        match history {
+            true => assert_eq!((s.packed_bytes, s.deduplicated_history, s.deduplicated_history_bytes), (0, 1, 300_000)),
+            false => assert_eq!((s.packed_bytes, s.deduplicated_history), (300_000, 0)),
+        }
+    }
 }
 
 // Holding small changes (research/small-changes.md).
@@ -2107,4 +2115,164 @@ fn a_reused_part_restores_from_its_own_frame() {
     // that block is read from a frame past its first.
     assert!(reads.iter().flatten().any(|(from, _)| from.p >= 1024 * 1024), "{reads:?}");
     assert_eq!(e.repo.store().inner.fallbacks(), 0);
+}
+
+// Earlier snapshots as a source, their blocks pinned (research/dedup-leftovers.md).
+
+#[test]
+fn a_file_put_back_is_found_in_an_earlier_snapshot() {
+    let e = env();
+    let big = fs::read(e.src.join("photos/big.bin")).unwrap();
+    backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
+    fs::write(e.src.join("photos/big.bin"), random(300_000, 2)).unwrap();
+    backup(&e.repo, &e.key, &e.src, &opts(), t0() + 60).unwrap();
+    fs::write(e.src.join("photos/big.bin"), &big).unwrap();
+    let (_, _, s) = backup(&e.repo, &e.key, &e.src, &opts(), t0() + 120).unwrap();
+    assert_eq!((s.packed_bytes, s.deduplicated_history, s.deduplicated_history_bytes), (0, 1, 300_000), "{s:?}");
+    restore_latest(&e, &e.out);
+    assert_eq!(tree(&e.src), tree(&e.out));
+    assert!(fs::read_dir(e._tmp.path().join("repo/blocks/.pins")).unwrap().count() > 0, "its blocks were pinned");
+}
+
+#[test]
+fn files_restored_from_an_earlier_backup_are_not_uploaded_again() {
+    let e = env();
+    let (_, h1, _) = backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
+    fs::remove_dir_all(e.src.join("photos")).unwrap();
+    fs::remove_dir_all(e.src.join("docs")).unwrap();
+    backup(&e.repo, &e.key, &e.src, &opts(), t0() + 60).unwrap();
+    for folder in ["photos", "docs"] {
+        let rs = restore(&e.repo, &e.key, &h1, &e.src, Some(folder)).unwrap();
+        assert!(rs.failed.is_empty(), "{:?}", rs.failed);
+    }
+    let (_, _, s) = backup(&e.repo, &e.key, &e.src, &opts(), t0() + 120).unwrap();
+    assert_eq!((s.packed_bytes, s.deduplicated_history), (0, 4), "{s:?}");
+}
+
+/// Runs a trimming prune (nothing older than the latest kept) of the same
+/// repository from a second handle when the backup pins, as another device
+/// of the account could: just before the pin (`before`), or just after.
+struct PruneAtPin<'a> {
+    inner: &'a dyn BlockStore,
+    repo: PathBuf,
+    key: &'a MasterKey,
+    before: bool,
+    pruned: std::cell::Cell<Option<sparepact_backup::PruneStats>>,
+}
+
+impl PruneAtPin<'_> {
+    fn prune_now(&self) {
+        let other = Repo::open(&self.repo).unwrap();
+        self.pruned.set(Some(prune(&other, self.key, 0, t0() + 2 * DAY).unwrap()));
+    }
+}
+
+impl BlockStore for PruneAtPin<'_> {
+    fn begin_block(
+        &self,
+        key: &MasterKey,
+        opts: &EncodeOptions,
+        kind: sparepact_backup::BlockKind,
+    ) -> anyhow::Result<Box<dyn sparepact_backup::BlockSink + '_>> {
+        self.inner.begin_block(key, opts, kind)
+    }
+    fn get_block(&self, key: &MasterKey, id: &sparepact_backup::store::BlockId, out: &mut dyn std::io::Write) -> anyhow::Result<sparepact_core::DecodeReport> {
+        self.inner.get_block(key, id, out)
+    }
+    fn delete_block(&self, id: &sparepact_backup::store::BlockId) -> anyhow::Result<()> {
+        self.inner.delete_block(id)
+    }
+    fn list_blocks(&self) -> anyhow::Result<Vec<sparepact_backup::BlockListing>> {
+        self.inner.list_blocks()
+    }
+    fn pin(&self, ids: &[sparepact_backup::store::BlockId], secs: i64) -> anyhow::Result<Option<std::collections::HashSet<sparepact_backup::store::BlockId>>> {
+        // The first call (no blocks) only asks whether pins work.
+        if !ids.is_empty() && self.before {
+            self.prune_now();
+        }
+        let r = self.inner.pin(ids, secs);
+        if !ids.is_empty() && !self.before {
+            self.prune_now();
+        }
+        r
+    }
+}
+
+#[test]
+fn a_prune_racing_the_pin_never_leaves_a_snapshot_pointing_at_a_deleted_block() {
+    for before in [true, false] {
+        let e = env();
+        backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
+        let big = e._tmp.path().join("big.bin");
+        fs::rename(e.src.join("photos/big.bin"), &big).unwrap();
+        backup(&e.repo, &e.key, &e.src, &opts(), t0() + 60).unwrap();
+        fs::rename(&big, e.src.join("photos/big.bin")).unwrap();
+
+        let index = sparepact_backup::LocalIndex::open(e._tmp.path().join("repo").join("snapshots")).unwrap();
+        let racing = PruneAtPin {
+            inner: e.repo.store(),
+            repo: e._tmp.path().join("repo"),
+            key: &e.key,
+            before,
+            pruned: Default::default(),
+        };
+        let racing_repo = Repo::new(racing, index);
+        let (_, _, s) = backup(&racing_repo, &e.key, &e.src, &opts(), t0() + 120).unwrap();
+        let pruned = racing_repo.store().pruned.take().expect("the prune ran");
+        assert!(pruned.snapshots_removed >= 1, "{pruned:?}");
+        match before {
+            // The first snapshot and its blocks went first: found missing,
+            // uploaded again.
+            true => assert_eq!((s.packed_bytes, s.deduplicated_history), (300_000, 0), "{s:?}"),
+            // Pinned first: the prune keeps them, and the new snapshot uses them.
+            false => {
+                assert_eq!((s.packed_bytes, s.deduplicated_history), (0, 1), "{s:?}");
+                assert!(pruned.blocks_pinned > 0, "{pruned:?}");
+            }
+        }
+        // Every snapshot left restores, the new one included.
+        for r in e.repo.snapshots().unwrap() {
+            let h = e.repo.load_header(&e.key, &r).unwrap();
+            let rs = restore(&e.repo, &e.key, &h, &e.out.join(&r.id), None).unwrap();
+            assert!(rs.failed.is_empty(), "{:?}", rs.failed);
+        }
+        restore_latest(&e, &e.out.join("latest"));
+        assert_eq!(tree(&e.src), tree(&e.out.join("latest")));
+    }
+}
+
+#[test]
+fn a_store_that_cant_pin_reuses_only_latest_snapshots() {
+    let e = env();
+    let big = fs::read(e.src.join("photos/big.bin")).unwrap();
+    backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
+    fs::write(e.src.join("photos/big.bin"), random(300_000, 2)).unwrap();
+    backup(&e.repo, &e.key, &e.src, &opts(), t0() + 60).unwrap();
+    fs::write(e.src.join("photos/big.bin"), &big).unwrap();
+    // `Flaky` with no limit stands in for an older coordinator: no pins.
+    let index = sparepact_backup::LocalIndex::open(e._tmp.path().join("repo").join("snapshots")).unwrap();
+    let old = Repo::new(Flaky { inner: e.repo.store(), limit: usize::MAX, used: Default::default() }, index);
+    let (_, _, s) = backup(&old, &e.key, &e.src, &opts(), t0() + 120).unwrap();
+    assert_eq!((s.packed_bytes, s.deduplicated_history), (300_000, 0), "{s:?}");
+}
+
+#[test]
+fn prune_keeps_a_pinned_block_until_the_pin_ends() {
+    let e = env();
+    backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
+    fs::remove_dir_all(e.src.join("photos")).unwrap();
+    backup(&e.repo, &e.key, &e.src, &opts(), t0() + 60).unwrap();
+    let before: Vec<_> = e.repo.store().list_blocks().unwrap().into_iter().map(|b| b.id).collect();
+    let pinned = e.repo.store().pin(&before, 3600).unwrap().unwrap();
+    assert_eq!(pinned.len(), before.len());
+    let s = prune(&e.repo, &e.key, 0, t0() + 2 * DAY).unwrap();
+    assert!(s.blocks_pinned > 0 && s.blocks_removed == 0, "{s:?}");
+    assert_eq!(e.repo.store().list_blocks().unwrap().len(), before.len());
+    // Once the pins are over (written as already ended), the same prune deletes.
+    for id in &before {
+        let p = e._tmp.path().join("repo/blocks/.pins").join(hex::encode(id));
+        fs::write(p, "1").unwrap();
+    }
+    let s = prune(&e.repo, &e.key, 0, t0() + 2 * DAY).unwrap();
+    assert!(s.blocks_removed > 0 && s.blocks_pinned == 0, "{s:?}");
 }

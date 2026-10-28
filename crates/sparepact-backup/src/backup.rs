@@ -28,7 +28,7 @@ use crate::{
     fsmeta::{LinkOf, attrs, dir_ids, ino_ctime, link_of, mode, mtime, online_only},
     repo::SnapshotIndex,
     repo::{Repo, SnapshotRef, source_tag},
-    store::{BlockKind, BlockSink, BlockStore},
+    store::{BlockId, BlockKind, BlockSink, BlockStore, parse_block_id},
     tree::{CHUNK_MIN_FILE, Chunk, Entry, Extent, Kind, Node, NodeRef, Seek, SnapshotHeader, TREE_FORMAT, TreeReader, TreeWriter},
 };
 
@@ -59,6 +59,11 @@ pub struct BackupOptions {
     /// Only folders nobody else snapshots belong here, so their latest
     /// snapshot, which prune always keeps, can't be replaced mid-run.
     pub dedup_also: Vec<PathBuf>,
+    /// Also search every older snapshot this folder and `dedup_also` still
+    /// keep, loaded when the run first meets a file the latest ones don't
+    /// have, pinning what it reuses (research/dedup-leftovers.md). Needs a
+    /// store that can pin; on by default.
+    pub dedup_history: bool,
     /// This device, recorded in each snapshot (research/repack.md).
     pub device: Option<String>,
 }
@@ -76,6 +81,7 @@ impl Default for BackupOptions {
             checkpoint_bytes: 0,
             checkpoint_secs: 0,
             dedup_also: Vec::new(),
+            dedup_history: true,
             device: None,
         }
     }
@@ -164,6 +170,11 @@ pub struct BackupStats {
     /// ([`BackupOptions::dedup_also`]), and the bytes not uploaded again.
     pub deduplicated_other: u64,
     pub deduplicated_other_bytes: u64,
+    /// Of `deduplicated`: found only in an older snapshot (a file put back
+    /// to an earlier version, restored, or moved out of a folder that ran
+    /// first), its blocks pinned, and the bytes not uploaded again.
+    pub deduplicated_history: u64,
+    pub deduplicated_history_bytes: u64,
     /// Files whose bytes went into new data blocks.
     pub packed_files: u64,
     /// Bytes that went into new data blocks.
@@ -215,9 +226,14 @@ pub fn backup<S: BlockStore, I: SnapshotIndex>(
     let all = repo.snapshots()?;
     let mine: Vec<&SnapshotRef> = all.iter().filter(|r| r.source_tag == tag).collect();
     let me = opts.device.as_deref();
+    // Snapshots tried already, readable or not: the older ones searched
+    // later (`earlier`) are the rest.
+    let mut tried: HashSet<String> = HashSet::new();
     let mut parents = walk_against(repo, key, &mine, me, &mut |r, e| {
+        tried.insert(r.id.clone());
         stats.warnings.push(format!("previous snapshot {} unreadable ({e:#}); doing a full backup", r.id))
     });
+    tried.extend(parents.iter().map(|(r, _)| r.id.clone()));
     let mut index = DedupIndex::default();
     parents.retain(|(_, h)| match index.load_parent(&mut reader, &h.root, opts.dedup_min_size, false) {
         Ok(()) => true,
@@ -230,16 +246,20 @@ pub fn backup<S: BlockStore, I: SnapshotIndex>(
     // Their own folder's entries win on the same content, so a hit counts
     // as from another folder only when it is.
     index.others_from = Some(index.parent_nodes.len() as u32);
+    let mut tags: HashSet<String> = HashSet::from([tag.clone()]);
     for other in &opts.dedup_also {
         let t = source_tag(key, &other.to_string_lossy());
         if t == tag {
             continue;
         }
+        tags.insert(t.clone());
         let theirs: Vec<&SnapshotRef> = all.iter().filter(|r| r.source_tag == t).collect();
         let found = walk_against(repo, key, &theirs, me, &mut |r, e| {
+            tried.insert(r.id.clone());
             stats.warnings.push(format!("{}: snapshot {} unreadable ({e:#}); not looking for copies in it", other.display(), r.id))
         });
         for (r, h) in found {
+            tried.insert(r.id.clone());
             if let Err(e) = index.load_parent(&mut reader, &h.root, opts.dedup_min_size, true) {
                 stats.warnings.push(format!(
                     "{}: snapshot {}'s file list unreadable ({e:#}); not looking for copies in it",
@@ -249,6 +269,12 @@ pub fn backup<S: BlockStore, I: SnapshotIndex>(
             }
         }
     }
+    // Every older snapshot of those folders, newest first: read only if the
+    // run meets a file the latest ones don't have.
+    let earlier: Vec<SnapshotRef> = match opts.dedup_history {
+        true => all.iter().rev().filter(|r| tags.contains(&r.source_tag) && !tried.contains(&r.id)).cloned().collect(),
+        false => Vec::new(),
+    };
     let created = std::cell::Cell::new(parents.first().map_or(now, |(r, _)| now.max(r.created + 1)));
 
     let mut skips: Vec<String> = opts.skip.clone();
@@ -257,8 +283,10 @@ pub fn backup<S: BlockStore, I: SnapshotIndex>(
     }
     let mut w = Walker {
         opts,
+        store,
         reader,
         index,
+        history: History { earlier, ..History::default() },
         tree: TreeWriter::new(store, key, opts.encode.clone(), opts.tree_block_len),
         data: DataPacker::new(store, key, opts.encode.clone(), opts.block_len, opts.frame_len),
         stats,
@@ -324,8 +352,10 @@ pub fn backup<S: BlockStore, I: SnapshotIndex>(
 
 struct Walker<'s> {
     opts: &'s BackupOptions,
+    store: &'s dyn BlockStore,
     reader: TreeReader<'s>,
     index: DedupIndex,
+    history: History,
     tree: TreeWriter<'s>,
     data: DataPacker<'s>,
     stats: BackupStats,
@@ -336,6 +366,23 @@ struct Walker<'s> {
     frames: Vec<Frame>,
     ckpt: Checkpointing<'s>,
 }
+
+/// Older snapshots as a source of content (research/dedup-leftovers.md).
+#[derive(Default)]
+struct History {
+    /// Not read yet.
+    earlier: Vec<SnapshotRef>,
+    loaded: bool,
+    /// The store can't pin (an older coordinator), or pinning failed.
+    off: bool,
+    /// Blocks pinned this run, and blocks found gone.
+    pinned: HashSet<String>,
+    gone: HashSet<String>,
+}
+
+/// How long a backup's pins last: past the longest run, checkpoints
+/// included. After the snapshot is saved, its own tree keeps the blocks.
+pub const PIN_SECS: i64 = 48 * 3600;
 
 struct Frame {
     /// The folder's own entry in its parent (`None` for the root).
@@ -611,6 +658,90 @@ impl Walker<'_> {
         self.stats.bytes += size;
     }
 
+    /// Reads the older snapshots into the index, once, when the run first
+    /// meets a file of the dedup size that it has to look up. Only if the
+    /// store can pin: their blocks can go at any prune.
+    fn load_history(&mut self) {
+        let h = &mut self.history;
+        if std::mem::replace(&mut h.loaded, true) || h.earlier.is_empty() {
+            return;
+        }
+        match self.store.pin(&[], PIN_SECS) {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                h.off = true;
+                return;
+            }
+            Err(e) => {
+                self.stats.warnings.push(format!("couldn't check that earlier backups can be reused ({e:#})"));
+                h.off = true;
+                return;
+            }
+        }
+        self.index.history_from = Some(self.index.parent_nodes.len() as u32);
+        for r in std::mem::take(&mut h.earlier) {
+            let me = self.opts.device.as_deref();
+            let root = match self.reader.read::<SnapshotHeader>(&r.header) {
+                // Another device's (the same path backed up twice): its
+                // repack moves its blocks, as for `walk_against`.
+                Ok(header) if me.is_some() && header.device.is_some() && header.device.as_deref() != me => continue,
+                Ok(header) => header.root,
+                Err(e) => {
+                    self.stats.warnings.push(format!("earlier snapshot {} unreadable ({e:#}); not looking for files in it", r.id));
+                    continue;
+                }
+            };
+            if let Err(e) = self.index.load_parent(&mut self.reader, &root, self.opts.dedup_min_size, true) {
+                self.stats.warnings.push(format!("earlier snapshot {}'s file list unreadable ({e:#}); not using it", r.id));
+            }
+        }
+    }
+
+    /// Pins the blocks of content found only in an older snapshot. `false`
+    /// when one is gone or can't be pinned: the file is packed again.
+    fn pin_all(&mut self, extents: &[Extent]) -> bool {
+        let h = &mut self.history;
+        if h.off || extents.iter().any(|x| h.gone.contains(&x.block)) {
+            return false;
+        }
+        let mut need: Vec<BlockId> = Vec::new();
+        for x in extents.iter().filter(|x| !h.pinned.contains(&x.block)) {
+            match parse_block_id(&x.block) {
+                Ok(id) if !need.contains(&id) => need.push(id),
+                Ok(_) => {}
+                Err(_) => return false,
+            }
+        }
+        if need.is_empty() {
+            return true;
+        }
+        match self.store.pin(&need, PIN_SECS) {
+            Ok(Some(ok)) => {
+                let mut all = true;
+                for id in need {
+                    if ok.contains(&id) {
+                        h.pinned.insert(hex::encode(id));
+                    } else {
+                        h.gone.insert(hex::encode(id));
+                        all = false;
+                    }
+                }
+                all
+            }
+            Ok(None) => {
+                h.off = true;
+                false
+            }
+            Err(e) => {
+                self.stats.warnings.push(format!(
+                    "couldn't keep an earlier backup's blocks for reuse ({e:#}); uploading those files again"
+                ));
+                h.off = true;
+                false
+            }
+        }
+    }
+
     /// A new or changed file: its bytes are packed unless the same content
     /// is already stored. A changed file (`prev` is its previous version) of
     /// [`CHUNK_MIN_FILE`] or more is chunked, keeping the parts unchanged
@@ -631,16 +762,28 @@ impl Walker<'_> {
             Some(_) => Some(chunk_file(path)?),
             None => None,
         };
+        if size >= min {
+            self.load_history();
+        }
         if size >= min && self.index.sizes.contains(&size) {
             let hash = match &first {
                 Some((_, h)) => *h,
                 None => hash_file(path)?,
             };
-            if let Some((extents, chunks, other)) = self.index.lookup(&hash, size, &mut self.reader)? {
+            if let Some((extents, chunks, from)) = self.index.lookup(&hash, size, &mut self.reader)?
+                && (from != Source::History || self.pin_all(&extents))
+            {
                 self.stats.deduplicated += 1;
-                if other {
-                    self.stats.deduplicated_other += 1;
-                    self.stats.deduplicated_other_bytes += size;
+                match from {
+                    Source::Own => {}
+                    Source::Other => {
+                        self.stats.deduplicated_other += 1;
+                        self.stats.deduplicated_other_bytes += size;
+                    }
+                    Source::History => {
+                        self.stats.deduplicated_history += 1;
+                        self.stats.deduplicated_history_bytes += size;
+                    }
                 }
                 return Ok(Stored { hash: hash.to_hex().to_string(), size, extents, chunks });
             }
@@ -748,7 +891,7 @@ pub(crate) fn walk_against<S: BlockStore, I: SnapshotIndex>(
 
 /// Stored content found by [`DedupIndex::lookup`]: its extents and chunks,
 /// and whether it's in another folder.
-type Found = (Vec<Extent>, Vec<Chunk>, bool);
+type Found = (Vec<Extent>, Vec<Chunk>, Source);
 
 /// Content seen before, keyed by the first 16 bytes of its hash. Only files
 /// of at least `dedup_min_size` are tracked, keeping this small.
@@ -759,6 +902,22 @@ struct DedupIndex {
     parent_nodes: Vec<NodeRef>,
     /// Nodes from this one on belong to other folders.
     others_from: Option<u32>,
+    /// Nodes from this one on belong to older snapshots: their blocks are
+    /// pinned before reuse.
+    history_from: Option<u32>,
+    /// Folder nodes read already, by hash: every snapshot shares most.
+    visited: HashSet<String>,
+}
+
+/// Where the index found content.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Source {
+    /// The folder's own latest snapshot (or this run).
+    Own,
+    /// Another folder's latest snapshot.
+    Other,
+    /// An older snapshot: its blocks must be pinned.
+    History,
 }
 
 enum Seen {
@@ -779,10 +938,9 @@ impl DedupIndex {
     /// Adds the files under `root`. `other`: another folder's snapshot,
     /// whose entries never replace one already known.
     fn load_parent(&mut self, reader: &mut TreeReader, root: &NodeRef, min: u64, other: bool) -> Result<()> {
-        let mut visited = HashSet::new();
         let mut stack = vec![root.clone()];
         while let Some(r) = stack.pop() {
-            if !visited.insert(r.hash.clone()) {
+            if !self.visited.insert(r.hash.clone()) {
                 continue;
             }
             let node: Node = reader.read(&r)?;
@@ -822,14 +980,20 @@ impl DedupIndex {
         let mut p = [0u8; 16];
         p.copy_from_slice(&hash.as_bytes()[..16]);
         match self.by_hash.get(&p) {
-            Some(Seen::Run(r)) if r.size == size && r.hash == *hash => Ok(Some((r.extents.clone(), r.chunks.clone(), false))),
+            Some(Seen::Run(r)) if r.size == size && r.hash == *hash => {
+                Ok(Some((r.extents.clone(), r.chunks.clone(), Source::Own)))
+            }
             Some(Seen::Parent { node, entry }) => {
                 let n: Node = reader.read(&self.parent_nodes[*node as usize])?;
-                let other = self.others_from.is_some_and(|f| *node >= f);
+                let from = match (self.history_from, self.others_from) {
+                    (Some(f), _) if *node >= f => Source::History,
+                    (_, Some(f)) if *node >= f => Source::Other,
+                    _ => Source::Own,
+                };
                 Ok(n.entries
                     .get(*entry as usize)
                     .filter(|e| e.size == size && e.hash == hash.to_hex().as_str())
-                    .map(|e| (e.extents.clone(), e.chunks.clone(), other)))
+                    .map(|e| (e.extents.clone(), e.chunks.clone(), from)))
             }
             _ => Ok(None),
         }

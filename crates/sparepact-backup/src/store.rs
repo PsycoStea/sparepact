@@ -4,8 +4,10 @@
 use std::{
     fs::{self, File},
     io::{self, BufReader, BufWriter, Read, Seek as _, SeekFrom, Write},
+    collections::HashSet,
     path::{Path, PathBuf},
     sync::atomic::{AtomicUsize, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, bail};
@@ -83,6 +85,21 @@ pub trait BlockStore {
     }
     fn delete_block(&self, id: &BlockId) -> Result<()>;
     fn list_blocks(&self) -> Result<Vec<BlockListing>>;
+
+    /// Pins `ids` for `secs`, so that no prune, on any device of the
+    /// account, deletes them before the backup reusing them has saved its
+    /// snapshot (research/dedup-leftovers.md). Returns the ones pinned; the
+    /// rest are gone. `None`: this store can't pin (an older coordinator),
+    /// so content only an older snapshot reaches must not be reused.
+    fn pin(&self, ids: &[BlockId], secs: i64) -> Result<Option<HashSet<BlockId>>> {
+        let _ = (ids, secs);
+        Ok(None)
+    }
+
+    /// Deletes the block unless a backup has it pinned; whether it went.
+    fn delete_unless_pinned(&self, id: &BlockId) -> Result<bool> {
+        self.delete_block(id).map(|()| true)
+    }
     /// Marks the blocks begun from now on as repack's (research/repack.md):
     /// a network store lets them take the account up to one block over its
     /// allowance, since repack frees older blocks minutes later.
@@ -123,6 +140,23 @@ impl LocalStore {
     pub fn root(&self) -> &Path {
         &self.root
     }
+
+    /// `<root>/.pins/<block id hex>`: until when (Unix seconds) it's pinned.
+    fn pin_path(&self, id: &BlockId) -> PathBuf {
+        self.root.join(".pins").join(hex::encode(id))
+    }
+
+    fn pinned_until(&self, id: &BlockId) -> Option<i64> {
+        fs::read_to_string(self.pin_path(id)).ok()?.trim().parse().ok()
+    }
+
+    fn is_pinned(&self, id: &BlockId) -> bool {
+        self.pinned_until(id).is_some_and(|u| u > unix_now())
+    }
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
 
 impl BlockStore for LocalStore {
@@ -166,9 +200,35 @@ impl BlockStore for LocalStore {
         }
     }
 
+    /// A pinned block stays, as the coordinator keeps it.
     fn delete_block(&self, id: &BlockId) -> Result<()> {
+        self.delete_unless_pinned(id).map(|_| ())
+    }
+
+    fn delete_unless_pinned(&self, id: &BlockId) -> Result<bool> {
+        if self.is_pinned(id) {
+            return Ok(false);
+        }
         fs::remove_dir_all(self.block_dir(id))?;
-        Ok(())
+        let _ = fs::remove_file(self.pin_path(id));
+        Ok(true)
+    }
+
+    /// One process at a time, unlike the coordinator's row locks: enough for
+    /// a local repository, which only one program writes.
+    fn pin(&self, ids: &[BlockId], secs: i64) -> Result<Option<HashSet<BlockId>>> {
+        let until = unix_now() + secs;
+        let mut pinned = HashSet::new();
+        for id in ids {
+            if !self.block_dir(id).is_dir() {
+                continue;
+            }
+            let path = self.pin_path(id);
+            fs::create_dir_all(path.parent().expect("pins folder"))?;
+            fs::write(&path, until.max(self.pinned_until(id).unwrap_or(0)).to_string())?;
+            pinned.insert(*id);
+        }
+        Ok(Some(pinned))
     }
 
     fn list_blocks(&self) -> Result<Vec<BlockListing>> {

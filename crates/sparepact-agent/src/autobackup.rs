@@ -602,7 +602,8 @@ async fn tick(dir: &Path, standing: &SharedStanding) -> Result<()> {
                     info!(
                         folder = %f.path.display(), snapshot = %r.snapshot.id, files = r.stats.files,
                         packed_bytes = r.stats.packed_bytes, excluded = r.stats.excluded, checkpoints = r.stats.checkpoints,
-                        from_other_folders = r.stats.deduplicated_other, reused_bytes = r.stats.reused_bytes,
+                        from_other_folders = r.stats.deduplicated_other, from_earlier_backups = r.stats.deduplicated_history,
+                        reused_bytes = r.stats.reused_bytes,
                         "automatic backup done"
                     );
                     if r.net.pieces_replaced > 0 {
@@ -649,7 +650,10 @@ async fn tick(dir: &Path, standing: &SharedStanding) -> Result<()> {
         }
         match prune_now(&state, days, st.as_ref()).await {
             Ok((p, r)) => {
-                info!(keep_days = days, snapshots_removed = p.snapshots_removed, blocks_removed = p.blocks_removed, "cleanup done");
+                info!(
+                    keep_days = days, snapshots_removed = p.snapshots_removed, blocks_removed = p.blocks_removed,
+                    blocks_in_use = p.blocks_pinned, "cleanup done"
+                );
                 match r {
                     Ok(s) => {
                         info!("{}", repack_line(&s));

@@ -572,6 +572,13 @@ async fn real_main() -> Result<()> {
                         mb(s.deduplicated_other_bytes)
                     );
                 }
+                if s.deduplicated_history > 0 {
+                    println!(
+                        "  {} file(s) ({:.1} MB) found in an earlier backup, not uploaded again",
+                        s.deduplicated_history,
+                        mb(s.deduplicated_history_bytes)
+                    );
+                }
                 if s.reused_files > 0 {
                     println!(
                         "  {} changed file(s) kept {:.1} MB of their previous version, not uploaded again",
@@ -829,8 +836,13 @@ async fn real_main() -> Result<()> {
             })
             .await??;
             println!(
-                "snapshots: kept {}, removed {} | blocks: kept {}, removed {}, too new to remove {}",
-                p.snapshots_kept, p.snapshots_removed, p.blocks_kept, p.blocks_removed, p.blocks_too_new
+                "snapshots: kept {}, removed {} | blocks: kept {}, removed {}, too new to remove {}{}",
+                p.snapshots_kept,
+                p.snapshots_removed,
+                p.blocks_kept,
+                p.blocks_removed,
+                p.blocks_too_new,
+                if p.blocks_pinned > 0 { format!(", in use by a backup {}", p.blocks_pinned) } else { String::new() }
             );
             match r {
                 Ok(s) => {

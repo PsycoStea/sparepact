@@ -152,6 +152,9 @@ fn main() -> Result<()> {
                 s.dirs_reused,
                 s.tree_bytes_written as f64 / 1e3
             );
+            if s.deduplicated_history > 0 {
+                println!("  {} file(s) ({:.1} MB) found in an earlier backup, not uploaded again", s.deduplicated_history, mb(s.deduplicated_history_bytes));
+            }
             if s.reused_files > 0 {
                 println!("  {} changed file(s) kept {:.1} MB of their previous version, not uploaded again", s.reused_files, mb(s.reused_bytes));
             }
@@ -213,8 +216,8 @@ fn main() -> Result<()> {
             let (key, repo) = (load_key(&key)?, Repo::open(repo)?);
             let p = prune(&repo, &key, keep_days * 86_400, now())?;
             println!(
-                "snapshots: kept {}, removed {} | blocks: kept {}, removed {} | {} folder nodes checked",
-                p.snapshots_kept, p.snapshots_removed, p.blocks_kept, p.blocks_removed, p.nodes_visited
+                "snapshots: kept {}, removed {} | blocks: kept {}, removed {}, in use by a backup {} | {} folder nodes checked",
+                p.snapshots_kept, p.snapshots_removed, p.blocks_kept, p.blocks_removed, p.blocks_pinned, p.nodes_visited
             );
         }
         Cmd::Split { file, out, key, block_mb } => {

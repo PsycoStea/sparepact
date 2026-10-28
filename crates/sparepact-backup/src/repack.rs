@@ -437,7 +437,11 @@ pub fn repack<S: BlockStore, I: SnapshotIndex>(
         if live.contains(b) {
             continue;
         }
-        store.delete_block(&parse_block_id(b)?)?;
+        // A backup reusing it from an older snapshot pinned it: a later
+        // prune deletes it once nothing needs it.
+        if !store.delete_unless_pinned(&parse_block_id(b)?)? {
+            continue;
+        }
         stats.blocks_deleted += 1;
         stats.stored_freed += stored(b);
         if picked_set.contains(b.as_str()) {

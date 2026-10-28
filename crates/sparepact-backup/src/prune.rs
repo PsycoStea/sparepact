@@ -22,6 +22,9 @@ pub struct PruneStats {
     pub blocks_too_new: usize,
     /// Folder nodes read (folders shared between snapshots are read once).
     pub nodes_visited: usize,
+    /// Unreferenced but pinned by a backup still reusing them
+    /// (research/dedup-leftovers.md), so kept until a later prune.
+    pub blocks_pinned: usize,
 }
 
 /// Applies retention (DESIGN.md §3: deleted files stay restorable for
@@ -85,9 +88,10 @@ pub fn prune<S: BlockStore, I: SnapshotIndex>(
             stats.blocks_kept += 1;
         } else if now - b.created < UNREFERENCED_GRACE_SECS {
             stats.blocks_too_new += 1;
-        } else {
-            store.delete_block(&b.id)?;
+        } else if store.delete_unless_pinned(&b.id)? {
             stats.blocks_removed += 1;
+        } else {
+            stats.blocks_pinned += 1;
         }
     }
     Ok(stats)
