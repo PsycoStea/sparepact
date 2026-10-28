@@ -692,12 +692,12 @@ pub struct SnapshotList {
 pub const MAX_PIN_IDS: usize = 1000;
 pub const MAX_PIN_SECS: i64 = 7 * 86_400;
 
-/// `POST /v0/blocks/pin` (docs/research/dedup-leftovers.md): a backup about
+/// `POST /v0/pins` (docs/research/dedup-leftovers.md): a backup about
 /// to reuse content that only an older snapshot reaches pins those blocks,
 /// so no prune (on any device of the account) deletes them before its own
 /// snapshot is saved. Pinning and deleting take the same row lock: a block
 /// is either pinned or reported missing, never deleted after the answer.
-/// Older coordinators answer 404 or 405: nothing is pinned, and the backup
+/// Older coordinators answer 404: nothing is pinned, and the backup
 /// reuses only what latest snapshots reach, as before.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PinRequest {
