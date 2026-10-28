@@ -584,7 +584,11 @@ fn slices_of_a_chunked_file_are_repacked_and_everything_restores() {
     let e = env();
     let repo = e.repo();
     let t = t0();
-    let v1 = random(8 * 1024 * 1024, 99);
+    // The first change records the chunk list.
+    let mut v1 = random(8 * 1024 * 1024, 99);
+    fs::write(e.src.join("big.bin"), &v1).unwrap();
+    backup(&repo, &e.key, &e.src, &opts(Some(DEV)), t - 60).unwrap();
+    v1[0] ^= 0xff;
     fs::write(e.src.join("big.bin"), &v1).unwrap();
     backup(&repo, &e.key, &e.src, &opts(Some(DEV)), t).unwrap();
 

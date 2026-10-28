@@ -63,7 +63,7 @@ pub struct Seek {
     pub end: u64,
 }
 
-/// Files at least this big are split into content-defined chunks.
+/// Changed files at least this big are split into content-defined chunks.
 pub const CHUNK_MIN_FILE: u64 = 1024 * 1024;
 
 /// A content-defined chunk: its length and the first 16 bytes of its
@@ -103,9 +103,10 @@ pub struct Entry {
     /// Files: where the bytes are, in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extents: Vec<Extent>,
-    /// Files of [`CHUNK_MIN_FILE`] or more: their content-defined chunks, in
-    /// order, so the next backup of a changed version reuses the unchanged
-    /// ones (research/content-defined-chunking.md). Says nothing about where
+    /// Files of [`CHUNK_MIN_FILE`] or more stored because they changed: their
+    /// content-defined chunks, in order, so the next change reuses the
+    /// unchanged ones (research/content-defined-chunking.md). Files that never
+    /// changed have none. Says nothing about where
     /// the bytes are. Older agents ignore it, and drop it when they copy an
     /// entry: the file's next change is then uploaded whole.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

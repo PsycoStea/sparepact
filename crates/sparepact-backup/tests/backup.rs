@@ -1738,12 +1738,45 @@ fn mailbox(n: usize, seed: u64) -> Vec<u8> {
     out
 }
 
+/// Writes `data` as a file's next version, with a new modified time.
+fn change(dir: &Path, name: &str, data: &[u8], secs: u64) {
+    write(dir, name, data);
+    touch(&dir.join(name), secs);
+}
+
+/// A file's first change: its last byte flipped. The run packs it whole and
+/// records its chunk list (a new or unchanged file has none).
+fn first_change(dir: &Path, name: &str) -> Vec<u8> {
+    let mut d = fs::read(dir.join(name)).unwrap();
+    *d.last_mut().unwrap() ^= 0xff;
+    change(dir, name, &d, 1_900_000_000);
+    d
+}
+
+#[test]
+fn a_file_gets_a_chunk_list_only_once_it_changes() {
+    let e = spy_env();
+    write(&e.src, "photo.jpg", &random(3_000_000, 1));
+    write(&e.src, "mail.mbox", &mailbox(3_000_000, 2));
+    let (_, h, _) = backup(&e.repo, &e.key, &e.src, &cdc_opts(), t0()).unwrap();
+    let before = spy_listing(&e, &h);
+    assert!(before.values().all(|en| en.chunks.is_empty()), "new files: no chunk list");
+    first_change(&e.src, "mail.mbox");
+    let (_, h, s) = backup(&e.repo, &e.key, &e.src, &cdc_opts(), t0() + 60).unwrap();
+    assert_eq!((s.packed_bytes, s.reused_files), (3_000_000, 0), "the first change uploads whole");
+    let l = spy_listing(&e, &h);
+    assert!(!l["mail.mbox"].chunks.is_empty() && l["photo.jpg"].chunks.is_empty());
+    // The unchanged photo's entry is the same as before: nothing added to its folder.
+    assert_eq!(l["photo.jpg"], before["photo.jpg"]);
+}
+
 #[test]
 fn a_big_file_with_an_insert_uploads_only_its_changed_parts() {
     let e = spy_env();
-    let v1 = mailbox(12_000_000, 1);
-    write(&e.src, "mail.mbox", &v1);
-    let (r1, h1, s1) = backup(&e.repo, &e.key, &e.src, &cdc_opts(), t0()).unwrap();
+    write(&e.src, "mail.mbox", &mailbox(12_000_000, 1));
+    backup(&e.repo, &e.key, &e.src, &cdc_opts(), t0()).unwrap();
+    let v1 = first_change(&e.src, "mail.mbox");
+    let (r1, h1, s1) = backup(&e.repo, &e.key, &e.src, &cdc_opts(), t0() + 30).unwrap();
     assert_eq!((s1.reused_files, s1.packed_bytes), (0, 12_000_000));
     let en1 = spy_listing(&e, &h1).remove("mail.mbox").unwrap();
     assert!(en1.chunks.len() >= 3, "{} chunks", en1.chunks.len());
@@ -1773,9 +1806,10 @@ fn a_big_file_with_an_insert_uploads_only_its_changed_parts() {
 #[test]
 fn a_mostly_rewritten_file_is_uploaded_whole() {
     let e = spy_env();
-    let v1 = mailbox(6_000_000, 2);
-    write(&e.src, "db.sqlite", &v1);
+    write(&e.src, "db.sqlite", &mailbox(6_000_000, 2));
     backup(&e.repo, &e.key, &e.src, &cdc_opts(), t0()).unwrap();
+    let v1 = first_change(&e.src, "db.sqlite");
+    backup(&e.repo, &e.key, &e.src, &cdc_opts(), t0() + 30).unwrap();
     let mut v2 = random(4_000_000, 5);
     v2.extend_from_slice(&v1[4_000_000..]);
     write(&e.src, "db.sqlite", &v2);
@@ -1835,7 +1869,8 @@ fn every_version_of_a_file_edited_at_random_restores_exactly() {
     for (i, (r, want)) in versions.iter().enumerate() {
         let h = e.repo.load_header(&e.key, r).unwrap();
         let en = &spy_listing(&e, &h)["vm.img"];
-        assert_eq!(en.chunks.iter().map(|c| c.0).sum::<u64>(), want.len() as u64);
+        // A new file has no chunk list; every changed version has one.
+        assert_eq!(en.chunks.iter().map(|c| c.0).sum::<u64>(), if i == 0 { 0 } else { want.len() as u64 });
         for x in &en.extents {
             let sk = x.seek.expect("every extent says where to read from");
             assert!(sk.p <= x.offset && sk.z < sk.end, "{x:?}");
@@ -1851,9 +1886,10 @@ fn every_version_of_a_file_edited_at_random_restores_exactly() {
 #[test]
 fn a_reused_part_restores_from_its_own_frame() {
     let e = spy_env();
-    let v1 = mailbox(24_000_000, 4);
-    write(&e.src, "big.bin", &v1);
+    write(&e.src, "big.bin", &mailbox(24_000_000, 4));
     backup(&e.repo, &e.key, &e.src, &cdc_opts(), t0()).unwrap();
+    let v1 = first_change(&e.src, "big.bin");
+    backup(&e.repo, &e.key, &e.src, &cdc_opts(), t0() + 30).unwrap();
     // After a cut, chunk boundaries line up again within a few chunks.
     let v2 = [random(300_000, 9), v1[10_000_000..].to_vec()].concat();
     write(&e.src, "big.bin", &v2);
