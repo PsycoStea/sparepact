@@ -13,13 +13,23 @@
 //! after its blocks are adopted, and the snapshot is claimed only if every
 //! block it needs exists. The rest stay unclaimed, and the next backup of that
 //! folder starts from an older snapshot.
+//!
+//! **Swaps are replayed too.** Repack and merge (research/merge-small-blocks.md)
+//! point a snapshot at a rewritten index in place, same id, and delete the old
+//! index's blocks. A dump from before the swap still has the snapshot, with the
+//! old header, so it isn't missing: it is pointed back at the journal's header
+//! (the same compare-and-swap repack uses) once that header's blocks are back.
 
-use std::{collections::HashSet, time::SystemTime};
+use std::{
+    collections::{HashMap, HashSet},
+    time::SystemTime,
+};
 
 use anyhow::Result;
 use sparepact_backup::{NodeRef, SnapshotRef};
 use sparepact_protocol::{
-    BlockList, ClaimRequest, ClaimResponse, ClaimedBlock, MAX_CLAIM_ITEMS, SnapshotList, SnapshotRecord,
+    BlockList, ClaimRequest, ClaimResponse, ClaimedBlock, HeaderPointer, MAX_CLAIM_ITEMS, SnapshotList,
+    SnapshotRecord, SnapshotSwap,
 };
 use tokio::runtime::Handle;
 use tracing::{info, warn};
@@ -44,12 +54,15 @@ pub struct ClaimReport {
     /// ("wait:": the donors haven't reported the pieces yet). The next
     /// check-in tries again; nothing is lost yet.
     pub waiting: u32,
+    /// Snapshots the restored database had with an index repack has since
+    /// replaced, pointed back at the new one.
+    pub snapshots_repointed: u32,
 }
 
 impl ClaimReport {
     /// Did anything change on the coordinator?
     pub fn claimed_something(&self) -> bool {
-        self.blocks_adopted + self.snapshots_adopted > 0
+        self.blocks_adopted + self.snapshots_adopted + self.snapshots_repointed > 0
     }
 
     /// One plain-words line.
@@ -58,6 +71,12 @@ impl ClaimReport {
             "re-registered {} block(s) and {} snapshot(s) lost when the coordinator's database was restored",
             self.blocks_adopted, self.snapshots_adopted
         );
+        if self.snapshots_repointed > 0 {
+            s.push_str(&format!(
+                "; {} snapshot(s) pointed back at the index this device rewrote after the copy was made",
+                self.snapshots_repointed
+            ));
+        }
         let left = self.snapshots_skipped + self.refused;
         if left > 0 {
             s.push_str(&format!("; {left} item(s) couldn't be recovered and will be backed up again"));
@@ -90,9 +109,12 @@ pub struct Plan {
     pub blocks: Vec<ClaimedBlock>,
     /// Oldest first.
     pub snapshots: Vec<SnapshotRecord>,
+    /// Snapshots the coordinator has with another header than the journal's
+    /// (a swap after the dump), with the coordinator's header. Oldest first.
+    pub repoint: Vec<(SnapshotRecord, HeaderPointer)>,
 }
 
-pub fn plan(live: &Live, have_blocks: &HashSet<String>, have_snapshots: &HashSet<String>) -> Plan {
+pub fn plan(live: &Live, have_blocks: &HashSet<String>, have_snapshots: &HashMap<String, HeaderPointer>) -> Plan {
     let blocks = live
         .blocks
         .iter()
@@ -100,9 +122,15 @@ pub fn plan(live: &Live, have_blocks: &HashSet<String>, have_snapshots: &HashSet
         .map(|(id, c)| ClaimedBlock { block_id: id.clone(), commit: c.clone() })
         .collect();
     let mut snapshots: Vec<SnapshotRecord> =
-        live.snapshots.values().filter(|s| !have_snapshots.contains(&s.id)).cloned().collect();
+        live.snapshots.values().filter(|s| !have_snapshots.contains_key(&s.id)).cloned().collect();
     snapshots.sort_by(|a, b| (a.created, &a.id).cmp(&(b.created, &b.id)));
-    Plan { blocks, snapshots }
+    let mut repoint: Vec<(SnapshotRecord, HeaderPointer)> = live
+        .snapshots
+        .values()
+        .filter_map(|s| have_snapshots.get(&s.id).filter(|h| **h != s.header).map(|h| (s.clone(), h.clone())))
+        .collect();
+    repoint.sort_by(|a, b| (a.0.created, &a.0.id).cmp(&(b.0.created, &b.0.id)));
+    Plan { blocks, snapshots, repoint }
 }
 
 /// The coordinator, as a claim needs it.
@@ -111,9 +139,11 @@ pub trait ClaimApi {
     fn recovery_until(&self) -> Result<Option<i64>>;
     /// IDs of the account's blocks.
     fn blocks(&self) -> Result<HashSet<String>>;
-    /// IDs of the account's snapshots.
-    fn snapshots(&self) -> Result<HashSet<String>>;
+    /// The account's snapshots, by ID, with where each one's header is.
+    fn snapshots(&self) -> Result<HashMap<String, HeaderPointer>>;
     fn claim(&self, req: &ClaimRequest) -> Result<ClaimResponse>;
+    /// `PUT /v0/snapshots/{id}`: repack's compare-and-swap.
+    fn swap(&self, id: &str, swap: &SnapshotSwap) -> Result<()>;
 }
 
 /// The real thing. Call from a blocking thread, like the stores.
@@ -132,13 +162,17 @@ impl ClaimApi for CoordApi<'_> {
         Ok(l.blocks.into_iter().map(|b| b.block_id).collect())
     }
 
-    fn snapshots(&self) -> Result<HashSet<String>> {
+    fn snapshots(&self) -> Result<HashMap<String, HeaderPointer>> {
         let l: SnapshotList = self.rt.block_on(self.coord.get("/v0/snapshots"))?;
-        Ok(l.snapshots.into_iter().map(|s| s.id).collect())
+        Ok(l.snapshots.into_iter().map(|s| (s.id, s.header)).collect())
     }
 
     fn claim(&self, req: &ClaimRequest) -> Result<ClaimResponse> {
         self.rt.block_on(self.coord.send("POST", "/v0/recovery/claim", Some(req)))
+    }
+
+    fn swap(&self, id: &str, swap: &SnapshotSwap) -> Result<()> {
+        self.rt.block_on(self.coord.send_empty("PUT", &format!("/v0/snapshots/{id}"), Some(swap)))
     }
 }
 
@@ -189,27 +223,40 @@ pub fn claim_gap<A: ClaimApi>(
         known.extend(chunk.iter().map(|b| b.block_id.clone()).filter(|id| !refused.contains(id.as_str())));
         report.add(&resp);
     }
+    // Is every block the snapshot (as the journal has it) needs there?
+    let mut whole_now = |s: &SnapshotRecord, report: &mut ClaimReport| match referenced(s) {
+        Ok(need) => {
+            let missing: Vec<&String> = need.iter().filter(|b| !known.contains(*b)).collect();
+            if missing.is_empty() {
+                true
+            } else if missing.iter().all(|b| waiting.contains(*b)) {
+                // Only blocks the coordinator hasn't seen on donors yet: the
+                // next attempt may take it.
+                info!(snapshot = %s.id, "recovery: snapshot waits for blocks the donors haven't reported yet");
+                report.waiting += 1;
+                false
+            } else {
+                warn!(snapshot = %s.id, missing = missing.len(), "recovery: snapshot left out, a block it needs isn't there");
+                report.snapshots_skipped += 1;
+                false
+            }
+        }
+        Err(e) => {
+            warn!(snapshot = %s.id, "recovery: snapshot left out, couldn't read it: {e:#}");
+            report.snapshots_skipped += 1;
+            false
+        }
+    };
     let mut whole = Vec::new();
     for s in todo.snapshots {
-        match referenced(&s) {
-            Ok(need) => {
-                let missing: Vec<&String> = need.iter().filter(|b| !known.contains(*b)).collect();
-                if missing.is_empty() {
-                    whole.push(s);
-                } else if missing.iter().all(|b| waiting.contains(*b)) {
-                    // Only blocks the coordinator hasn't seen on donors yet:
-                    // the next attempt may take it.
-                    info!(snapshot = %s.id, "recovery: snapshot waits for blocks the donors haven't reported yet");
-                    report.waiting += 1;
-                } else {
-                    warn!(snapshot = %s.id, missing = missing.len(), "recovery: snapshot left out, a block it needs isn't there");
-                    report.snapshots_skipped += 1;
-                }
-            }
-            Err(e) => {
-                warn!(snapshot = %s.id, "recovery: snapshot left out, couldn't read it: {e:#}");
-                report.snapshots_skipped += 1;
-            }
+        if whole_now(&s, &mut report) {
+            whole.push(s);
+        }
+    }
+    let mut repoint = Vec::new();
+    for (s, theirs) in todo.repoint {
+        if whole_now(&s, &mut report) {
+            repoint.push((s, theirs));
         }
     }
     for chunk in whole.chunks(MAX_CLAIM_ITEMS) {
@@ -218,6 +265,15 @@ pub fn claim_gap<A: ClaimApi>(
             warn!(snapshot = %u.id, "recovery: snapshot not re-registered: {}", u.reason);
         }
         report.add(&resp);
+    }
+    for (s, theirs) in repoint {
+        match api.swap(&s.id, &SnapshotSwap { expected: theirs, header: s.header.clone() }) {
+            Ok(()) => report.snapshots_repointed += 1,
+            Err(e) => {
+                warn!(snapshot = %s.id, "recovery: snapshot not pointed back at its new index: {e:#}");
+                report.refused += 1;
+            }
+        }
     }
     Ok(report)
 }
@@ -295,7 +351,7 @@ mod tests {
     struct Fake {
         recovery: Option<i64>,
         blocks: RefCell<HashSet<String>>,
-        snaps: RefCell<HashSet<String>>,
+        snaps: RefCell<HashMap<String, HeaderPointer>>,
         refuse: BTreeSet<String>,
         /// Blocks answered with a retry-later reason.
         wait: BTreeSet<String>,
@@ -303,11 +359,11 @@ mod tests {
     }
 
     impl Fake {
-        fn new(recovery: Option<i64>, blocks: &[&str], snaps: &[&str]) -> Self {
+        fn new(recovery: Option<i64>, blocks: &[&str], snaps: &[SnapshotRecord]) -> Self {
             Self {
                 recovery,
                 blocks: RefCell::new(set(blocks)),
-                snaps: RefCell::new(set(snaps)),
+                snaps: RefCell::new(snaps.iter().map(|s| (s.id.clone(), s.header.clone())).collect()),
                 refuse: BTreeSet::new(),
                 wait: BTreeSet::new(),
                 claims: RefCell::default(),
@@ -322,8 +378,20 @@ mod tests {
         fn blocks(&self) -> Result<HashSet<String>> {
             Ok(self.blocks.borrow().clone())
         }
-        fn snapshots(&self) -> Result<HashSet<String>> {
+        fn snapshots(&self) -> Result<HashMap<String, HeaderPointer>> {
             Ok(self.snaps.borrow().clone())
+        }
+        fn swap(&self, id: &str, swap: &SnapshotSwap) -> Result<()> {
+            let mut snaps = self.snaps.borrow_mut();
+            let h = snaps.get_mut(id).ok_or_else(|| anyhow::anyhow!("404"))?;
+            if *h != swap.expected {
+                anyhow::bail!("409 the snapshot points at another header now");
+            }
+            if !self.blocks.borrow().contains(&swap.header.block) {
+                anyhow::bail!("400 the new header's block isn't stored");
+            }
+            *h = swap.header.clone();
+            Ok(())
         }
         fn claim(&self, req: &ClaimRequest) -> Result<ClaimResponse> {
             self.claims.borrow_mut().push(req.clone());
@@ -343,7 +411,7 @@ mod tests {
                 }
             }
             for s in &req.snapshots {
-                if self.snaps.borrow_mut().insert(s.id.clone()) {
+                if self.snaps.borrow_mut().insert(s.id.clone(), s.header.clone()).is_none() {
                     r.snapshots_adopted += 1;
                 } else {
                     r.snapshots_present += 1;
@@ -356,10 +424,18 @@ mod tests {
     #[test]
     fn the_plan_is_what_the_coordinator_lacks_oldest_first() {
         let l = live(&["b1", "b2", "b3"], &[snap("s2", 20, "b3"), snap("s1", 10, "b2"), snap("s0", 5, "b1")]);
-        let p = plan(&l, &set(&["b1"]), &set(&["s0"]));
+        let have = |ss: &[SnapshotRecord]| -> HashMap<String, HeaderPointer> {
+            ss.iter().map(|s| (s.id.clone(), s.header.clone())).collect()
+        };
+        let p = plan(&l, &set(&["b1"]), &have(&[snap("s0", 5, "b1")]));
         assert_eq!(p.blocks.iter().map(|b| b.block_id.as_str()).collect::<Vec<_>>(), ["b2", "b3"]);
         assert_eq!(p.snapshots.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["s1", "s2"]);
-        assert_eq!(plan(&l, &set(&["b1", "b2", "b3"]), &set(&["s0", "s1", "s2"])), Plan::default());
+        assert!(p.repoint.is_empty());
+        let all = [snap("s0", 5, "b1"), snap("s1", 10, "b2"), snap("s2", 20, "b3")];
+        assert_eq!(plan(&l, &set(&["b1", "b2", "b3"]), &have(&all)), Plan::default());
+        // The dump has s1 with the header from before a repack swap.
+        let p = plan(&l, &set(&["b1", "b2", "b3"]), &have(&[snap("s0", 5, "b1"), snap("s1", 10, "b-old"), snap("s2", 20, "b3")]));
+        assert_eq!(p.repoint, vec![(snap("s1", 10, "b2"), snap("s1", 10, "b-old").header)]);
     }
 
     #[test]
@@ -372,7 +448,7 @@ mod tests {
             assert!(api.claims.borrow().is_empty());
         }
         // Recovery on but the coordinator has everything: no claim.
-        let api = Fake::new(Some(500), &["b1"], &["s1"]);
+        let api = Fake::new(Some(500), &["b1"], &[snap("s1", 10, "b1")]);
         assert_eq!(claim_gap(&api, &l, 100, |_| panic!()).unwrap(), ClaimReport::default());
         assert!(api.claims.borrow().is_empty());
         // An empty journal: no calls at all.
@@ -384,7 +460,7 @@ mod tests {
     fn blocks_go_first_then_only_whole_snapshots() {
         let l = live(&["b1", "b2", "b3", "b4"], &[snap("s1", 10, "b1"), snap("s2", 20, "b3"), snap("s3", 30, "b4")]);
         // The dump had b1 and s1... b4 is refused; s3 needs it, s2 needs b3 only.
-        let mut api = Fake::new(Some(500), &["b1"], &["s1"]);
+        let mut api = Fake::new(Some(500), &["b1"], &[snap("s1", 10, "b1")]);
         api.refuse.insert("b4".into());
         let r = claim_gap(&api, &l, 100, |s| {
             Ok(match s.id.as_str() {
@@ -404,6 +480,7 @@ mod tests {
                 snapshots_skipped: 1,
                 refused: 1,
                 waiting: 0,
+                snapshots_repointed: 0,
             }
         );
         let claims = api.claims.borrow();
@@ -452,5 +529,32 @@ mod tests {
         assert_eq!(r.blocks_adopted, 250);
         let sizes: Vec<usize> = api.claims.borrow().iter().map(|c| c.blocks.len()).collect();
         assert_eq!(sizes, [100, 100, 50]);
+    }
+
+    /// A repack or merge swapped s1 to a new index (block t2) and deleted the
+    /// old one (t1) after the dump: the restored database has s1 pointing at
+    /// t1. The claim adopts t2, then points s1 back at it.
+    #[test]
+    fn a_swap_after_the_dump_is_replayed_once_its_blocks_are_back() {
+        let l = live(&["d1", "t2"], &[snap("s1", 10, "t2")]);
+        let api = Fake::new(Some(500), &["d1"], &[snap("s1", 10, "t1")]);
+        let r = claim_gap(&api, &l, 100, |s| {
+            assert_eq!(s.header.block, "t2", "the journal's header is what's checked");
+            Ok(set(&["t2", "d1"]))
+        })
+        .unwrap();
+        assert_eq!((r.blocks_adopted, r.snapshots_adopted, r.snapshots_repointed, r.refused), (1, 0, 1, 0), "{r:?}");
+        assert_eq!(api.snaps.borrow()["s1"].block, "t2");
+        assert!(r.claimed_something() && r.summary().contains("1 snapshot(s) pointed back"), "{}", r.summary());
+        // Nothing left to do on the next check-in.
+        let again = claim_gap(&api, &l, 100, |_| panic!("no tree reads")).unwrap();
+        assert_eq!(again, ClaimReport::default());
+
+        // The new index's block can't be adopted: s1 keeps the old header.
+        let mut api = Fake::new(Some(500), &["d1"], &[snap("s1", 10, "t1")]);
+        api.refuse.insert("t2".into());
+        let r = claim_gap(&api, &l, 100, |_| Ok(set(&["t2", "d1"]))).unwrap();
+        assert_eq!((r.snapshots_repointed, r.snapshots_skipped, r.refused), (0, 1, 1), "{r:?}");
+        assert_eq!(api.snaps.borrow()["s1"].block, "t1");
     }
 }
