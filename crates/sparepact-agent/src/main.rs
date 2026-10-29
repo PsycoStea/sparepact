@@ -579,6 +579,13 @@ async fn real_main() -> Result<()> {
                         mb(s.deduplicated_history_bytes)
                     );
                 }
+                if s.deduplicated_device > 0 {
+                    println!(
+                        "  {} file(s) ({:.1} MB) already stored by another device, not uploaded again",
+                        s.deduplicated_device,
+                        mb(s.deduplicated_device_bytes)
+                    );
+                }
                 if s.reused_files > 0 {
                     println!(
                         "  {} changed file(s) kept {:.1} MB of their previous version, not uploaded again",

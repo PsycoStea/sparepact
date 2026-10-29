@@ -372,8 +372,9 @@ pub fn repack_options(state: &State, key: &sparepact_core::MasterKey) -> RepackO
 }
 
 /// The first agent whose backups never copy from snapshots another device
-/// wrote (research/repack.md). Until every device of the account that backs
-/// up runs it, one of them could be copying from blocks repack deletes.
+/// wrote without pinning the blocks first (research/repack.md,
+/// research/cross-device-dedup.md). Until every device of the account that
+/// backs up runs it, one of them could be copying from blocks repack deletes.
 pub const REPACK_PEERS_FROM: &str = "0.2.25";
 
 /// How far a repack may take the account over its allowance (the
@@ -603,6 +604,7 @@ async fn tick(dir: &Path, standing: &SharedStanding) -> Result<()> {
                         folder = %f.path.display(), snapshot = %r.snapshot.id, files = r.stats.files,
                         packed_bytes = r.stats.packed_bytes, excluded = r.stats.excluded, checkpoints = r.stats.checkpoints,
                         from_other_folders = r.stats.deduplicated_other, from_earlier_backups = r.stats.deduplicated_history,
+                        from_other_devices = r.stats.deduplicated_device,
                         reused_bytes = r.stats.reused_bytes,
                         "automatic backup done"
                     );
@@ -1028,6 +1030,7 @@ mod tests {
         assert!(f.builtin_skips && f.skip.is_empty());
         let o = options(&f);
         assert!(o.builtin_skips && o.checkpoint_bytes > 0 && o.checkpoint_secs > 0);
+        assert!(o.dedup_history && o.dedup_devices, "earlier and other devices' backups are searched");
         // An older config without folders still loads.
         let c: crate::state::Config = serde_json::from_str(
             r#"{"coordinator":"c","account_id":"a","device_id":"d","name":"n","can_backup":true,"can_donate":false,"offered_bytes":0}"#,

@@ -64,6 +64,11 @@ pub struct BackupOptions {
     /// have, pinning what it reuses (research/dedup-leftovers.md). Needs a
     /// store that can pin; on by default.
     pub dedup_history: bool,
+    /// With `dedup_history`: also search every other snapshot of the
+    /// account, the account's other devices' included, loaded and pinned
+    /// the same way (research/cross-device-dedup.md). This device's own
+    /// content wins. On by default.
+    pub dedup_devices: bool,
     /// This device, recorded in each snapshot (research/repack.md).
     pub device: Option<String>,
 }
@@ -82,6 +87,7 @@ impl Default for BackupOptions {
             checkpoint_secs: 0,
             dedup_also: Vec::new(),
             dedup_history: true,
+            dedup_devices: true,
             device: None,
         }
     }
@@ -175,6 +181,10 @@ pub struct BackupStats {
     /// first), its blocks pinned, and the bytes not uploaded again.
     pub deduplicated_history: u64,
     pub deduplicated_history_bytes: u64,
+    /// Of `deduplicated`: found only in a snapshot another device of the
+    /// account wrote, its blocks pinned, and the bytes not uploaded again.
+    pub deduplicated_device: u64,
+    pub deduplicated_device_bytes: u64,
     /// Files whose bytes went into new data blocks.
     pub packed_files: u64,
     /// Bytes that went into new data blocks.
@@ -269,10 +279,16 @@ pub fn backup<S: BlockStore, I: SnapshotIndex>(
             }
         }
     }
-    // Every older snapshot of those folders, newest first: read only if the
-    // run meets a file the latest ones don't have.
+    // Every older snapshot of those folders (and with `dedup_devices` every
+    // other snapshot of the account), newest first: read only if the run
+    // meets a file the latest ones don't have.
     let earlier: Vec<SnapshotRef> = match opts.dedup_history {
-        true => all.iter().rev().filter(|r| tags.contains(&r.source_tag) && !tried.contains(&r.id)).cloned().collect(),
+        true => all
+            .iter()
+            .rev()
+            .filter(|r| (opts.dedup_devices || tags.contains(&r.source_tag)) && !tried.contains(&r.id))
+            .cloned()
+            .collect(),
         false => Vec::new(),
     };
     let created = std::cell::Cell::new(parents.first().map_or(now, |(r, _)| now.max(r.created + 1)));
@@ -687,27 +703,46 @@ impl Walker<'_> {
         // Each older snapshot adds its own tree blocks: keep more decoded
         // while reading them (measured: research/dedup-leftovers.md).
         self.reader.set_cache(HISTORY_TREE_CACHE);
+        // This device's own (or unmarked) snapshots first, so its content
+        // wins; then those another device wrote, the same path included
+        // (research/cross-device-dedup.md). Pinning before reuse is what
+        // makes the latter safe: that device's prune and repack run under
+        // its own lock, and a pinned block is kept by every agent's.
+        let me = self.opts.device.as_deref();
+        let mut theirs: Vec<(String, NodeRef)> = Vec::new();
+        let mut mine: Vec<(String, NodeRef)> = Vec::new();
         for r in std::mem::take(&mut h.earlier) {
-            let me = self.opts.device.as_deref();
-            let root = match self.reader.read::<SnapshotHeader>(&r.header) {
-                // Another device's (the same path backed up twice): its
-                // repack moves its blocks, as for `walk_against`.
-                Ok(header) if me.is_some() && header.device.is_some() && header.device.as_deref() != me => continue,
-                Ok(header) => header.root,
-                Err(e) => {
-                    self.stats.warnings.push(format!("earlier snapshot {} unreadable ({e:#}); not looking for files in it", r.id));
-                    continue;
+            match self.reader.read::<SnapshotHeader>(&r.header) {
+                Ok(header) if me.is_some() && header.device.is_some() && header.device.as_deref() != me => {
+                    if self.opts.dedup_devices {
+                        theirs.push((r.id, header.root));
+                    }
                 }
-            };
-            if let Err(e) = self.index.load_parent(&mut self.reader, &root, self.opts.dedup_min_size, true) {
-                self.stats.warnings.push(format!("earlier snapshot {}'s file list unreadable ({e:#}); not using it", r.id));
+                Ok(header) => mine.push((r.id, header.root)),
+                Err(e) => {
+                    self.stats.warnings.push(format!("earlier snapshot {} unreadable ({e:#}); not looking for files in it", r.id))
+                }
             }
+        }
+        self.load_earlier(mine);
+        if !theirs.is_empty() {
+            self.index.devices_from = Some(self.index.parent_nodes.len() as u32);
+            self.load_earlier(theirs);
         }
         self.reader.set_cache(TREE_CACHE);
     }
 
-    /// Pins the blocks of content found only in an older snapshot. `false`
-    /// when one is gone or can't be pinned: the file is packed again.
+    fn load_earlier(&mut self, snapshots: Vec<(String, NodeRef)>) {
+        for (id, root) in snapshots {
+            if let Err(e) = self.index.load_parent(&mut self.reader, &root, self.opts.dedup_min_size, true) {
+                self.stats.warnings.push(format!("earlier snapshot {id}'s file list unreadable ({e:#}); not using it"));
+            }
+        }
+    }
+
+    /// Pins the blocks of content found only in an older snapshot or one
+    /// another device wrote. `false` when one is gone or can't be pinned:
+    /// the file is packed again.
     fn pin_all(&mut self, extents: &[Extent]) -> bool {
         let h = &mut self.history;
         if h.off || extents.iter().any(|x| h.gone.contains(&x.block)) {
@@ -780,7 +815,7 @@ impl Walker<'_> {
                 None => hash_file(path)?,
             };
             if let Some((extents, chunks, from)) = self.index.lookup(&hash, size, &mut self.reader)?
-                && (from != Source::History || self.pin_all(&extents))
+                && (!from.needs_pin() || self.pin_all(&extents))
             {
                 self.stats.deduplicated += 1;
                 match from {
@@ -792,6 +827,10 @@ impl Walker<'_> {
                     Source::History => {
                         self.stats.deduplicated_history += 1;
                         self.stats.deduplicated_history_bytes += size;
+                    }
+                    Source::Device => {
+                        self.stats.deduplicated_device += 1;
+                        self.stats.deduplicated_device_bytes += size;
                     }
                 }
                 return Ok(Stored { hash: hash.to_hex().to_string(), size, extents, chunks });
@@ -914,6 +953,9 @@ struct DedupIndex {
     /// Nodes from this one on belong to older snapshots: their blocks are
     /// pinned before reuse.
     history_from: Option<u32>,
+    /// Nodes from this one on belong to snapshots another device wrote:
+    /// pinned before reuse too.
+    devices_from: Option<u32>,
     /// Folder nodes read already, by hash: every snapshot shares most.
     visited: HashSet<String>,
 }
@@ -927,6 +969,16 @@ enum Source {
     Other,
     /// An older snapshot: its blocks must be pinned.
     History,
+    /// A snapshot another device wrote: its blocks must be pinned.
+    Device,
+}
+
+impl Source {
+    /// Its blocks can disappear during the run unless pinned: prune or
+    /// repack on another device, or retention, may remove them.
+    fn needs_pin(self) -> bool {
+        matches!(self, Source::History | Source::Device)
+    }
 }
 
 enum Seen {
@@ -993,11 +1045,18 @@ impl DedupIndex {
                 Ok(Some((r.extents.clone(), r.chunks.clone(), Source::Own)))
             }
             Some(Seen::Parent { node, entry }) => {
-                let n: Node = reader.read(&self.parent_nodes[*node as usize])?;
-                let from = match (self.history_from, self.others_from) {
-                    (Some(f), _) if *node >= f => Source::History,
-                    (_, Some(f)) if *node >= f => Source::Other,
+                let from = match (self.devices_from, self.history_from, self.others_from) {
+                    (Some(f), _, _) if *node >= f => Source::Device,
+                    (_, Some(f), _) if *node >= f => Source::History,
+                    (_, _, Some(f)) if *node >= f => Source::Other,
                     _ => Source::Own,
+                };
+                let n: Node = match reader.read(&self.parent_nodes[*node as usize]) {
+                    Ok(n) => n,
+                    // An older or another device's snapshot can be pruned or
+                    // repacked mid-run, its file list with it: not found.
+                    Err(_) if from.needs_pin() => return Ok(None),
+                    Err(e) => return Err(e),
                 };
                 Ok(n.entries
                     .get(*entry as usize)

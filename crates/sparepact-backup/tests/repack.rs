@@ -438,29 +438,201 @@ fn blocks_without_frame_records_are_read_from_their_start_and_repacked_with_them
     assert_eq!(files(&out.join(&r.id)), files(&e.src));
 }
 
-/// The same path backed up on two devices: a device's backup never copies
-/// from the other's snapshots, whose blocks the other's repack may delete.
+fn blocks_of<S: BlockStore, I: SnapshotIndex>(repo: &Repo<S, I>, key: &MasterKey, root: &NodeRef) -> HashSet<String> {
+    let mut out = HashSet::new();
+    walk(&mut TreeReader::new(repo.store(), key), root, &mut |_, en| {
+        out.extend(en.extents.iter().map(|x| x.block.clone()));
+    })
+    .unwrap();
+    out
+}
+
+/// The same path backed up on two devices: another device's snapshot is
+/// never a parent (its repack may delete the blocks mid-run). With
+/// `dedup_devices` off nothing is copied from it; on, its content is
+/// borrowed with the blocks pinned first (research/cross-device-dedup.md).
 #[test]
-fn a_backup_never_copies_from_another_devices_snapshots() {
+fn another_devices_snapshots_are_borrowed_only_pinned() {
+    for devices in [false, true] {
+        let e = env();
+        let repo = e.repo();
+        let t = t0();
+        let (_, ha, _) = backup(&repo, &e.key, &e.src, &opts(Some(DEV)), t).unwrap();
+        let two = BackupOptions { dedup_devices: devices, ..opts(Some("dev-two")) };
+        let (_, hb, sb) = backup(&repo, &e.key, &e.src, &two, t + 1).unwrap();
+        assert!(sb.new_snapshot, "{sb:?}");
+        let (a, b) = (blocks_of(&repo, &e.key, &ha.root), blocks_of(&repo, &e.key, &hb.root));
+        match devices {
+            false => {
+                assert!(sb.new_data_blocks > 0 && sb.deduplicated_device == 0, "uploaded again: {sb:?}");
+                assert!(a.is_disjoint(&b));
+            }
+            true => {
+                assert_eq!((sb.packed_bytes, sb.new_data_blocks, sb.deduplicated_device), (0, 0, 40), "{sb:?}");
+                assert_eq!(sb.deduplicated_device_bytes, 40 * 8 * 1024);
+                assert_eq!(a, b);
+                let pins = e.tmp.path().join("repo/blocks/.pins");
+                assert_eq!(fs::read_dir(pins).unwrap().count(), a.len(), "every borrowed block pinned");
+            }
+        }
+        // An unmarked snapshot (an older agent) is still a parent: no device
+        // there repacks it.
+        let (_, _, sc) = backup(&repo, &e.key, &e.src, &opts(None), t + 2).unwrap();
+        assert!(!sc.new_snapshot, "{sc:?}");
+    }
+}
+
+/// Copies of the files `heavy_delete` keeps, in a folder of their own.
+fn copy_survivors(e: &Env) -> PathBuf {
+    let b = e.tmp.path().join("b");
+    fs::create_dir_all(&b).unwrap();
+    for (rel, data) in files(&e.src) {
+        if !data.is_empty() {
+            fs::write(b.join(rel.replace(['/', '\\'], "-")), data).unwrap();
+        }
+    }
+    b.canonicalize().unwrap()
+}
+
+/// Ends every pin in a local repository (written as already over).
+fn end_pins(root: &Path) {
+    let pins = root.join("blocks/.pins");
+    for p in fs::read_dir(&pins).into_iter().flatten() {
+        fs::write(p.unwrap().path(), "1").unwrap();
+    }
+}
+
+/// Device one's repack, run from a second handle when device two's backup
+/// first pins a borrowed block: just before the pin reaches the store
+/// (`before`), or just after.
+struct RepackAtPin<'a> {
+    inner: &'a dyn BlockStore,
+    root: PathBuf,
+    key: &'a MasterKey,
+    opts: RepackOptions,
+    now: i64,
+    before: bool,
+    ran: Cell<Option<sparepact_backup::RepackStats>>,
+}
+
+impl RepackAtPin<'_> {
+    fn repack_once(&self) {
+        let ran = self.ran.take();
+        let ran = ran.or_else(|| Some(repack(&Repo::open(&self.root).unwrap(), self.key, &self.opts, self.now).unwrap()));
+        self.ran.set(ran);
+    }
+}
+
+impl BlockStore for RepackAtPin<'_> {
+    fn begin_block(&self, key: &MasterKey, opts: &EncodeOptions, kind: BlockKind) -> Result<Box<dyn BlockSink + '_>> {
+        self.inner.begin_block(key, opts, kind)
+    }
+    fn get_block(&self, key: &MasterKey, id: &BlockId, out: &mut dyn Write) -> Result<DecodeReport> {
+        self.inner.get_block(key, id, out)
+    }
+    fn delete_block(&self, id: &BlockId) -> Result<()> {
+        self.inner.delete_block(id)
+    }
+    fn list_blocks(&self) -> Result<Vec<BlockListing>> {
+        self.inner.list_blocks()
+    }
+    fn pin(&self, ids: &[BlockId], secs: i64) -> Result<Option<HashSet<BlockId>>> {
+        // The first call (no blocks) only asks whether pins work.
+        if !ids.is_empty() && self.before {
+            self.repack_once();
+        }
+        let r = self.inner.pin(ids, secs);
+        if !ids.is_empty() && !self.before {
+            self.repack_once();
+        }
+        r
+    }
+}
+
+/// Device two borrows from device one's latest snapshot while device one's
+/// repack rewrites it under its own lock (research/cross-device-dedup.md).
+/// Repacked first, the old blocks are gone: reported missing, the files
+/// uploaded again. Pinned first, the repack keeps the pinned block and
+/// device two's snapshot uses it. Either way every snapshot restores, also
+/// after a later prune with the pins over.
+#[test]
+fn a_repack_on_another_device_racing_the_pin_never_loses_a_file() {
+    for before in [true, false] {
+        let e = env();
+        let root = e.tmp.path().join("repo");
+        let repo = e.repo();
+        let t = t0();
+        e.heavy_delete(&repo, Some(DEV), t);
+        let b = copy_survivors(&e);
+        let blocks_before = blocks(&repo);
+
+        let racing = RepackAtPin {
+            inner: repo.store(),
+            root: root.clone(),
+            key: &e.key,
+            opts: repack_opts(&e.key, &e.src),
+            now: t + 16 * DAY,
+            before,
+            ran: Cell::new(None),
+        };
+        let index = LocalIndex::open(root.join("snapshots")).unwrap();
+        let racing_repo = Repo::new(racing, index);
+        let (_, hb, s) = backup(&racing_repo, &e.key, &b, &opts(Some("dev-two")), t + 16 * DAY).unwrap();
+        let r = racing_repo.store().ran.take().expect("the repack ran");
+        assert!(r.snapshots_swapped == 1 && r.blocks_repacked > 0, "{r:?}");
+        match before {
+            true => assert_eq!((s.deduplicated_device, s.packed_bytes), (0, 4 * 8 * 1024), "{s:?}"),
+            false => {
+                assert!(s.deduplicated_device >= 1, "{s:?}");
+                assert_eq!(s.packed_bytes, (4 - s.deduplicated_device) * 8 * 1024, "{s:?}");
+                let kept = blocks_of(&repo, &e.key, &hb.root);
+                assert!(kept.iter().any(|k| blocks_before.contains(k)), "the pinned old block was kept and used");
+            }
+        }
+        let check = |label: &str| {
+            let out = e.tmp.path().join(label);
+            e.restore_all(&repo, &out);
+            let b_snap = repo.snapshots().unwrap().into_iter().find(|r| r.id == hb.id).unwrap();
+            assert_eq!(files(&out.join(&b_snap.id)), files(&b));
+        };
+        check("out");
+        end_pins(&root);
+        let p = prune(&repo, &e.key, 14 * DAY, t + 18 * DAY).unwrap();
+        assert_eq!(p.blocks_pinned, 0, "{p:?}");
+        check("out-after-prune");
+    }
+}
+
+/// The accepted catch (research/cross-device-dedup.md, decision 3): once
+/// another device's folder reaches a block, neither device repacks it.
+#[test]
+fn a_block_another_device_borrows_is_not_repacked() {
     let e = env();
+    let root = e.tmp.path().join("repo");
     let repo = e.repo();
     let t = t0();
-    let (_, ha, _) = backup(&repo, &e.key, &e.src, &opts(Some(DEV)), t).unwrap();
-    let (_, hb, sb) = backup(&repo, &e.key, &e.src, &opts(Some("dev-two")), t + 1).unwrap();
-    assert!(sb.new_snapshot && sb.new_data_blocks > 0, "uploaded again, not found in the other's: {sb:?}");
-    let blocks_of = |root| {
-        let mut out = HashSet::new();
-        walk(&mut TreeReader::new(repo.store(), &e.key), root, &mut |_, en| {
-            out.extend(en.extents.iter().map(|x| x.block.clone()));
-        })
-        .unwrap();
-        out
-    };
-    assert!(blocks_of(&ha.root).is_disjoint(&blocks_of(&hb.root)));
-    // An unmarked snapshot (an older agent) is still a parent: no device
-    // there repacks it.
-    let (_, _, sc) = backup(&repo, &e.key, &e.src, &opts(None), t + 2).unwrap();
-    assert!(!sc.new_snapshot, "{sc:?}");
+    backup(&repo, &e.key, &e.src, &opts(Some(DEV)), t).unwrap();
+    // Device two keeps a copy of every file, borrowed from device one.
+    let b = e.tmp.path().join("b");
+    fs::create_dir_all(&b).unwrap();
+    for (rel, data) in files(&e.src) {
+        fs::write(b.join(rel.replace(['/', '\\'], "-")), data).unwrap();
+    }
+    let (_, _, sb) = backup(&repo, &e.key, &b, &opts(Some("dev-two")), t + 60).unwrap();
+    assert_eq!((sb.packed_bytes, sb.deduplicated_device), (0, 40), "{sb:?}");
+    // Device one deletes 90 %; its old snapshot ages out.
+    delete_most(&e.src);
+    backup(&repo, &e.key, &e.src, &opts(Some(DEV)), t + DAY).unwrap();
+    end_pins(&root);
+    let p = prune(&repo, &e.key, 14 * DAY, t + 16 * DAY).unwrap();
+    assert_eq!(p.snapshots_removed, 1);
+    let before = blocks(&repo);
+    let s = repack(&repo, &e.key, &repack_opts(&e.key, &e.src), t + 16 * DAY).unwrap();
+    assert_eq!(s.skipped.as_deref(), Some("no block is mostly empty"), "{s:?}");
+    assert_eq!((s.snapshots_swapped, s.blocks_deleted), (0, 0));
+    assert_eq!(blocks(&repo), before);
+    let out = e.tmp.path().join("out");
+    e.restore_all(&repo, &out);
 }
 
 #[test]

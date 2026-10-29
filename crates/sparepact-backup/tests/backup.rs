@@ -1382,11 +1382,18 @@ fn a_copy_in_another_folder_is_not_uploaded_again() {
     fs::copy(e.src.join("photos/big.bin"), b.join("big.bin")).unwrap();
     write(&b, "new.bin", &random(5_000, 21));
 
-    // Without the other folder, the copy is packed again.
+    // Without the other folder, the copy is packed again; with the rest of
+    // the account searched (research/cross-device-dedup.md) it's found
+    // there, pinned.
     let alone = Repo::open(e._tmp.path().join("repo2")).unwrap();
     backup(&alone, &e.key, &e.src, &opts(), t0()).unwrap();
-    let (_, _, s) = backup(&alone, &e.key, &b, &opts(), t0() + 60).unwrap();
+    let own_only = BackupOptions { dedup_devices: false, ..opts() };
+    let (_, _, s) = backup(&alone, &e.key, &b, &own_only, t0() + 60).unwrap();
     assert_eq!((s.packed_bytes, s.deduplicated_other), (305_000, 0));
+    let alone = Repo::open(e._tmp.path().join("repo3")).unwrap();
+    backup(&alone, &e.key, &e.src, &opts(), t0()).unwrap();
+    let (_, _, s) = backup(&alone, &e.key, &b, &opts(), t0() + 60).unwrap();
+    assert_eq!((s.packed_bytes, s.deduplicated_other, s.deduplicated_history), (5_000, 0, 1));
 
     let (_, h, s) = backup(&e.repo, &e.key, &b, &also, t0() + 60).unwrap();
     assert_eq!(s.packed_bytes, 5_000);
@@ -2152,6 +2159,8 @@ fn files_restored_from_an_earlier_backup_are_not_uploaded_again() {
 /// Runs a trimming prune (nothing older than the latest kept) of the same
 /// repository from a second handle when the backup pins, as another device
 /// of the account could: just before the pin (`before`), or just after.
+/// Once, at the first pin: its "now" is two days ahead, so a later one
+/// would take the run's own new blocks for old unreferenced ones.
 struct PruneAtPin<'a> {
     inner: &'a dyn BlockStore,
     repo: PathBuf,
@@ -2162,8 +2171,9 @@ struct PruneAtPin<'a> {
 
 impl PruneAtPin<'_> {
     fn prune_now(&self) {
-        let other = Repo::open(&self.repo).unwrap();
-        self.pruned.set(Some(prune(&other, self.key, 0, t0() + 2 * DAY).unwrap()));
+        let done = self.pruned.take();
+        let stats = done.unwrap_or_else(|| prune(&Repo::open(&self.repo).unwrap(), self.key, 0, t0() + 2 * DAY).unwrap());
+        self.pruned.set(Some(stats));
     }
 }
 
@@ -2254,6 +2264,98 @@ fn a_store_that_cant_pin_reuses_only_latest_snapshots() {
     let old = Repo::new(Flaky { inner: e.repo.store(), limit: usize::MAX, used: Default::default() }, index);
     let (_, _, s) = backup(&old, &e.key, &e.src, &opts(), t0() + 120).unwrap();
     assert_eq!((s.packed_bytes, s.deduplicated_history), (300_000, 0), "{s:?}");
+}
+
+// Other devices' snapshots as a source, pinned (research/cross-device-dedup.md).
+
+/// 300 files of 2 KB in 30 folders: a file list over more tree blocks than
+/// the reader keeps decoded. Returns copies of them, flat, in `b`.
+fn device_one_folder(e: &Env) -> (PathBuf, PathBuf) {
+    let (a, b) = (e._tmp.path().join("a"), e._tmp.path().join("b"));
+    for d in 0..30u64 {
+        for f in 0..10u64 {
+            let data = random(2_000, 1001 + 2 * (d * 10 + f));
+            write(&a, &format!("d{d:02}/f{f}.bin"), &data);
+            write(&b, &format!("d{d:02}-f{f}.bin"), &data);
+        }
+    }
+    (a, b)
+}
+
+fn on(device: &str) -> BackupOptions {
+    BackupOptions { device: Some(device.into()), ..opts() }
+}
+
+#[test]
+fn a_new_devices_first_backup_borrows_what_another_device_stored() {
+    let e = env();
+    let (a, b) = device_one_folder(&e);
+    let (_, ha, _) = backup(&e.repo, &e.key, &a, &on("dev-one"), t0()).unwrap();
+    write(&b, "new.bin", &random(5_000, 7));
+    let (_, hb, s) = backup(&e.repo, &e.key, &b, &on("dev-two"), t0() + 60).unwrap();
+    assert_eq!((s.packed_bytes, s.deduplicated_device, s.deduplicated_device_bytes), (5_000, 300, 600_000), "{s:?}");
+    for (h, dir, label) in [(&ha, &a, "a"), (&hb, &b, "b")] {
+        let rs = restore(&e.repo, &e.key, h, &e.out.join(label), None).unwrap();
+        assert!(rs.failed.is_empty(), "{:?}", rs.failed);
+        assert_eq!(tree(dir), tree(&e.out.join(label)));
+    }
+    // A store that can't pin (an older coordinator) borrows nothing.
+    let index = sparepact_backup::LocalIndex::open(e._tmp.path().join("repo").join("snapshots")).unwrap();
+    let old = Repo::new(Flaky { inner: e.repo.store(), limit: usize::MAX, used: Default::default() }, index);
+    let c = e._tmp.path().join("c");
+    fs::create_dir_all(&c).unwrap();
+    fs::copy(a.join("d00/f0.bin"), c.join("f0.bin")).unwrap();
+    let (_, _, s) = backup(&old, &e.key, &c, &on("dev-three"), t0() + 120).unwrap();
+    assert_eq!((s.packed_bytes, s.deduplicated_device), (2_000, 0), "{s:?}");
+}
+
+#[test]
+fn this_devices_own_content_wins_over_another_devices() {
+    let e = env();
+    let (a, b) = device_one_folder(&e);
+    backup(&e.repo, &e.key, &a, &on("dev-one"), t0()).unwrap();
+    // Device two stored the same files itself, in a folder it has since
+    // emptied: its own earlier snapshot is found first.
+    backup(&e.repo, &e.key, &b, &on("dev-two"), t0() + 60).unwrap();
+    let moved = e._tmp.path().join("moved");
+    fs::rename(&b, &moved).unwrap();
+    fs::create_dir_all(&b).unwrap();
+    backup(&e.repo, &e.key, &b, &on("dev-two"), t0() + 120).unwrap();
+    fs::remove_dir_all(&b).unwrap();
+    fs::rename(&moved, &b).unwrap();
+    let (_, _, s) = backup(&e.repo, &e.key, &b, &on("dev-two"), t0() + 180).unwrap();
+    assert_eq!((s.packed_bytes, s.deduplicated_history, s.deduplicated_device), (0, 300, 0), "{s:?}");
+}
+
+/// Another device's trimming prune removes the snapshot being borrowed
+/// from, its file list included, after this run read it: those files are
+/// uploaded and the run carries on.
+#[test]
+fn another_devices_snapshot_pruned_mid_run_means_upload_not_failure() {
+    let e = env();
+    let (a, b) = device_one_folder(&e);
+    backup(&e.repo, &e.key, &a, &on("dev-one"), t0()).unwrap();
+    // Device one empties its folder: the files are only in its older snapshot.
+    fs::remove_dir_all(&a).unwrap();
+    write(&a, "keep.txt", b"kept");
+    backup(&e.repo, &e.key, &a, &on("dev-one"), t0() + 60).unwrap();
+
+    let index = sparepact_backup::LocalIndex::open(e._tmp.path().join("repo").join("snapshots")).unwrap();
+    let racing = PruneAtPin {
+        inner: e.repo.store(),
+        repo: e._tmp.path().join("repo"),
+        key: &e.key,
+        before: true,
+        pruned: Default::default(),
+    };
+    let racing_repo = Repo::new(racing, index);
+    let (_, h, s) = backup(&racing_repo, &e.key, &b, &on("dev-two"), t0() + 120).unwrap();
+    let pruned = racing_repo.store().pruned.take().expect("the prune ran");
+    assert!(pruned.snapshots_removed == 1 && pruned.blocks_removed > 0, "{pruned:?}");
+    assert_eq!((s.deduplicated_device, s.packed_files, s.packed_bytes), (0, 300, 600_000), "{s:?}");
+    let rs = restore(&e.repo, &e.key, &h, &e.out, None).unwrap();
+    assert!(rs.failed.is_empty(), "{:?}", rs.failed);
+    assert_eq!(tree(&b), tree(&e.out));
 }
 
 #[test]
