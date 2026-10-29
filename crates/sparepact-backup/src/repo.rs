@@ -169,7 +169,13 @@ impl<S: BlockStore, I: SnapshotIndex> Repo<S, I> {
     }
 
     pub fn load_header(&self, key: &MasterKey, r: &SnapshotRef) -> Result<SnapshotHeader> {
-        let h: SnapshotHeader = TreeReader::new(&self.store, key).read(&r.header)?;
+        Self::header_from(&mut TreeReader::new(&self.store, key), r)
+    }
+
+    /// As [`Self::load_header`], through a reader whose cache a walk shares:
+    /// headers sit in the same tree blocks as the nodes.
+    pub fn header_from(reader: &mut TreeReader, r: &SnapshotRef) -> Result<SnapshotHeader> {
+        let h: SnapshotHeader = reader.read(&r.header)?;
         if h.format != TREE_FORMAT {
             bail!("unsupported snapshot format {}", h.format);
         }

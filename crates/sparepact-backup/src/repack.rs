@@ -39,8 +39,11 @@ use crate::{
 /// with separate requests rather than one span.
 const SPAN_GAP: u64 = 4 << 20;
 /// Tree blocks kept decoded while walking: a folder's snapshots share most
-/// of their nodes, spread over the tree blocks of every run.
-const TREE_CACHE_BLOCKS: usize = 16;
+/// of their nodes, spread over the tree blocks of every run. A run walks them
+/// several times, so a folder of many small one-per-snapshot blocks is kept
+/// whole, within the memory 16 full 4 MB blocks would take.
+const TREE_CACHE_BLOCKS: usize = 1024;
+const TREE_CACHE_BYTES: usize = 64 << 20;
 
 #[derive(Clone, Debug)]
 pub struct RepackOptions {
@@ -196,9 +199,10 @@ pub fn repack<S: BlockStore, I: SnapshotIndex>(
     // Every snapshot is read: a block's users must all be known, so an
     // unreadable one anywhere stops the run.
     let snaps = repo.snapshots()?;
+    let mut reader = TreeReader::new(store, key).with_cache(TREE_CACHE_BLOCKS).with_cache_budget(TREE_CACHE_BYTES);
     let mut headers: Vec<(SnapshotRef, SnapshotHeader)> = Vec::with_capacity(snaps.len());
     for r in snaps {
-        let h = repo.load_header(key, &r).with_context(|| format!("reading snapshot {}", r.id))?;
+        let h = Repo::<S, I>::header_from(&mut reader, &r).with_context(|| format!("reading snapshot {}", r.id))?;
         headers.push((r, h));
     }
     let mut eligible: HashSet<&str> = opts.tags.iter().map(String::as_str).collect();
@@ -211,7 +215,6 @@ pub fn repack<S: BlockStore, I: SnapshotIndex>(
         return Ok(RepackStats::skip("no folder has only this device's snapshots yet"));
     }
 
-    let mut reader = TreeReader::new(store, key).with_cache(TREE_CACHE_BLOCKS);
     let mut survey = Survey::default();
     let mut visited: HashSet<(String, String)> = HashSet::new();
     for (r, h) in &headers {
@@ -503,10 +506,10 @@ pub fn repack<S: BlockStore, I: SnapshotIndex>(
     // and only while every snapshot of these folders is still this device's.
     let after = repo.snapshots()?;
     let mut live: HashSet<String> = HashSet::new();
-    let mut fresh = TreeReader::new(store, key).with_cache(TREE_CACHE_BLOCKS);
+    let mut fresh = TreeReader::new(store, key).with_cache(TREE_CACHE_BLOCKS).with_cache_budget(TREE_CACHE_BYTES);
     let mut visited: HashSet<String> = HashSet::new();
     for r in &after {
-        let h = repo.load_header(key, r).with_context(|| format!("reading snapshot {}", r.id))?;
+        let h = Repo::<S, I>::header_from(&mut fresh, r).with_context(|| format!("reading snapshot {}", r.id))?;
         if affected.contains(&r.source_tag) && h.device.as_deref() != Some(opts.device.as_str()) {
             stats.skipped = Some("another device wrote a snapshot of a repacked folder: old blocks kept for now".into());
             return Ok(stats);

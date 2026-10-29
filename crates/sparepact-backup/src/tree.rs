@@ -230,12 +230,31 @@ pub struct TreeReader<'s> {
     key: &'s MasterKey,
     cache: VecDeque<(String, Rc<Vec<u8>>)>,
     cache_blocks: usize,
+    /// Most bytes kept decoded (the newest block always stays).
+    cache_budget: usize,
     pub blocks_decoded: usize,
 }
 
 impl<'s> TreeReader<'s> {
     pub fn new(store: &'s dyn BlockStore, key: &'s MasterKey) -> Self {
-        Self { store, key, cache: VecDeque::new(), cache_blocks: 4, blocks_decoded: 0 }
+        Self { store, key, cache: VecDeque::new(), cache_blocks: 4, cache_budget: usize::MAX, blocks_decoded: 0 }
+    }
+
+    /// Also caps the cache by bytes: many small tree blocks fit where few big
+    /// ones would (merging a folder's one-per-snapshot index blocks walks
+    /// all of them several times, research/merge-small-blocks.md).
+    pub fn with_cache_budget(mut self, bytes: usize) -> Self {
+        self.cache_budget = bytes;
+        self.trim();
+        self
+    }
+
+    fn trim(&mut self) {
+        self.cache.truncate(self.cache_blocks);
+        let mut total: usize = self.cache.iter().map(|(_, d)| d.len()).sum();
+        while total > self.cache_budget && self.cache.len() > 1 {
+            total -= self.cache.pop_back().map_or(0, |(_, d)| d.len());
+        }
     }
 
     /// Keeps up to `blocks` tree blocks decoded (4 by default), for walks
@@ -249,7 +268,7 @@ impl<'s> TreeReader<'s> {
     /// older snapshots).
     pub fn set_cache(&mut self, blocks: usize) {
         self.cache_blocks = blocks.max(1);
-        self.cache.truncate(self.cache_blocks);
+        self.trim();
     }
 
     pub fn read<T: DeserializeOwned>(&mut self, r: &NodeRef) -> Result<T> {
@@ -277,7 +296,7 @@ impl<'s> TreeReader<'s> {
         self.blocks_decoded += 1;
         let data = Rc::new(buf);
         self.cache.push_front((id.to_string(), data.clone()));
-        self.cache.truncate(self.cache_blocks);
+        self.trim();
         Ok(data)
     }
 }

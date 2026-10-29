@@ -1010,3 +1010,57 @@ fn small_blocks_another_device_borrowed_are_not_merged() {
     assert!(small.iter().all(|b| left.contains_key(b)), "every borrowed small block kept");
     assert_eq!(restored(&e, &repo, "after"), before);
 }
+
+/// Counts block reads, as a device with a cold tree cache would fetch them.
+struct Counting<'a> {
+    inner: &'a dyn BlockStore,
+    reads: Cell<usize>,
+}
+
+impl BlockStore for Counting<'_> {
+    fn begin_block(&self, key: &MasterKey, opts: &EncodeOptions, kind: BlockKind) -> Result<Box<dyn BlockSink + '_>> {
+        self.inner.begin_block(key, opts, kind)
+    }
+    fn get_block(&self, key: &MasterKey, id: &BlockId, out: &mut dyn Write) -> Result<DecodeReport> {
+        self.reads.set(self.reads.get() + 1);
+        self.inner.get_block(key, id, out)
+    }
+    fn delete_block(&self, id: &BlockId) -> Result<()> {
+        self.inner.delete_block(id)
+    }
+    fn list_blocks(&self) -> Result<Vec<BlockListing>> {
+        self.inner.list_blocks()
+    }
+    fn pin(&self, ids: &[BlockId], secs: i64) -> Result<Option<HashSet<BlockId>>> {
+        self.inner.pin(ids, secs)
+    }
+}
+
+/// A merge walks every snapshot several times (survey, fingerprints,
+/// rewrite, the check before deleting). On a device with a cold tree cache
+/// every read is a fetch from donors, so a folder of more than 16 tree
+/// blocks must not be fetched again on every walk.
+#[test]
+fn a_merge_over_many_tree_blocks_reads_each_block_about_once() {
+    let e = env();
+    let root = e.tmp.path().join("repo");
+    let repo = e.repo();
+    let t = t0();
+    backup(&repo, &e.key, &e.src, &opts(Some(DEV)), t).unwrap();
+    small_changes(&e, &repo, 24, t + 3600);
+    let stored = blocks(&repo).len();
+    let before = restored(&e, &repo, "before");
+
+    let counting = Counting { inner: repo.store(), reads: Cell::new(0) };
+    let index = LocalIndex::open(root.join("snapshots")).unwrap();
+    let counted = Repo::new(counting, index);
+    let o = RepackOptions { tree_block_len: 1 << 20, ..repack_opts(&e.key, &e.src) };
+    let s = repack(&counted, &e.key, &o, t + 3 * DAY).unwrap();
+    assert!(s.merged && s.skipped.is_none(), "{s:?}");
+    let reads = counted.store().reads.get();
+    eprintln!("blocks stored before: {stored}, reads during the merge: {reads}, {s:?}");
+    // Each block about once: the cache holds the folder's small tree blocks
+    // across the walks, and headers are read through it (was 153 reads).
+    assert!(reads <= stored + s.blocks_written, "{reads} reads for {stored} blocks");
+    assert_eq!(restored(&e, &repo, "after"), before);
+}
