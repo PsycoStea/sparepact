@@ -2327,6 +2327,74 @@ fn this_devices_own_content_wins_over_another_devices() {
     assert_eq!((s.packed_bytes, s.deduplicated_history, s.deduplicated_device), (0, 300, 0), "{s:?}");
 }
 
+/// A store whose first real pin takes just over a second.
+struct SlowPin<'a> {
+    inner: &'a dyn BlockStore,
+    slept: std::cell::Cell<bool>,
+}
+
+impl BlockStore for SlowPin<'_> {
+    fn begin_block(
+        &self,
+        key: &MasterKey,
+        opts: &EncodeOptions,
+        kind: sparepact_backup::BlockKind,
+    ) -> anyhow::Result<Box<dyn sparepact_backup::BlockSink + '_>> {
+        self.inner.begin_block(key, opts, kind)
+    }
+    fn get_block(&self, key: &MasterKey, id: &sparepact_backup::store::BlockId, out: &mut dyn std::io::Write) -> anyhow::Result<sparepact_core::DecodeReport> {
+        self.inner.get_block(key, id, out)
+    }
+    fn delete_block(&self, id: &sparepact_backup::store::BlockId) -> anyhow::Result<()> {
+        self.inner.delete_block(id)
+    }
+    fn list_blocks(&self) -> anyhow::Result<Vec<sparepact_backup::BlockListing>> {
+        self.inner.list_blocks()
+    }
+    fn pin(&self, ids: &[sparepact_backup::store::BlockId], secs: i64) -> anyhow::Result<Option<std::collections::HashSet<sparepact_backup::store::BlockId>>> {
+        if !ids.is_empty() && !self.slept.replace(true) {
+            std::thread::sleep(Duration::from_millis(1_100));
+        }
+        self.inner.pin(ids, secs)
+    }
+}
+
+/// A run that only borrows (a new device's first backup of what another
+/// stores) packs nothing, but its pins end after 48 hours: it checkpoints
+/// on time anyway, and the checkpoint reaches the borrowed blocks, so
+/// prune keeps them from then on.
+#[test]
+fn a_run_that_only_borrows_still_checkpoints() {
+    let e = env();
+    let (a, b) = device_one_folder(&e);
+    let (_, ha, _) = backup(&e.repo, &e.key, &a, &on("dev-one"), t0()).unwrap();
+    let index = sparepact_backup::LocalIndex::open(e._tmp.path().join("repo").join("snapshots")).unwrap();
+    let slow = Repo::new(SlowPin { inner: e.repo.store(), slept: Default::default() }, index);
+    let two = BackupOptions { checkpoint_secs: 1, ..on("dev-two") };
+    let (r, _, s) = backup(&slow, &e.key, &b, &two, t0() + 60).unwrap();
+    assert_eq!((s.packed_bytes, s.deduplicated_device), (0, 300), "{s:?}");
+    assert!(s.checkpoints >= 1, "{s:?}");
+    let blocks_of = |root: &sparepact_backup::NodeRef| {
+        let mut out = std::collections::HashSet::new();
+        walk(&mut TreeReader::new(e.repo.store(), &e.key), root, &mut |_, en| {
+            out.extend(en.extents.iter().map(|x| x.block.clone()));
+        })
+        .unwrap();
+        out
+    };
+    let partial = e
+        .repo
+        .snapshots()
+        .unwrap()
+        .into_iter()
+        .filter(|x| x.source_tag == r.source_tag)
+        .map(|x| e.repo.load_header(&e.key, &x).unwrap())
+        .find(|h| h.partial)
+        .expect("a checkpoint");
+    let borrowed = blocks_of(&partial.root);
+    assert!(!borrowed.is_empty() && borrowed.is_subset(&blocks_of(&ha.root)), "{borrowed:?}");
+}
+
 /// Another device's trimming prune removes the snapshot being borrowed
 /// from, its file list included, after this run read it: those files are
 /// uploaded and the run carries on.

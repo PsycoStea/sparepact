@@ -311,6 +311,7 @@ pub fn backup<S: BlockStore, I: SnapshotIndex>(
         frames: Vec::new(),
         ckpt: Checkpointing {
             since_bytes: 0,
+            borrowed: false,
             since: Instant::now(),
             source: source_str.clone(),
             tag: tag.clone(),
@@ -413,6 +414,11 @@ struct Frame {
 
 struct Checkpointing<'s> {
     since_bytes: u64,
+    /// Content reused from pinned blocks since the last checkpoint. Their
+    /// pins end after [`PIN_SECS`]; a checkpoint's snapshot keeps them live
+    /// for prune from then on, so a run that borrows but packs nothing
+    /// checkpoints too.
+    borrowed: bool,
     since: Instant,
     source: String,
     tag: String,
@@ -626,7 +632,9 @@ impl Walker<'_> {
     fn maybe_checkpoint(&mut self) -> Result<()> {
         let (by_bytes, by_secs) = (self.opts.checkpoint_bytes, self.opts.checkpoint_secs);
         let due = (by_bytes > 0 && self.ckpt.since_bytes >= by_bytes)
-            || (by_secs > 0 && self.ckpt.since_bytes > 0 && self.ckpt.since.elapsed().as_secs() >= by_secs);
+            || (by_secs > 0
+                && (self.ckpt.since_bytes > 0 || self.ckpt.borrowed)
+                && self.ckpt.since.elapsed().as_secs() >= by_secs);
         if due { self.checkpoint() } else { Ok(()) }
     }
 
@@ -670,6 +678,7 @@ impl Walker<'_> {
         self.ckpt.created.set(created + 1);
         self.stats.checkpoints += 1;
         self.ckpt.since_bytes = 0;
+        self.ckpt.borrowed = false;
         self.ckpt.since = Instant::now();
         Ok(())
     }
@@ -818,6 +827,7 @@ impl Walker<'_> {
                 && (!from.needs_pin() || self.pin_all(&extents))
             {
                 self.stats.deduplicated += 1;
+                self.ckpt.borrowed |= from.needs_pin();
                 match from {
                     Source::Own => {}
                     Source::Other => {
