@@ -2,7 +2,7 @@
 
 use std::{
     cell::Cell,
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -44,6 +44,7 @@ fn repack_opts(key: &MasterKey, src: &Path) -> RepackOptions {
         tree_block_len: o.tree_block_len,
         frame_len: o.frame_len,
         encode: o.encode,
+        small_block: o.block_len / 4,
         ..RepackOptions::new(DEV.into(), HashSet::from([tag]))
     }
 }
@@ -817,4 +818,195 @@ fn slices_of_a_chunked_file_are_repacked_and_everything_restores() {
     let rs = restore(&repo, &e.key, &h3, &out.join("v3"), Some("big.bin")).unwrap();
     assert!(rs.failed.is_empty(), "{:?}", rs.failed);
     assert_eq!(fs::read(out.join("v3/big.bin")).unwrap(), v3);
+}
+
+/// One small new file per hourly backup: a small data block and a tree
+/// block each (research/merge-small-blocks.md).
+fn small_changes<S: BlockStore, I: SnapshotIndex>(e: &Env, repo: &Repo<S, I>, n: u64, t: i64) {
+    for i in 0..n {
+        fs::write(e.src.join(format!("new{t}-{i}.bin")), random(2 * 1024, (t as u64) * 1000 + 2 * i + 1)).unwrap();
+        let (_, _, s) = backup(repo, &e.key, &e.src, &opts(Some(DEV)), t + i as i64 * 3600).unwrap();
+        assert!(s.new_snapshot && s.new_data_blocks == 1, "{s:?}");
+    }
+}
+
+/// Every snapshot restored: id -> its files.
+fn restored<S: BlockStore, I: SnapshotIndex>(
+    e: &Env,
+    repo: &Repo<S, I>,
+    label: &str,
+) -> BTreeMap<String, BTreeMap<String, Vec<u8>>> {
+    let out = e.tmp.path().join(label);
+    e.restore_all(repo, &out);
+    repo.snapshots().unwrap().into_iter().map(|r| (r.id.clone(), files(&out.join(&r.id)))).collect()
+}
+
+/// Data blocks some snapshot reaches, with their piece size.
+fn data_blocks(e: &Env, repo: &Repo) -> HashMap<String, u64> {
+    let sizes: HashMap<String, u64> =
+        repo.store().list_blocks().unwrap().into_iter().map(|b| (hex::encode(b.id), b.piece_len.unwrap_or(0))).collect();
+    let mut out = HashMap::new();
+    for r in repo.snapshots().unwrap() {
+        let h = repo.load_header(&e.key, &r).unwrap();
+        for b in blocks_of(repo, &e.key, &h.root) {
+            out.insert(b.clone(), sizes[&b]);
+        }
+    }
+    out
+}
+
+#[test]
+fn small_blocks_are_merged_and_every_snapshot_restores_the_same() {
+    let e = env();
+    let repo = e.repo();
+    let t = t0();
+    backup(&repo, &e.key, &e.src, &opts(Some(DEV)), t).unwrap();
+    let full = data_blocks(&e, &repo);
+    small_changes(&e, &repo, 6, t + 3600);
+    let before = restored(&e, &repo, "before");
+    let blocks_before = blocks(&repo);
+    assert_eq!(before.len(), 7);
+
+    let s = repack(&repo, &e.key, &repack_opts(&e.key, &e.src), t + 2 * DAY).unwrap();
+    assert_eq!(s.skipped, None, "{s:?}");
+    assert!(s.merged, "{s:?}");
+    assert_eq!(s.blocks_repacked, 6, "the six small data blocks: {s:?}");
+    assert_eq!(s.moved_bytes, 6 * 2 * 1024);
+    assert_eq!(s.snapshots_swapped, 7);
+    assert!(s.warnings.is_empty(), "{s:?}");
+    let blocks_after = blocks(&repo);
+    assert!(blocks_before.len() >= blocks_after.len() + 4, "{} -> {}", blocks_before.len(), blocks_after.len());
+    assert_eq!(s.blocks_deleted + blocks_after.len(), blocks_before.len() + s.blocks_written, "{s:?}");
+    // The full blocks stay; one merged block replaces the six small ones.
+    let after = data_blocks(&e, &repo);
+    assert!(full.keys().all(|b| after.contains_key(b)));
+    assert_eq!(after.len(), full.len() + 1);
+
+    // Same ids, same files, and the merged extents record their frames.
+    assert_eq!(restored(&e, &repo, "after"), before);
+    let latest = repo.snapshots().unwrap().into_iter().max_by_key(|r| r.created).unwrap();
+    let h = repo.load_header(&e.key, &latest).unwrap();
+    let mut merged_extents = 0;
+    walk(&mut TreeReader::new(repo.store(), &e.key), &h.root, &mut |_, en| {
+        for x in en.extents.iter().filter(|x| !full.contains_key(&x.block)) {
+            assert!(x.seek.is_some_and(|s| s.end > s.z), "{x:?}");
+            merged_extents += 1;
+        }
+    })
+    .unwrap();
+    assert_eq!(merged_extents, 6);
+
+    // The next backup stores nothing; nothing is left to merge, now or later
+    // (the merged block isn't small, and too few tree blocks remain).
+    let (_, _, st) = backup(&repo, &e.key, &e.src, &opts(Some(DEV)), t + 2 * DAY).unwrap();
+    assert!(!st.new_snapshot, "{st:?}");
+    for later in [2 * DAY, 4 * DAY] {
+        let again = repack(&repo, &e.key, &repack_opts(&e.key, &e.src), t + later).unwrap();
+        assert_eq!(again.skipped.as_deref(), Some("no block is mostly empty"), "{again:?}");
+    }
+    assert_eq!(restored(&e, &repo, "later"), before);
+}
+
+/// Snapshots that only removed files: one tree block each, no data. Their
+/// index is folded with no data block written.
+#[test]
+fn a_folder_of_many_tree_blocks_has_its_index_merged_alone() {
+    let e = env();
+    let repo = e.repo();
+    let t = t0();
+    backup(&repo, &e.key, &e.src, &opts(Some(DEV)), t).unwrap();
+    for (n, i) in [1u64, 5, 9, 13, 21, 25].into_iter().enumerate() {
+        fs::remove_file(e.src.join(format!("d{}/f{i:02}.bin", i % 3))).unwrap();
+        let (_, _, s) = backup(&repo, &e.key, &e.src, &opts(Some(DEV)), t + (n as i64 + 1) * 3600).unwrap();
+        assert!(s.new_snapshot && s.new_data_blocks == 0 && s.new_tree_blocks > 0, "{s:?}");
+    }
+    let before = restored(&e, &repo, "before");
+    let (data_before, all_before) = (data_blocks(&e, &repo), blocks(&repo));
+
+    // With the backups' 8 KiB tree blocks, the whole index needs about as
+    // many blocks as it frees: nothing pays.
+    let s = repack(&repo, &e.key, &repack_opts(&e.key, &e.src), t + 2 * DAY).unwrap();
+    assert_eq!(s.skipped.as_deref(), Some("no block is mostly empty"), "{s:?}");
+    assert_eq!(blocks(&repo), all_before);
+    // Live tree blocks are 4 MB against a few KB per snapshot: the index
+    // fits in one.
+    let o = RepackOptions { tree_block_len: 1 << 20, ..repack_opts(&e.key, &e.src) };
+    let s = repack(&repo, &e.key, &o, t + 2 * DAY).unwrap();
+    assert_eq!(s.skipped, None, "{s:?}");
+    assert!(s.merged && s.blocks_repacked == 0 && s.moved_bytes == 0, "{s:?}");
+    assert_eq!(s.snapshots_swapped, 7);
+    assert_eq!(data_blocks(&e, &repo), data_before, "no data block written or removed");
+    assert!(all_before.len() >= blocks(&repo).len() + 4);
+    assert_eq!(restored(&e, &repo, "after"), before);
+}
+
+#[test]
+fn fewer_than_four_blocks_to_remove_is_left_alone() {
+    let e = env();
+    let repo = e.repo();
+    let t = t0();
+    backup(&repo, &e.key, &e.src, &opts(Some(DEV)), t).unwrap();
+    small_changes(&e, &repo, 1, t + 3600);
+    let before = blocks(&repo);
+    let s = repack(&repo, &e.key, &repack_opts(&e.key, &e.src), t + 2 * DAY).unwrap();
+    assert_eq!(s.skipped.as_deref(), Some("no block is mostly empty"), "{s:?}");
+    assert_eq!(blocks(&repo), before);
+    // Off entirely: never merges.
+    small_changes(&e, &repo, 6, t + 2 * DAY);
+    let o = RepackOptions { min_blocks_saved: usize::MAX, ..repack_opts(&e.key, &e.src) };
+    let s = repack(&repo, &e.key, &o, t + 4 * DAY).unwrap();
+    assert!(s.skipped.is_some() && !s.merged, "{s:?}");
+}
+
+/// A mostly-deleted block comes first: it gives back space the account is
+/// charged for. The small blocks are merged on a later day.
+#[test]
+fn a_mostly_empty_block_is_repacked_before_small_blocks_are_merged() {
+    let e = env();
+    let repo = e.repo();
+    let t = t0();
+    e.heavy_delete(&repo, Some(DEV), t);
+    small_changes(&e, &repo, 6, t + 16 * DAY);
+    let before = restored(&e, &repo, "before");
+
+    let first = repack(&repo, &e.key, &repack_opts(&e.key, &e.src), t + 18 * DAY).unwrap();
+    assert_eq!(first.skipped, None, "{first:?}");
+    assert!(!first.merged && first.blocks_repacked >= 2, "repack, not merge: {first:?}");
+    assert_eq!(restored(&e, &repo, "mid"), before);
+
+    let second = repack(&repo, &e.key, &repack_opts(&e.key, &e.src), t + 20 * DAY).unwrap();
+    assert_eq!(second.skipped, None, "{second:?}");
+    assert!(second.merged && second.blocks_repacked == 6, "{second:?}");
+    assert_eq!(restored(&e, &repo, "after"), before);
+}
+
+/// Small blocks another device's snapshot reaches (it borrowed them,
+/// research/cross-device-dedup.md) are never merged; only this device's
+/// index may be.
+#[test]
+fn small_blocks_another_device_borrowed_are_not_merged() {
+    let e = env();
+    let root = e.tmp.path().join("repo");
+    let repo = e.repo();
+    let t = t0();
+    backup(&repo, &e.key, &e.src, &opts(Some(DEV)), t).unwrap();
+    small_changes(&e, &repo, 6, t + 3600);
+    let small: HashSet<String> = data_blocks(&e, &repo).into_iter().filter(|(_, p)| p * 10 < 16 * 1024).map(|(b, _)| b).collect();
+    assert_eq!(small.len(), 6);
+    let b = e.tmp.path().join("b");
+    fs::create_dir_all(&b).unwrap();
+    for (rel, data) in files(&e.src) {
+        fs::write(b.join(rel.replace(['/', '\\'], "-")), data).unwrap();
+    }
+    let (_, _, sb) = backup(&repo, &e.key, &b, &opts(Some("dev-two")), t + 7 * 3600).unwrap();
+    assert_eq!(sb.packed_bytes, 0, "{sb:?}");
+    end_pins(&root);
+    let before = restored(&e, &repo, "before");
+
+    let s = repack(&repo, &e.key, &repack_opts(&e.key, &e.src), t + 2 * DAY).unwrap();
+    assert_eq!(s.blocks_repacked, 0, "{s:?}");
+    assert_eq!(s.moved_bytes, 0, "{s:?}");
+    let left = data_blocks(&e, &repo);
+    assert!(small.iter().all(|b| left.contains_key(b)), "every borrowed small block kept");
+    assert_eq!(restored(&e, &repo, "after"), before);
 }

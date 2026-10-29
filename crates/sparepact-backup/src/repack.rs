@@ -12,6 +12,12 @@
 //! snapshot this device wrote: nothing else can be backing up against those
 //! blocks while the lock is held. A run goes ahead only when what it frees,
 //! less what it uploads, is at least `gain` times what it uploads.
+//!
+//! When no block is mostly empty, the same run merges small blocks instead
+//! (research/merge-small-blocks.md): data blocks under `small_block`, and a
+//! folder's one-per-snapshot tree blocks, are folded together when that
+//! removes at least `min_blocks_saved` blocks. It frees few bytes; the gain
+//! is fewer blocks, each 16 pieces on the network.
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -56,6 +62,12 @@ pub struct RepackOptions {
     /// (`None`: unknown, not checked). A run that would upload more is
     /// skipped rather than refused halfway.
     pub headroom: Option<u64>,
+    /// Data blocks stored smaller than this are merged when nothing is
+    /// mostly empty.
+    pub small_block: u64,
+    /// A merge must remove at least this many blocks, data and tree, net of
+    /// the ones it writes.
+    pub min_blocks_saved: usize,
 }
 
 impl RepackOptions {
@@ -71,6 +83,8 @@ impl RepackOptions {
             gain: 2,
             max_mixed_file: b.block_len,
             headroom: None,
+            small_block: b.block_len / 4,
+            min_blocks_saved: 4,
         }
     }
 }
@@ -89,6 +103,10 @@ pub struct RepackStats {
     pub stored_written: u64,
     pub snapshots_swapped: usize,
     pub blocks_deleted: usize,
+    /// Small blocks were merged rather than mostly-empty ones repacked.
+    pub merged: bool,
+    /// Blocks written, data and tree.
+    pub blocks_written: usize,
     /// Problems after the swaps started that left work for a later run.
     pub warnings: Vec<String>,
 }
@@ -218,32 +236,37 @@ pub fn repack<S: BlockStore, I: SnapshotIndex>(
     }
     survey.pin_overlaps();
 
-    // Mostly-empty blocks only this device's folders use, emptiest first.
+    // Data blocks only this device's folders use, past the grace and not
+    // held back by a file that can't be moved.
+    let movable = |b: &str, tags: &HashSet<String>| {
+        !survey.pinned.contains(b) && old_enough(b) && tags.iter().all(|t| eligible.contains(t.as_str()))
+    };
+    let live_of = |b: &str| -> u64 { survey.live.get(b).map_or(0, |l| l.values().map(|(len, _)| len).sum()) };
+
+    // Mostly-empty blocks, emptiest first.
     let share_cap = 1.0 / (opts.gain + 1) as f64;
     let mut candidates: Vec<(f64, String, u64)> = survey
         .data_reach
         .iter()
-        .filter(|(b, tags)| {
-            !survey.pinned.contains(*b) && old_enough(b) && tags.iter().all(|t| eligible.contains(t.as_str()))
-        })
+        .filter(|(b, tags)| movable(b, tags))
         .filter_map(|(b, _)| {
-            let live: u64 = survey.live.get(b).map_or(0, |l| l.values().map(|(len, _)| len).sum());
+            let live = live_of(b);
             // No compression assumed: a block looks at most as empty as it is.
             let share = live as f64 / stored(b).max(1) as f64;
             (share <= share_cap).then(|| (share, b.clone(), live))
         })
         .collect();
     candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    if candidates.is_empty() {
-        return Ok(RepackStats::skip("no block is mostly empty"));
-    }
 
-    // What a choice frees and uploads at most: the old data blocks and the
-    // affected folders' old tree blocks, against the moved bytes (no
-    // compression), a stripe row of padding and the folders' whole index.
+    // What a choice frees and uploads at most, for the folders it touches:
+    // the old data blocks and those folders' old tree blocks, against the
+    // moved bytes (no compression), a stripe row of padding and the
+    // folders' whole index.
     let row = u64::from(opts.encode.stripe_len) * DATA_SHARDS as u64;
-    let cost = |picked: &[String], moved: u64| -> (u64, u64, HashSet<String>, Vec<String>) {
-        let affected: HashSet<String> = picked.iter().flat_map(|b| survey.data_reach[b].iter().cloned()).collect();
+    let index_of = |affected: &HashSet<String>| -> u64 {
+        affected.iter().map(|t| survey.index_bytes.get(t).copied().unwrap_or(0)).sum()
+    };
+    let cost = |picked: &[String], moved: u64, affected: &HashSet<String>| -> (u64, u64, Vec<String>) {
         let old_tree: Vec<String> = survey
             .tree_reach
             .iter()
@@ -251,27 +274,40 @@ pub fn repack<S: BlockStore, I: SnapshotIndex>(
             .map(|(b, _)| b.clone())
             .collect();
         let freed = picked.iter().chain(&old_tree).map(|b| stored(b)).sum();
-        let index: u64 = affected.iter().map(|t| survey.index_bytes.get(t).copied().unwrap_or(0)).sum();
-        (freed, moved + moved / 4096 + row + index, affected, old_tree)
+        let data = if picked.is_empty() { 0 } else { moved + moved / 4096 + row };
+        (freed, data + index_of(affected), old_tree)
+    };
+    let reach = |picked: &[String]| -> HashSet<String> {
+        picked.iter().flat_map(|b| survey.data_reach[b].iter().cloned()).collect()
     };
     // Blocks used by the same folders are taken together (they share the
-    // index cost); the group that frees the most net of its upload wins, so
-    // a folder with a huge index can't hold back another folder's blocks.
-    let mut groups: HashMap<Vec<String>, (Vec<String>, u64)> = HashMap::new();
-    for (_, b, live) in candidates {
-        let mut tags: Vec<String> = survey.data_reach[&b].iter().cloned().collect();
-        tags.sort();
-        let g = groups.entry(tags).or_default();
-        if g.1 + live <= opts.block_len {
-            g.1 += live;
-            g.0.push(b);
+    // index cost), up to one new data block per group.
+    let group = |blocks: Vec<(String, u64)>| {
+        let mut groups: HashMap<Vec<String>, (Vec<String>, u64)> = HashMap::new();
+        for (b, live) in blocks {
+            let mut tags: Vec<String> = survey.data_reach[&b].iter().cloned().collect();
+            tags.sort();
+            let g = groups.entry(tags).or_default();
+            if g.1 + live <= opts.block_len {
+                g.1 += live;
+                g.0.push(b);
+            }
         }
-    }
+        groups
+    };
     let affordable = |upload: u64| opts.headroom.is_none_or(|h| upload <= h);
-    let mut best: Option<(u64, Vec<String>, u64)> = None;
     let mut too_big = false;
-    for (picked, moved) in groups.into_values() {
-        let (freed, upload, _, _) = cost(&picked, moved);
+
+    // The group that frees the most net of its upload wins, so a folder
+    // with a huge index can't hold back another folder's blocks.
+    let repack_why = if candidates.is_empty() {
+        "no block is mostly empty"
+    } else {
+        "repacking now would free too little for what it uploads"
+    };
+    let mut best: Option<(u64, Vec<String>, u64)> = None;
+    for (picked, moved) in group(candidates.into_iter().map(|(_, b, live)| (b, live)).collect()).into_values() {
+        let (freed, upload, _) = cost(&picked, moved, &reach(&picked));
         if !pays(freed, upload, opts.gain) {
             continue;
         }
@@ -283,15 +319,58 @@ pub fn repack<S: BlockStore, I: SnapshotIndex>(
             best = Some((freed - upload, picked, moved));
         }
     }
-    let Some((_, picked, moved)) = best else {
-        return Ok(RepackStats::skip(if too_big {
-            "it would go over the storage allowance"
-        } else {
-            "repacking now would free too little for what it uploads"
-        }));
+
+    // Nothing mostly empty: merge small blocks instead. The gain is in
+    // blocks, not bytes, so the rule counts blocks.
+    let mut merged = false;
+    let choice = match best {
+        Some((_, picked, moved)) => {
+            let affected = reach(&picked);
+            Some((picked, moved, affected))
+        }
+        None => {
+            let mut small: Vec<(u64, String, u64)> = survey
+                .data_reach
+                .iter()
+                .filter(|(b, tags)| movable(b, tags) && stored(b) < opts.small_block)
+                .map(|(b, _)| (stored(b), b.clone(), live_of(b)))
+                .collect();
+            small.sort();
+            let mut groups = group(small.into_iter().map(|(_, b, live)| (b, live)).collect());
+            // A folder's tree blocks on their own: its index is rewritten
+            // with no data moved.
+            for t in &eligible {
+                groups.entry(vec![t.to_string()]).or_default();
+            }
+            let mut pick: Option<Merge> = None;
+            for (tags, (picked, moved)) in groups {
+                let affected: HashSet<String> = tags.into_iter().collect();
+                let (_, upload, old_tree) = cost(&picked, moved, &affected);
+                let written = usize::from(!picked.is_empty())
+                    + index_of(&affected).div_ceil(opts.tree_block_len.max(1)).max(1) as usize;
+                let saved = (picked.len() + old_tree.len()).saturating_sub(written);
+                if saved < opts.min_blocks_saved.max(1) {
+                    continue;
+                }
+                if !affordable(upload) {
+                    too_big = true;
+                    continue;
+                }
+                if pick.as_ref().is_none_or(|m| saved > m.saved || (saved == m.saved && upload < m.upload)) {
+                    pick = Some(Merge { saved, upload, picked, moved, affected });
+                }
+            }
+            pick.map(|m| {
+                merged = true;
+                (m.picked, m.moved, m.affected)
+            })
+        }
     };
-    let (freed, _, affected, old_tree) = cost(&picked, moved);
-    let index_upload: u64 = affected.iter().map(|t| survey.index_bytes.get(t).copied().unwrap_or(0)).sum();
+    let Some((picked, moved, affected)) = choice else {
+        return Ok(RepackStats::skip(if too_big { "it would go over the storage allowance" } else { repack_why }));
+    };
+    let (freed, _, old_tree) = cost(&picked, moved, &affected);
+    let index_upload = index_of(&affected);
     let picked_set: HashSet<&str> = picked.iter().map(String::as_str).collect();
 
     // A coordinator without the swap call answers this no-op swap with an
@@ -318,7 +397,7 @@ pub fn repack<S: BlockStore, I: SnapshotIndex>(
     // reads to check.
     let mut checked: HashSet<Vec<(String, u64, u64)>> = HashSet::new();
     let mut seen_nodes: HashSet<String> = HashSet::new();
-    for (r, h) in headers.iter().filter(|(r, _)| affected.contains(&r.source_tag)) {
+    for (r, h) in headers.iter().filter(|(r, _)| !picked.is_empty() && affected.contains(&r.source_tag)) {
         let mut stack = vec![h.root.clone()];
         while let Some(n) = stack.pop() {
             if !seen_nodes.insert(n.hash.clone()) {
@@ -357,26 +436,36 @@ pub fn repack<S: BlockStore, I: SnapshotIndex>(
     }
 
     // Pack into one new block, then check what it really costs before
-    // finishing it: an unfinished block is never stored.
+    // finishing it: an unfinished block is never stored. A merge of tree
+    // blocks alone writes no data block.
     let _repacking = Repacking::on(store);
-    let mut packer = DataPacker::new(store, key, opts.encode.clone(), opts.block_len.saturating_add(1), opts.frame_len);
     let mut moved_to: HashMap<(String, u64, u64), Vec<Extent>> = HashMap::new();
-    for b in &picked {
-        for (&off, &(len, _)) in &survey.live[b] {
-            let new = packer.pack_bytes(&bytes[&(b.clone(), off)])?;
-            moved_to.insert((b.clone(), off, len), new);
+    let mut data_block = None;
+    if !picked.is_empty() {
+        let mut packer =
+            DataPacker::new(store, key, opts.encode.clone(), opts.block_len.saturating_add(1), opts.frame_len);
+        for b in &picked {
+            for (&off, &(len, _)) in &survey.live[b] {
+                let new = packer.pack_bytes(&bytes[&(b.clone(), off)])?;
+                moved_to.insert((b.clone(), off, len), new);
+            }
         }
-    }
-    drop(bytes);
-    let data_block = moved_to.values().flatten().next().map(|x| x.block.clone());
-    if let Some(z) = packer.compressed_len()? {
-        let exact = z + z / 4096 + row + index_upload;
-        if !pays(freed, exact, opts.gain) || !affordable(exact) {
-            packer.abandon();
-            return Ok(RepackStats::skip("repacking now would free too little for what it uploads"));
+        drop(bytes);
+        data_block = moved_to.values().flatten().next().map(|x| x.block.clone());
+        if let Some(z) = packer.compressed_len()? {
+            let exact = z + z / 4096 + row + index_upload;
+            // A merge frees few bytes by design: only the allowance applies.
+            if (!merged && !pays(freed, exact, opts.gain)) || !affordable(exact) {
+                packer.abandon();
+                return Ok(RepackStats::skip(if merged {
+                    "it would go over the storage allowance"
+                } else {
+                    "repacking now would free too little for what it uploads"
+                }));
+            }
         }
+        packer.finish_block()?;
     }
-    packer.finish_block()?;
 
     // Every snapshot of the affected folders gets a whole new index.
     let mut tree = TreeWriter::new(store, key, opts.encode.clone(), opts.tree_block_len);
@@ -393,7 +482,7 @@ pub fn repack<S: BlockStore, I: SnapshotIndex>(
     written.extend(data_block);
     drop(_repacking);
 
-    let mut stats = RepackStats { moved_bytes: moved, ..RepackStats::default() };
+    let mut stats = RepackStats { moved_bytes: moved, merged, ..RepackStats::default() };
     for (r, header) in &swaps {
         match repo.swap_header(r, header) {
             Ok(()) => stats.snapshots_swapped += 1,
@@ -433,6 +522,7 @@ pub fn repack<S: BlockStore, I: SnapshotIndex>(
         return Ok(stats);
     }
     stats.stored_written = written.iter().filter_map(|b| sizes.get(b)).sum();
+    stats.blocks_written = written.len();
     for b in picked.iter().chain(&old_tree) {
         if live.contains(b) {
             continue;
@@ -449,6 +539,16 @@ pub fn repack<S: BlockStore, I: SnapshotIndex>(
         }
     }
     Ok(stats)
+}
+
+/// A merge candidate: blocks removed net, upload, the data blocks moved,
+/// their live bytes, and the folders whose index is rewritten.
+struct Merge {
+    saved: usize,
+    upload: u64,
+    picked: Vec<String>,
+    moved: u64,
+    affected: HashSet<String>,
 }
 
 /// Freed less uploaded is at least `gain` times uploaded.

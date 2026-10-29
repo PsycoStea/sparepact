@@ -411,6 +411,15 @@ pub fn repack_line(s: &RepackStats) -> String {
     match &s.skipped {
         Some(why) if s.snapshots_swapped == 0 => format!("nothing repacked: {why}"),
         Some(why) => format!("repack pointed {} snapshot(s) at new blocks but stopped: {why}", s.snapshots_swapped),
+        // Merging frees few bytes: what changes is how many blocks, each 16
+        // pieces, the network holds (research/merge-small-blocks.md).
+        None if s.merged => format!(
+            "merged {} small block(s) into {}: {} fewer pieces on the network (uploaded {:.1} MB)",
+            s.blocks_deleted,
+            s.blocks_written,
+            s.blocks_deleted.saturating_sub(s.blocks_written) * sparepact_core::suite::TOTAL_SHARDS,
+            s.stored_written as f64 / 1e6
+        ),
         None => format!(
             "repacked {} block(s): wrote {:.1} MB, freed {:.1} MB",
             s.blocks_repacked,
@@ -849,6 +858,14 @@ pub fn describe(state: &State, t: i64) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_merge_is_reported_in_pieces_not_bytes() {
+        let s = RepackStats { merged: true, blocks_deleted: 9, blocks_written: 2, stored_written: 18_300_000, ..RepackStats::default() };
+        assert_eq!(repack_line(&s), "merged 9 small block(s) into 2: 112 fewer pieces on the network (uploaded 18.3 MB)");
+        let r = RepackStats { blocks_repacked: 2, stored_written: 9_000_000, stored_freed: 68_700_000, ..RepackStats::default() };
+        assert_eq!(repack_line(&r), "repacked 2 block(s): wrote 9.0 MB, freed 68.7 MB");
+    }
 
     /// Repack waits for every other device that backs up to run a version
     /// that never copies from another device's snapshots.
