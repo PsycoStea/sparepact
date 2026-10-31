@@ -34,6 +34,8 @@ sparepact-protocol = { path = "../sparepact-protocol" }
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# The compression speed probe (autobackup::zstd_level); the same zstd as sparepact-core.
+zstd = "0.13"
 # Checks update manifests against the release key (docs/research/packaging.md).
 minisign-verify = "0.2"
 axum = "0.8"

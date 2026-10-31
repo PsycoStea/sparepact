@@ -1,0 +1,13 @@
+# ChaCha20's NEON code on ARM. `chacha20` 0.9 (under `chacha20poly1305`
+# 0.10) uses it only with this flag; without it, ARM gets the portable code,
+# about 29% slower on a Pi. Same bytes either way: tests/suite1.rs in
+# sparepact-core checks them against pieces written on x86
+# (docs/research/algorithm-suite.md). Drop once `chacha20poly1305` 0.11
+# (`chacha20` 0.10, NEON by default) is in.
+#
+# A RUSTFLAGS variable replaces these, so release builds must not set one.
+[target.aarch64-unknown-linux-gnu]
+rustflags = ["--cfg", "chacha20_force_neon"]
+
+[target.aarch64-apple-darwin]
+rustflags = ["--cfg", "chacha20_force_neon"]

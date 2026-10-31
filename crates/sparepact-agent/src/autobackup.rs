@@ -78,6 +78,70 @@ pub fn options(f: &FolderConfig) -> BackupOptions {
     }
 }
 
+/// Level-3 compression slower than this (MB/s on one core, [`compress_speed`])
+/// makes backups use level 1 (docs/research/algorithm-suite.md).
+const SLOW_CPU_MB_S: f64 = 50.0;
+
+/// The zstd level this device writes blocks at: 1 on a slow processor, where
+/// level 3 limits the whole backup (a Pi Zero 2 W compresses at about 15
+/// MB/s at 3 and 44 at 1), else the suite's default. Readers decode any
+/// level, so nothing records it. Measured once per process; call it from a
+/// blocking thread (it takes about 0.3 s on a Pi).
+pub fn zstd_level() -> i32 {
+    static LEVEL: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *LEVEL.get_or_init(|| {
+        // Lab knob `SPAREPACT_LAB_ZSTD_LEVEL`: force a level.
+        if let Some(l) = std::env::var("SPAREPACT_LAB_ZSTD_LEVEL").ok().and_then(|v| v.parse().ok()) {
+            return l;
+        }
+        let mb_s = compress_speed();
+        let level = level_for(mb_s);
+        info!(mb_s = format!("{mb_s:.0}"), level, "compression level for this processor");
+        level
+    })
+}
+
+fn level_for(mb_s: f64) -> i32 {
+    if mb_s < SLOW_CPU_MB_S { 1 } else { sparepact_core::suite::DEFAULT_ZSTD_LEVEL }
+}
+
+/// MB/s compressing 4 MB like a typical backup (text, code and
+/// incompressible bytes, in 1 MB frames as blocks are written) at level 3,
+/// the better of two runs.
+fn compress_speed() -> f64 {
+    let mut sample = Vec::with_capacity(4 << 20);
+    let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut next = || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    const WORDS: [&str; 16] = [
+        "the", "backup", "fn", "return", "folder", "let", "file", "if", "piece", "{", "}", "self", "0x1f", "error", "=", ";",
+    ];
+    while sample.len() < 4 << 20 {
+        if sample.len() % (1 << 20) < 3 << 18 {
+            let w = WORDS[(next() % 16) as usize];
+            sample.extend_from_slice(w.as_bytes());
+            sample.push(if next() % 8 == 0 { b'\n' } else { b' ' });
+        } else {
+            sample.extend_from_slice(&next().to_le_bytes());
+        }
+    }
+    sample.truncate(4 << 20);
+    let level = sparepact_core::suite::DEFAULT_ZSTD_LEVEL;
+    (0..2)
+        .map(|_| {
+            let t = Instant::now();
+            for f in sample.chunks(1 << 20) {
+                std::hint::black_box(zstd::bulk::compress(f, level).unwrap_or_default());
+            }
+            sample.len() as f64 / t.elapsed().as_secs_f64().max(1e-9) / 1e6
+        })
+        .fold(0.0, f64::max)
+}
+
 /// The folders whose latest snapshot a backup of `path` looks in for
 /// content already stored (research/account-dedup.md): this device's other
 /// folders. Only this device snapshots them, under the same lock.
@@ -277,6 +341,7 @@ pub async fn run_or_hold(
     let rt = tokio::runtime::Handle::current();
     let (repo, result) = tokio::task::spawn_blocking(move || {
         let _lock = lock;
+        opts.encode.zstd_level = zstd_level();
         // After a coordinator database restore, claim what it lacks first, so
         // the run finds its parent snapshot and doesn't start over.
         crate::claim::try_claim(&repo, &key, &recovery.0, &recovery.1, &rt);
@@ -354,7 +419,9 @@ pub fn run_repack(
         Ok(None) => {}
         Err(e) => return Err(e.context("checking the account's other devices")),
     }
-    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| repack(repo, key, opts, now())))
+    let mut opts = opts.clone();
+    opts.encode.zstd_level = zstd_level();
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| repack(repo, key, &opts, now())))
         .unwrap_or_else(|_| Err(anyhow::anyhow!("repack stopped unexpectedly")));
     let drained = repo.store().wait_uploads();
     r.and_then(|s| drained.map(|()| s))
@@ -1039,6 +1106,22 @@ mod tests {
     #[test]
     fn retention_follows_stars() {
         assert_eq!((keep_days(1), keep_days(2), keep_days(3), keep_days(5)), (14, 14, 30, 30));
+    }
+
+    #[test]
+    fn a_slow_processor_compresses_at_level_1() {
+        assert_eq!(level_for(15.0), 1, "a Pi Zero 2 W");
+        assert_eq!(level_for(49.9), 1);
+        assert_eq!(level_for(50.0), 3);
+        assert_eq!(level_for(250.0), 3, "Intel and AMD");
+    }
+
+    /// Calibrates [`compress_speed`]'s sample against a real corpus:
+    /// `cargo test --release -p sparepact-agent compress_speed_of_this_machine -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn compress_speed_of_this_machine() {
+        println!("sample at level 3: {:.0} MB/s -> level {}", compress_speed(), level_for(compress_speed()));
     }
 
     #[test]
