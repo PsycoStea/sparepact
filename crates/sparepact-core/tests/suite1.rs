@@ -59,6 +59,27 @@ fn fixtures() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/suite1")
 }
 
+/// The fixtures, built in, so a test binary copied to another machine (the
+/// Mac, a Pi, the Windows lab VM) carries them.
+const PIECES: [&[u8]; suite::TOTAL_SHARDS] = [
+    include_bytes!("fixtures/suite1/piece-00"),
+    include_bytes!("fixtures/suite1/piece-01"),
+    include_bytes!("fixtures/suite1/piece-02"),
+    include_bytes!("fixtures/suite1/piece-03"),
+    include_bytes!("fixtures/suite1/piece-04"),
+    include_bytes!("fixtures/suite1/piece-05"),
+    include_bytes!("fixtures/suite1/piece-06"),
+    include_bytes!("fixtures/suite1/piece-07"),
+    include_bytes!("fixtures/suite1/piece-08"),
+    include_bytes!("fixtures/suite1/piece-09"),
+    include_bytes!("fixtures/suite1/piece-10"),
+    include_bytes!("fixtures/suite1/piece-11"),
+    include_bytes!("fixtures/suite1/piece-12"),
+    include_bytes!("fixtures/suite1/piece-13"),
+    include_bytes!("fixtures/suite1/piece-14"),
+    include_bytes!("fixtures/suite1/piece-15"),
+];
+
 fn key() -> MasterKey {
     MasterKey::from_bytes([3u8; 32])
 }
@@ -68,7 +89,7 @@ fn pieces_written_on_x86_decode_here() {
     let want = blake3::hash(&input(FIXTURE_LEN));
     // All data pieces, then 4 missing so Reed-Solomon has to rebuild them.
     for pick in [(0..10).collect::<Vec<usize>>(), (4..14).collect()] {
-        let pieces = pick.iter().map(|i| Cursor::new(fs::read(fixtures().join(format!("piece-{i:02}"))).unwrap())).collect();
+        let pieces = pick.iter().map(|&i| Cursor::new(PIECES[i])).collect();
         let mut out = Vec::new();
         let r = decode_block(&key(), pieces, &mut out).unwrap();
         assert!(r.rejected.is_empty(), "{:?}", r.rejected);
