@@ -1,6 +1,6 @@
 # Sparepact: A Tool, Not a Weapon
 
-> Draft v0.1 (2026-09-28). This is our public position on how the network can be misused and what we do about it. It will be reviewed by a lawyer before public beta.
+> Draft v0.1 (2026-09-28; updated 2026-11-02 to say what the alpha does today). This is our public position on how the network can be misused and what we do about it. It will be reviewed by a lawyer before public beta.
 
 ## What this network is
 
@@ -12,8 +12,8 @@ We made choices that make this network **bad for spreading anything**, including
 
 - **No sharing.** There are no share links, no public folders, and no way to browse what's stored. You can only download your own files.
 - **Download limits.** Each account can download up to 1.5× what it stores in any 30 days (at least 5 GB). That's enough to restore everything, with room for retries. Repairing your backups doesn't count, and your backups keep running when you reach the limit. It isn't enough to hand out an account's login as a distribution channel.
-- **Device limits.** Each account has a small number of devices, and a new device has to be approved from one you already have. Removing a device and adding a new one doesn't reset anything: penalties, uptime and how long you've been donating belong to the account.
-- **Accountable accounts.** Every account has a verified email address.
+- **Device limits.** Each account has a small number of devices that back up (3 to 5, depending on its standing), and a new device has to be approved from one you already have. Removing a device and adding a new one doesn't reset anything: penalties, uptime and how long you've been donating belong to the account.
+- **Accountable accounts.** During the alpha, sign-up is by invite only. Email addresses aren't verified yet; that comes before the public beta.
 
 ## We can't see your files, and that cuts both ways
 
@@ -29,10 +29,10 @@ We act on **valid legal orders**. When we receive one:
 
 | We can hand over | We can't hand over | We can do |
 |---|---|---|
-| The account's email address | The contents of any file, because they're encrypted and we never have the key | Suspend the account |
-| Payment records (paid accounts) | | Delete all of the account's stored data from the network |
+| The account's email address | The contents of any file, because they're encrypted and we never have the key | Suspend the account (the tool for this comes before the public beta) |
+| Payment records (paid accounts) | | Delete all of the account's stored data from the network (likewise) |
 | The account's list of devices | | |
-| IP addresses from the last 30 days (we don't keep them longer) | | |
+| The IP address each of the account's devices last connected from. We keep only the latest one per device, removed devices included; it's deleted with the account, and copies in our database backups are normally gone within 35 days. Our servers don't log users' addresses (Cloudflare, which carries the traffic, handles them under its own policy). | | |
 
 If someone reports an account to us, we can't judge the report ourselves, because we can't see the content. We pass it on to the relevant authorities and act if they tell us to. That also protects users from people trying to get their accounts shut down through false reports.
 
@@ -44,7 +44,7 @@ Thank you. The network runs on people like you. Here is what donating means:
 
 - Your computer stores **encrypted pieces of other people's backups**. Each piece is a scrambled fragment of part of a file. You can't open it, you can't choose what you get, and no single piece is usable on its own.
 - You never view or share anyone else's files, and you can never restore them.
-- **Repair duty (trusted donors only, on unless you turn it off):** if someone's pieces go missing and their own devices have been away for a day, a trusted donor's device may be asked to rebuild them. It briefly holds encrypted pieces of their backup (never the key), rebuilds the missing ones, sends them to other donors, then deletes what it fetched. It can't read anything. For that one job it learns the block's ID, its size and which devices hold its pieces, nothing about the files. It uses some bandwidth (roughly 70–100 MB per job) and the work is recorded for credit. Turn it off with `sparepact-agent repair-duty off`.
+- **Repair duty (trusted donors only, on unless you turn it off):** if someone's pieces go missing and the devices that back up their files have been away for a day, a trusted donor's device may be asked to rebuild them. It briefly holds encrypted pieces of their backup (never the key), rebuilds the missing ones, sends them to other donors, then deletes what it fetched. It can't read anything. For that one job it learns the block's ID, its size and which devices hold its pieces, nothing about the files. It uses some bandwidth (roughly 70–100 MB per job). The work is recorded; credit for it comes later. Turn it off on the app's Donating page, or with `sparepact-agent repair-duty off`.
 - **Be aware:** if a law enforcement investigation involved data on the network, devices that store pieces could in principle be examined or seized, even though donors have done nothing wrong. We think this is unlikely, and we'll be open with donors about any request that affects them, as far as the law allows. We'd rather tell you than have you find out later.
 - You can stop at any time. Use **"Leave properly"** and your pieces are moved elsewhere before you go.
 
