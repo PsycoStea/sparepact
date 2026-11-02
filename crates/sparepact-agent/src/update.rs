@@ -13,8 +13,8 @@
 //!    `.prev` binary is put back and that version is skipped.
 //!
 //! Never to the same or an older version: an old manifest stays validly
-//! signed. Where the binary isn't writable (`.deb`, lab donors) or
-//! `SPAREPACT_UPDATES=notify` (Docker), it only tells.
+//! signed. Where the binary isn't writable (`.deb`, lab donors), in Docker
+//! (`SPAREPACT_PACKAGE=docker`) or with updates set to `notify`, it only tells.
 //!
 //! ```text
 //! update.json   last check, latest version, an update waiting for its

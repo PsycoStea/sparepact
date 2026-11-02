@@ -148,7 +148,7 @@ pub async fn join(
     dev.check()?;
     let reg = dev.registration();
     if reg.can_backup && master.is_none() {
-        bail!("a device that backs up needs the account's master key: give the recovery kit (or choose donate-only)");
+        bail!("a device that backs up needs the account's master key: give the recovery kit (or set it up without backing up: untick \"back up folders on this device\", or `--no-backup`)");
     }
     let key = DeviceKey::generate();
     let coord = Coordinator::new(coordinator, DeviceKey::from_bytes(key.to_bytes()));

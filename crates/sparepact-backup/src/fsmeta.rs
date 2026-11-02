@@ -246,7 +246,6 @@ fn not_utf8() -> std::io::Error {
 
 /// A Windows target as stored: `/` between parts, and a drive path without
 /// its `\\?\` prefix (`\\?\C:\x` -> `C:/x`).
-#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn stored_target(t: &str) -> String {
     let t = match t.strip_prefix(r"\\?\") {
         Some(rest) if rest.as_bytes().get(1) == Some(&b':') => rest,

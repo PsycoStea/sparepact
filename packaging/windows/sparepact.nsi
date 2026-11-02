@@ -192,7 +192,7 @@ Function un.onInit
     Pop $0
     Pop $1
     ${If} $0 == 0
-      MessageBox MB_OKCANCEL|MB_ICONEXCLAMATION "This PC holds pieces of other people's backups. Before removing Sparepact, run `sparepact-agent leave` so the network can move them first. Removing it without leaving costs the account's held-back credit.$\n$\nRemove Sparepact anyway?" /SD IDOK IDOK +2
+      MessageBox MB_OKCANCEL|MB_ICONEXCLAMATION "This PC holds pieces of other people's backups. Before removing Sparepact, open Sparepact and use Devices, Leave properly, so the network can move them to other donors first. Otherwise they're rebuilt elsewhere, which takes longer and uses other people's bandwidth.$\n$\nRemove Sparepact anyway?" /SD IDOK IDOK +2
       Abort
     ${EndIf}
     MessageBox MB_YESNO|MB_DEFBUTTON2 "Also delete this PC's Sparepact data ($StateDir)?$\n$\nKeep it if you might install Sparepact again: it picks up where it left off." /SD IDNO IDNO +2

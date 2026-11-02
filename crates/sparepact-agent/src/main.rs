@@ -134,7 +134,8 @@ enum Cmd {
         path: Option<String>,
     },
     /// Manage where donated space lives (one or more drives). Stop the
-    /// running agent first; restart it afterwards.
+    /// Sparepact service first and start it again afterwards (the app's
+    /// Donating page does this for you).
     Location {
         #[command(subcommand)]
         cmd: LocationCmd,
@@ -168,13 +169,14 @@ enum Cmd {
         #[arg(value_parser = ["on", "off"])]
         setting: Option<String>,
     },
-    /// Make a new recovery kit for this account (a backup device only). The
+    /// Make a new recovery kit for this account (on a backup device, if the
+    /// account has one). The
     /// first one takes effect at once; a replacement after 24 h, so a stolen
     /// device can't quietly swap it (your other devices can cancel it).
     RecoveryKit,
     /// Updates: shows this version and what's available, or sets whether new
     /// versions install themselves (`auto`, the default) or are only
-    /// announced (`notify`). Restart the service to apply.
+    /// announced (`notify`). Applies at the next update check.
     Updates {
         #[arg(value_parser = ["auto", "notify"])]
         setting: Option<String>,
@@ -208,10 +210,13 @@ enum Cmd {
         #[arg(long, conflicts_with = "yes")]
         cancel: bool,
     },
-    /// Drop expired snapshots and delete blocks nothing needs.
+    /// Remove versions older than the retention (14 days, 30 at ★3+), delete
+    /// blocks nothing needs, then repack partly-empty blocks.
     Prune {
-        #[arg(long, default_value_t = DEFAULT_RETENTION_SECS / 86_400)]
-        keep_days: i64,
+        /// Days to keep replaced versions (default: this account's
+        /// retention, as the service uses).
+        #[arg(long)]
+        keep_days: Option<i64>,
     },
     /// Remove Sparepact from this Mac (installed with the .pkg): stops the
     /// service and removes it, the program and the app shortcut. Your
@@ -245,7 +250,8 @@ enum FolderCmd {
         #[arg(long)]
         no_builtin_skips: bool,
     },
-    /// Stop backing this folder up (its existing backups stay until they expire).
+    /// Stop backing this folder up. Its older versions expire as usual; its
+    /// latest backup stays restorable and keeps counting toward the allowance.
     Remove { path: PathBuf },
     /// The folders, their skip lists and backup status.
     List,
@@ -262,8 +268,8 @@ enum FolderCmd {
 
 #[derive(Subcommand)]
 enum LimitsCmd {
-    /// The normal limits, in Mbps ("unlimited" to clear one). While this
-    /// device donates, a limit can't be below 2 Mbps.
+    /// The normal limits, in Mbps ("unlimited" to clear one). A limit can't
+    /// be below 1 Mbps, or 2 Mbps while this device donates.
     Set {
         #[arg(long)]
         up: Option<String>,
@@ -469,20 +475,22 @@ async fn real_main() -> Result<()> {
             for line in sparepact_agent::update::describe(&dir, &state.config.updates, &c.coordinator, now()) {
                 println!("{line}");
             }
-            // Older coordinators have no /v0/account: say nothing then.
-            if let Ok(acct) = coordinator(&state)?.get::<AccountStatus>("/v0/account").await {
-                if let Some(st) = &acct.standing {
-                    for line in sparepact_agent::standing::describe(st, &c.device_id, now()) {
-                        println!("{line}");
+            match coordinator(&state)?.get::<AccountStatus>("/v0/account").await {
+                Err(e) => println!("! couldn't get this account's standing: {}", sparepact_agent::coord::plain(&e)),
+                Ok(acct) => {
+                    if let Some(st) = &acct.standing {
+                        for line in sparepact_agent::standing::describe(st, &c.device_id, now()) {
+                            println!("{line}");
+                        }
                     }
-                }
-                if !acct.has_recovery_code {
-                    let here = c.can_backup || !list.devices.iter().any(|d| d.can_backup);
-                    let where_ = if here { "here" } else { "on one of your backup devices" };
-                    println!("! no recovery kit yet: run `sparepact-agent recovery-kit` {where_}");
-                }
-                for p in &acct.pending {
-                    println!("! pending: {}", describe(p, &c.device_id, now()));
+                    if !acct.has_recovery_code {
+                        let here = c.can_backup || !list.devices.iter().any(|d| d.can_backup);
+                        let where_ = if here { "here" } else { "on one of your backup devices" };
+                        println!("! no recovery kit yet: run `sparepact-agent recovery-kit` {where_}");
+                    }
+                    for p in &acct.pending {
+                        println!("! pending: {}", describe(p, &c.device_id, now()));
+                    }
                 }
             }
         }
@@ -616,7 +624,10 @@ async fn real_main() -> Result<()> {
                 }
                 FolderCmd::Remove { path } => {
                     autobackup::remove_folder(&mut state, &path)?;
-                    println!("removed {}; its backups stay restorable until they expire", path.display());
+                    println!(
+                        "removed {}; its older versions expire as usual, its latest backup stays restorable (and counts toward the allowance)",
+                        path.display()
+                    );
                 }
                 FolderCmd::List => {
                     let every = state.config.backup_interval_secs.unwrap_or(autobackup::DEFAULT_INTERVAL_SECS) / 60;
@@ -746,7 +757,7 @@ async fn real_main() -> Result<()> {
                 state.config.updates =
                     if s == "auto" { sparepact_agent::update::Mode::Auto } else { sparepact_agent::update::Mode::Notify };
                 state.save_config()?;
-                println!("updates: {s}; restart the Sparepact service to apply");
+                println!("updates: {s}; applies at the next update check");
             }
             for line in sparepact_agent::update::describe(&dir, &state.config.updates, &state.config.coordinator, now()) {
                 println!("{line}");
@@ -795,6 +806,11 @@ async fn real_main() -> Result<()> {
                 [] => bail!("no device {device} on this account (see `sparepact-agent status`)"),
                 _ => bail!("{device} matches several devices; give more of its ID"),
             };
+            if d.device_id == state.config.device_id
+                && let Some(why) = account_actions::own_removal_refused(state.config.can_donate)
+            {
+                bail!("{why}");
+            }
             let path = format!("/v0/devices/{}", d.device_id);
             match coord.send_maybe::<(), PendingChange>("DELETE", &path, None).await? {
                 None => println!("removed {} \"{}\"", &d.device_id[..8], d.name),
@@ -830,6 +846,18 @@ async fn real_main() -> Result<()> {
         }
         Cmd::Prune { keep_days } => {
             let state = State::load(&dir)?;
+            let keep_days = match keep_days {
+                Some(d) => d,
+                // The service's retention for this account's stars; the
+                // shorter one if the coordinator can't say.
+                None => match coordinator(&state)?.get::<AccountStatus>("/v0/account").await {
+                    Ok(AccountStatus { standing: Some(st), .. }) => sparepact_agent::autobackup::keep_days(st.stars),
+                    _ => {
+                        println!("couldn't get this account's stars: keeping {} days", DEFAULT_RETENTION_SECS / 86_400);
+                        DEFAULT_RETENTION_SECS / 86_400
+                    }
+                },
+            };
             let net = Net::open(&state, Lane::Own).await?;
             let lock = state.lock("prune")?;
             let key = state.master_key()?;
@@ -941,7 +969,7 @@ fn location(dir: &Path, cmd: LocationCmd) -> Result<()> {
         LocationCmd::Set { path, gb } => println!("{}", donate::change(&mut state, LocationChange::Set { path, gb })?),
         LocationCmd::Remove { path } => println!("{}", donate::change(&mut state, LocationChange::Remove { path })?),
     }
-    println!("Restart the agent (`run`, or the Sparepact donor task) to apply.");
+    println!("Start the Sparepact service again to apply.");
     Ok(())
 }
 
@@ -955,6 +983,14 @@ async fn leave(dir: &Path, status: bool, cancel: bool, no_wait: bool) -> Result<
     } else if status {
         account_actions::leave_status(&coord, id).await?
     } else {
+        // What leaving means for a backup device, before it starts (the app
+        // shows the same note). Only when the device list is known.
+        if let Ok(list) = coord.get::<DeviceList>("/v0/devices").await {
+            let others = list.devices.iter().filter(|d| d.can_backup && d.device_id != id).count();
+            if let Some(note) = account_actions::leave_note(state.config.can_backup, others) {
+                println!("{note}");
+            }
+        }
         account_actions::leave_start(&coord, id).await?
     };
     show(&first);

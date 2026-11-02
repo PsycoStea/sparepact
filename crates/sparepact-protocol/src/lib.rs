@@ -349,7 +349,9 @@ pub struct CheckinResponse {
     /// goes offline or comes back.
     #[serde(default)]
     pub reconcile: bool,
-    /// A device that is leaving properly: pieces to copy to new holders.
+    /// Pieces to copy to new holders: a device leaving properly, or pieces
+    /// that break the placement limits (per device or per connection) and
+    /// are spread out to other homes.
     #[serde(default)]
     pub moves: Vec<MoveJob>,
     /// Account changes waiting out their delay. Agents warn about them, so a
