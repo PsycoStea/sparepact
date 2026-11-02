@@ -93,8 +93,8 @@ pub struct RecoveryCodeSet {
 }
 
 /// `POST /v0/recover`, signed by a new device, when every device of the
-/// account is lost: proves the account with its recovery code and joins as a
-/// backup device (past the backup-device cap). Unless `keep_devices`, every
+/// account is lost: proves the account with its recovery code and joins as
+/// the device `device` describes (past the backup-device cap). Unless `keep_devices`, every
 /// other device is removed at once. The code is replaced by
 /// `new_recovery_code` straight away, and pending changes made by removed
 /// devices are cancelled.
