@@ -35,7 +35,7 @@ use sparepact_agent::{
     recovery::{Kit, describe},
     state::State,
 };
-use sparepact_backup::{DEFAULT_RETENTION_SECS, Kind, Repo, TreeReader, ask, prune, restore_choosing, scan, walk};
+use sparepact_backup::{Kind, Repo, TreeReader, ask, prune, restore_choosing, scan, walk};
 use sparepact_core::MasterKey;
 use sparepact_protocol::{
     AccountStatus, DeviceList, DeviceRegistration, LeaveStatus, LinkCode, PendingChange, RecoveryCodeSet,
@@ -848,13 +848,15 @@ async fn real_main() -> Result<()> {
             let state = State::load(&dir)?;
             let keep_days = match keep_days {
                 Some(d) => d,
-                // The service's retention for this account's stars; the
-                // shorter one if the coordinator can't say.
+                // The service's retention for this account's stars; if the
+                // coordinator can't say, the longest one: never delete what
+                // the service would keep.
                 None => match coordinator(&state)?.get::<AccountStatus>("/v0/account").await {
                     Ok(AccountStatus { standing: Some(st), .. }) => sparepact_agent::autobackup::keep_days(st.stars),
                     _ => {
-                        println!("couldn't get this account's stars: keeping {} days", DEFAULT_RETENTION_SECS / 86_400);
-                        DEFAULT_RETENTION_SECS / 86_400
+                        let days = sparepact_agent::autobackup::LONGEST_KEEP_DAYS;
+                        println!("couldn't get this account's stars: keeping {days} days");
+                        days
                     }
                 },
             };
