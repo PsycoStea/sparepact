@@ -942,7 +942,7 @@ fn set_link_time(path: &Path, t: SystemTime) -> io::Result<()> {
 /// ([`set_attrs`]), on the final file only.
 fn set_metadata(path: &Path, e: &Entry) -> io::Result<()> {
     let time = modified(e).and_then(|t| {
-        set_modified(path, e.kind, t)?;
+        set_modified(path, e.kind, t).map_err(|err| refused(err, t))?;
         held(path, t)
     });
     #[cfg(unix)]
@@ -1015,6 +1015,17 @@ mod win {
         }
         Ok(())
     }
+}
+
+/// Windows refuses a date its disk can't hold (before 1980 on exFAT and FAT)
+/// with "The parameter is incorrect": say what that means. Elsewhere the
+/// disk stores another date and [`held`] notices.
+fn refused(err: io::Error, t: SystemTime) -> io::Error {
+    if cfg!(windows) && err.raw_os_error() == Some(87) {
+        let when = utc(unix_secs(t));
+        return io::Error::other(format!("this disk can't hold its date, {when}; it keeps the time of the restore"));
+    }
+    err
 }
 
 /// A disk can store a date it can't hold as another one without an error
@@ -1223,6 +1234,14 @@ mod tests {
         held(&p, t + Duration::from_secs(1)).unwrap();
         let err = held(&p, t - Duration::from_secs(400 * 365 * 86_400)).unwrap_err().to_string();
         assert!(err.starts_with("this disk can't hold its date, 1624-") && err.ends_with("it shows 2023-11-14 22:13 UTC"), "{err}");
+    }
+
+    #[test]
+    fn windows_refusing_a_date_says_why() {
+        let t = UNIX_EPOCH - Duration::from_secs(315_619_200);
+        let err = refused(io::Error::from_raw_os_error(87), t).to_string();
+        assert_eq!(err.starts_with("this disk can't hold its date, 1960-01-01 00:00 UTC"), cfg!(windows), "{err}");
+        assert_eq!(refused(io::Error::from_raw_os_error(5), t).raw_os_error(), Some(5));
     }
 
     #[test]

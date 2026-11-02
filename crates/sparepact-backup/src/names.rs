@@ -8,7 +8,8 @@
 //! anything ([`Folder::plan`]):
 //! - a name Windows can't hold gets `_` for what it can't hold
 //!   ([`windows_safe`]): before creating on Windows, after a failed create
-//!   elsewhere;
+//!   elsewhere; a trailing dot also before creating on a disk that drops it
+//!   without an error (Linux's exFAT driver);
 //! - two names that are one name on this disk, or a name already in the
 //!   restore folder, are both kept: the one from the backup becomes
 //!   `name (2).ext` (what the conflict prompt does when there's no one to ask)
@@ -39,14 +40,18 @@ pub struct Rules {
     pub fold_case: bool,
     /// The Unicode forms of a name (NFC, NFD) are one name.
     pub fold_unicode: bool,
+    /// A name's trailing dots are dropped without an error (Linux's exFAT
+    /// driver does what Windows does), so `notes.` would quietly become
+    /// `notes`: those dots get `_` before anything is created.
+    pub drops_trailing_dots: bool,
 }
 
 impl Rules {
     /// This OS's rules, and what the folder at `dir` (which must exist)
     /// treats as one name.
     pub fn probe(dir: &Path) -> Rules {
-        let (fold_case, fold_unicode) = probe_folding(dir);
-        Rules { windows: cfg!(windows), fold_case, fold_unicode }
+        let (fold_case, fold_unicode, drops_trailing_dots) = probe_folding(dir);
+        Rules { windows: cfg!(windows), fold_case, fold_unicode, drops_trailing_dots }
     }
 
     /// Names with the same key are one name on the target.
@@ -59,19 +64,27 @@ impl Rules {
 }
 
 /// Creates a temporary file in `dir` and looks for its upper-case and NFD
-/// variants. If the probe can't run, both kinds of folding are assumed: a
-/// wrong guess that way only renames, the other way would overwrite.
-fn probe_folding(dir: &Path) -> (bool, bool) {
+/// variants, then one named with a trailing dot and looks for it without the
+/// dot. If the probe can't run, all three are assumed: a wrong guess that way
+/// only renames, the other way would overwrite.
+fn probe_folding(dir: &Path) -> (bool, bool, bool) {
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
     let name = format!(".sparepact-probe-{:x}{nanos:x}-\u{e9}", std::process::id());
     let path = dir.join(&name);
-    if fs::OpenOptions::new().write(true).create_new(true).open(&path).is_err() {
-        return (true, true);
+    let create = |p: &Path| fs::OpenOptions::new().write(true).create_new(true).open(p).is_ok();
+    if !create(&path) {
+        return (true, true, true);
     }
     let exists = |n: String| fs::symlink_metadata(dir.join(n)).is_ok();
     let folds = (exists(name.to_uppercase()), exists(name.nfd().collect()));
     let _ = fs::remove_file(&path);
-    folds
+    let dotted = dir.join(format!("{name}."));
+    if !create(&dotted) {
+        return (folds.0, folds.1, true);
+    }
+    let drops = exists(name.clone());
+    let _ = fs::remove_file(if drops { &path } else { &dotted });
+    (folds.0, folds.1, drops)
 }
 
 /// Why a name can't be restored on any target: it would leave its folder,
@@ -249,7 +262,14 @@ impl Folder {
         if let Some(why) = unusable(name) {
             return Err(why);
         }
-        let fitted = if self.rules.windows { windows_safe(name) } else { Cow::Borrowed(name) };
+        let fitted = if self.rules.windows {
+            windows_safe(name)
+        } else if self.rules.drops_trailing_dots && name.ends_with('.') {
+            let kept = name.trim_end_matches('.').len();
+            Cow::Owned(format!("{}{}", &name[..kept], "_".repeat(name.len() - kept)))
+        } else {
+            Cow::Borrowed(name)
+        };
         let mut parts = Path::new(fitted.as_ref()).components();
         if !matches!(parts.next(), Some(Component::Normal(_))) || parts.next().is_some() {
             return Err("the backup holds a name that isn't a file name");
@@ -302,9 +322,12 @@ pub(crate) fn numbered(name: &str, n: u32, is_dir: bool) -> String {
 mod tests {
     use super::*;
 
-    const PLAIN: Rules = Rules { windows: false, fold_case: false, fold_unicode: false };
-    const WINDOWS: Rules = Rules { windows: true, fold_case: true, fold_unicode: false };
-    const MAC: Rules = Rules { windows: false, fold_case: true, fold_unicode: true };
+    const PLAIN: Rules = Rules { windows: false, fold_case: false, fold_unicode: false, drops_trailing_dots: false };
+    const WINDOWS: Rules = Rules { windows: true, fold_case: true, fold_unicode: false, drops_trailing_dots: true };
+    const MAC: Rules = Rules { windows: false, fold_case: true, fold_unicode: true, drops_trailing_dots: false };
+    /// Linux onto an exFAT stick: case folds, trailing dots are dropped.
+    const EXFAT_ON_LINUX: Rules =
+        Rules { windows: false, fold_case: true, fold_unicode: false, drops_trailing_dots: true };
 
     fn names(rules: Rules, existing: &[(&str, bool)], entries: &[(&str, bool)]) -> Vec<String> {
         Folder::new(rules, existing.iter().copied())
@@ -365,6 +388,16 @@ mod tests {
     #[test]
     fn windows_renames_before_creating() {
         assert_eq!(names(WINDOWS, &[], &[("a:b", false), ("aux", true)]), ["a_b", "aux_"]);
+    }
+
+    #[test]
+    fn a_disk_that_drops_trailing_dots_gets_them_renamed_before_creating() {
+        // Linux's exFAT driver would store `notes.` as `notes` without an error.
+        let e = [("notes.", false), ("notes", false), ("a..", true), ("v1.2", false), ("x. y", false)];
+        assert_eq!(names(EXFAT_ON_LINUX, &[], &e), ["notes_", "notes", "a__", "v1.2", "x. y"]);
+        let p = Folder::new(EXFAT_ON_LINUX, []).plan(&[("notes.", false)]).remove(0).unwrap();
+        assert_eq!(p.reason(), Some("this disk can't use that name"));
+        assert_eq!(names(PLAIN, &[], &[("notes.", false)]), ["notes."]);
     }
 
     #[test]
@@ -478,9 +511,9 @@ mod tests {
         let r = Rules::probe(d.path());
         assert_eq!(r.windows, cfg!(windows));
         if cfg!(target_os = "linux") {
-            assert!(!r.fold_case && !r.fold_unicode, "tmp on ext4/tmpfs folds nothing");
+            assert!(!r.fold_case && !r.fold_unicode && !r.drops_trailing_dots, "tmp on ext4/tmpfs folds nothing");
         }
-        assert_eq!(fs::read_dir(d.path()).unwrap().count(), 0, "probe file removed");
-        assert_eq!(probe_folding(&d.path().join("missing")), (true, true));
+        assert_eq!(fs::read_dir(d.path()).unwrap().count(), 0, "probe files removed");
+        assert_eq!(probe_folding(&d.path().join("missing")), (true, true, true));
     }
 }
