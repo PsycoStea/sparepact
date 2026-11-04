@@ -903,9 +903,9 @@ fn an_interrupted_backup_resumes_from_its_checkpoint() {
 use sparepact_backup::restore::restore_with;
 
 #[cfg(unix)]
-const ONTO_WINDOWS: Rules = Rules { windows: true, fold_case: true, fold_unicode: false };
+const ONTO_WINDOWS: Rules = Rules { windows: true, fold_case: true, fold_unicode: false, drops_trailing_dots: true };
 #[cfg(unix)]
-const ONTO_MAC: Rules = Rules { windows: false, fold_case: true, fold_unicode: true };
+const ONTO_MAC: Rules = Rules { windows: false, fold_case: true, fold_unicode: true, drops_trailing_dots: false };
 #[cfg(unix)]
 const NFC: &str = "caf\u{e9}.txt";
 #[cfg(unix)]
