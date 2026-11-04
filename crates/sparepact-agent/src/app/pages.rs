@@ -191,7 +191,12 @@ pub async fn home(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
             }
         }
         Some(Err(e)) => {
-            write!(h, r#"<div class="card warn">Can't reach the coordinator right now ({}). Backups and donating carry on and catch up later.</div>"#, esc(&format!("{e:#}"))).unwrap();
+            let why = if crate::coord::unreachable(e) {
+                "Can't reach Sparepact's server right now.".to_string()
+            } else {
+                format!("Couldn't get this account's details: {}.", crate::coord::plain(e))
+            };
+            write!(h, r#"<div class="card warn">{} Backups and donating carry on and catch up later.</div>"#, esc(&why)).unwrap();
         }
     }
     if state.config.left_at.is_some() {
@@ -497,7 +502,7 @@ pub async fn folders(AxState(ctx): AxState<Ctx>, me: Me, Query(q): Query<PickQue
             h,
             r#"<div class="row"><form class="inline" method="post" action="/folders/skip">{c}<input type="hidden" name="path" value="{p}"><input type="text" name="pattern" placeholder="e.g. *.iso or Videos/Raw" required> <button class="plain" name="op" value="add">Skip this</button> <button class="plain" name="op" value="remove">Stop skipping</button></form>
 <form class="inline" method="post" action="/folders/skip">{c}<input type="hidden" name="path" value="{p}"><input type="hidden" name="pattern" value=""><button class="plain" name="op" value="{toggle}">{toggle_label}</button></form>
-<form class="inline" method="post" action="/folders/remove" onsubmit="return confirm('Stop backing up this folder? Its backups stay restorable until they expire.')">{c}<input type="hidden" name="path" value="{p}"><button class="plain">Stop backing up</button></form></div></div>"#,
+<form class="inline" method="post" action="/folders/remove" onsubmit="return confirm('Stop backing up this folder? Its older versions expire as usual; its latest backup stays restorable and keeps counting toward your allowance.')">{c}<input type="hidden" name="path" value="{p}"><button class="plain">Stop backing up</button></form></div></div>"#,
             c = csrf_input(&me),
             toggle = if f.builtin_skips { "builtin-off" } else { "builtin-on" },
             toggle_label = if f.builtin_skips { "Turn the built-in list off" } else { "Turn the built-in list on" },
@@ -535,7 +540,7 @@ pub async fn folder_add(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<Folder
     let skip: Vec<String> = f.skip.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
     let msg = match autobackup::add_folder(&mut state, Path::new(f.path.trim()), skip, f.builtin.is_some()) {
         Ok(p) => format!("Added {}. It's backed up within a minute, then on schedule.", esc(&p.display().to_string())),
-        Err(e) => format!("Not added: {}", esc(&format!("{e:#}"))),
+        Err(e) => format!("Not added: {}", esc(&crate::coord::plain(&e))),
     };
     ctx.flash(&me, msg);
     see_other("/folders")
@@ -551,8 +556,11 @@ pub async fn folder_remove(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<Pat
     checked!(ctx, me, f.csrf);
     let Some(mut state) = load(&ctx) else { return see_other("/setup") };
     let msg = match autobackup::remove_folder(&mut state, Path::new(&f.path)) {
-        Ok(()) => format!("Stopped backing up {}. Its backups stay restorable until they expire.", esc(&f.path)),
-        Err(e) => format!("Not removed: {}", esc(&format!("{e:#}"))),
+        Ok(()) => format!(
+            "Stopped backing up {}. Its older versions expire as usual; its latest backup stays restorable and keeps counting toward your allowance.",
+            esc(&f.path)
+        ),
+        Err(e) => format!("Not removed: {}", esc(&crate::coord::plain(&e))),
     };
     ctx.flash(&me, msg);
     see_other("/folders")
@@ -578,7 +586,7 @@ pub async fn folder_skip(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<SkipF
         _ => return see_other("/folders"),
     };
     if let Err(e) = autobackup::set_skip(&mut state, Path::new(&f.path), pattern, remove, builtin) {
-        ctx.flash(&me, format!("Not changed: {}", esc(&format!("{e:#}"))));
+        ctx.flash(&me, format!("Not changed: {}", esc(&crate::coord::plain(&e))));
     }
     see_other("/folders")
 }
@@ -594,7 +602,7 @@ pub async fn folder_every(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<Ever
     let Some(mut state) = load(&ctx) else { return see_other("/setup") };
     let msg = match f.minutes.trim().parse().map_err(anyhow::Error::from).and_then(|m| autobackup::set_interval(&mut state, m)) {
         Ok(()) => "Saved.".to_string(),
-        Err(e) => format!("Not saved: {}", esc(&format!("{e:#}"))),
+        Err(e) => format!("Not saved: {}", esc(&crate::coord::plain(&e))),
     };
     ctx.flash(&me, msg);
     see_other("/folders")
@@ -682,7 +690,7 @@ pub async fn restore_list(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
     })
     .await;
     match list {
-        Err(e) => write!(h, r#"<div class="card warn">Can't list backups right now: {}</div>"#, esc(&format!("{e:#}"))).unwrap(),
+        Err(e) => write!(h, r#"<div class="card warn">Can't list backups right now: {}</div>"#, esc(&crate::coord::plain(&e))).unwrap(),
         Ok(list) if list.is_empty() => h.push_str(r#"<div class="card">No backups yet.</div>"#),
         Ok(mut list) => {
             list.sort_by(|a, b| a.1.source.cmp(&b.1.source).then(b.1.created.cmp(&a.1.created)));
@@ -756,7 +764,7 @@ pub async fn restore_browse(AxState(ctx): AxState<Ctx>, me: Me, UrlPath(id): Url
     let (hd, node) = match r {
         Ok(x) => x,
         Err(e) => {
-            let h = format!(r#"<h1>Restore</h1><div class="card warn">Can't open that backup: {}</div><a href="/restore">Back</a>"#, esc(&format!("{e:#}")));
+            let h = format!(r#"<h1>Restore</h1><div class="card warn">Can't open that backup: {}</div><a href="/restore">Back</a>"#, esc(&crate::coord::plain(&e)));
             return page(&me, &state, "Restore", "/restore", &h);
         }
     };
@@ -873,7 +881,7 @@ pub async fn restore_start(AxState(ctx): AxState<Ctx>, me: Me, UrlPath(id): UrlP
     let source = match with_repo(&ctx, &state, move |repo, key| Ok(repo.load_header(key, &repo.find(&id2)?)?.source)).await {
         Ok(s) => PathBuf::from(s),
         Err(e) => {
-            ctx.flash(&me, format!("Can't open that backup: {}", esc(&format!("{e:#}"))));
+            ctx.flash(&me, format!("Can't open that backup: {}", esc(&crate::coord::plain(&e))));
             return see_other(&back);
         }
     };
@@ -996,7 +1004,7 @@ pub async fn donating_location(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form
     };
     let msg = match ctx.ctl.apply(Box::new(move |st| donate::change(st, change))).await {
         Ok(m) => esc(&m),
-        Err(e) => format!("Not changed: {}", esc(&format!("{e:#}"))),
+        Err(e) => format!("Not changed: {}", esc(&crate::coord::plain(&e))),
     };
     ctx.flash(&me, msg);
     see_other("/donating")
@@ -1024,7 +1032,7 @@ pub async fn donating_repair_duty(AxState(ctx): AxState<Ctx>, me: Me, Form(f): F
         .await;
     ctx.flash(&me, match r {
         Ok(m) => esc(&m),
-        Err(e) => format!("Not changed: {}", esc(&format!("{e:#}"))),
+        Err(e) => format!("Not changed: {}", esc(&crate::coord::plain(&e))),
     });
     see_other("/donating")
 }
@@ -1065,7 +1073,7 @@ pub async fn updates(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<UpdatesFo
         .await;
     ctx.flash(&me, match r {
         Ok(m) => esc(&m),
-        Err(e) => format!("Not changed: {}", esc(&format!("{e:#}"))),
+        Err(e) => format!("Not changed: {}", esc(&crate::coord::plain(&e))),
     });
     see_other("/devices")
 }
@@ -1106,7 +1114,7 @@ pub async fn speed(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
     if donating {
         write!(
             h,
-            r#"<p class="muted">Limits slow down other people's restores and backups that need this computer, so while it donates they can't go below 2 Mbps{}. Serving speed is shown so you can see how you help others restore. It affects which devices get new pieces, not your stars.</p>"#,
+            r#"<p class="muted">Limits slow down other people's restores and backups that need this computer, so they can't go below 1 Mbps, or 2 Mbps while it donates{}. Serving speed is shown so you can see how you help others restore. It affects which devices get new pieces, not your stars.</p>"#,
             if state.config.can_backup { "; other people's transfers go first and your backups use the rest" } else { "" }
         )
         .unwrap();
@@ -1184,7 +1192,7 @@ pub async fn speed_normal(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<Norm
     })();
     ctx.flash(&me, match r {
         Ok(m) => esc(&m),
-        Err(e) => format!("Not saved: {}", esc(&format!("{e:#}"))),
+        Err(e) => format!("Not saved: {}", esc(&crate::coord::plain(&e))),
     });
     see_other("/speed")
 }
@@ -1210,7 +1218,7 @@ pub async fn speed_rule_add(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<Ru
     })();
     ctx.flash(&me, match r {
         Ok(m) => esc(&m),
-        Err(e) => format!("Not added: {}", esc(&format!("{e:#}"))),
+        Err(e) => format!("Not added: {}", esc(&crate::coord::plain(&e))),
     });
     see_other("/speed")
 }
@@ -1226,7 +1234,7 @@ pub async fn speed_rule_remove(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form
     let Some(mut state) = load(&ctx) else { return see_other("/setup") };
     ctx.flash(&me, match limits::remove_rule(&mut state, f.n) {
         Ok(m) => esc(&m),
-        Err(e) => format!("Not removed: {}", esc(&format!("{e:#}"))),
+        Err(e) => format!("Not removed: {}", esc(&crate::coord::plain(&e))),
     });
     see_other("/speed")
 }
@@ -1283,17 +1291,25 @@ pub async fn devices(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
             h.push_str("</table></div>");
             devices_list = Some(list);
         }
-        Err(e) => write!(h, r#"<div class="card warn">Can't reach the coordinator: {}</div>"#, esc(&format!("{e:#}"))).unwrap(),
+        Err(e) => write!(h, r#"<div class="card warn">Can't list this account's devices right now: {}</div>"#, esc(&crate::coord::plain(&e))).unwrap(),
     }
     let mut pending: Vec<PendingChange> = Vec::new();
+    // Unknown counts as having one: "replaces" is the careful wording.
+    let mut has_kit = true;
     if let Ok(a) = coord_get::<AccountStatus>(&state, "/v0/account").await {
         h.push_str(&pending_rows(&me, &a.pending, &this, t));
+        has_kit = a.has_recovery_code;
         pending = a.pending;
     }
+    let (kit_confirm, kit_button) = if has_kit {
+        ("Make a new recovery kit? It replaces your old one after 24 hours.", "Make a new recovery kit")
+    } else {
+        ("Make your recovery kit? It takes effect at once.", "Make your recovery kit")
+    };
     write!(
         h,
         r#"<h2>Add a device</h2><form class="card" method="post" action="/devices/link-code">{c}<p>Get a code to enter on the new device (valid 10 minutes). A device that backs up also needs your recovery kit.</p><button>Get a code</button></form>
-<h2>Recovery kit</h2><form class="card" method="post" action="/kit" onsubmit="return confirm('Make a new recovery kit? It replaces your old one after 24 hours.')">{c}<p>One line of text that gets you back into your account, and decrypts your backups, if every device is lost. Keep it in a password manager or on paper.</p><button class="plain">Make a new recovery kit</button></form>"#
+<h2>Recovery kit</h2><form class="card" method="post" action="/kit" onsubmit="return confirm('{kit_confirm}')">{c}<p>One line of text that gets you back into your account, and decrypts your backups, if every device is lost. Keep it in a password manager or on paper.</p><button class="plain">{kit_button}</button></form>"#
     )
     .unwrap();
     h.push_str(r#"<h2>Updates</h2><div class="card">"#);
@@ -1402,7 +1418,7 @@ pub async fn leave_start(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<CsrfO
             s.pieces_left,
             s.bytes_left as f64 / 1e9
         ),
-        Err(e) => format!("Not started: {}", esc(&format!("{e:#}"))),
+        Err(e) => format!("Not started: {}", esc(&crate::coord::plain(&e))),
     });
     see_other("/devices")
 }
@@ -1417,7 +1433,7 @@ pub async fn leave_cancel(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<Csrf
     .await;
     ctx.flash(&me, match r {
         Ok(_) => "This device stays on as a donor.".into(),
-        Err(e) => format!("Not cancelled: {}", esc(&format!("{e:#}"))),
+        Err(e) => format!("Not cancelled: {}", esc(&crate::coord::plain(&e))),
     });
     see_other("/devices")
 }
@@ -1453,7 +1469,7 @@ pub async fn delete_account(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<De
             "Your account will be deleted on {} UTC, with everything backed up. Until then everything works as normal; you can cancel here or from any of your devices.",
             when(p.effective_at)
         ),
-        Err(e) => format!("Not deleted: {}", esc(&format!("{e:#}"))),
+        Err(e) => format!("Not deleted: {}", esc(&crate::coord::plain(&e))),
     });
     see_other("/devices")
 }
@@ -1468,7 +1484,7 @@ pub async fn delete_account_cancel(AxState(ctx): AxState<Ctx>, me: Me, Form(f): 
     .await;
     ctx.flash(&me, match r {
         Ok(()) => "The deletion is cancelled. Your account stays.".into(),
-        Err(e) => format!("Not cancelled: {}", esc(&format!("{e:#}"))),
+        Err(e) => format!("Not cancelled: {}", esc(&crate::coord::plain(&e))),
     });
     see_other("/devices")
 }
@@ -1541,7 +1557,7 @@ pub async fn link_code(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<CsrfOnl
             r#"Code for the new device: <span class="code">{}</span> (valid 10 minutes, once). On the new device choose "Add this computer to your account"; a device that backs up also needs your recovery kit."#,
             esc(&code.code)
         ),
-        Err(e) => format!("No code: {}", esc(&format!("{e:#}"))),
+        Err(e) => format!("No code: {}", esc(&crate::coord::plain(&e))),
     });
     see_other("/devices")
 }
@@ -1569,7 +1585,7 @@ pub async fn device_remove(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<IdF
     ctx.flash(&me, match r {
         Ok(None) => "Removed.".into(),
         Ok(Some(_)) => "It's a device that backs up: it's removed in 24 hours, unless one of your other devices cancels.".into(),
-        Err(e) => format!("Not removed: {}", esc(&format!("{e:#}"))),
+        Err(e) => format!("Not removed: {}", esc(&crate::coord::plain(&e))),
     });
     see_other("/devices")
 }
@@ -1586,7 +1602,7 @@ pub async fn pending_cancel(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<Id
     .await;
     ctx.flash(&me, match r {
         Ok(()) => "Cancelled.".into(),
-        Err(e) => format!("Not cancelled: {}", esc(&format!("{e:#}"))),
+        Err(e) => format!("Not cancelled: {}", esc(&crate::coord::plain(&e))),
     });
     see_other("/")
 }
@@ -1634,7 +1650,7 @@ pub async fn new_kit(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<CsrfOnly>
             page(&me, &state, "Recovery kit", "/devices", &kit_page(&kit, intro, None, None))
         }
         Err(e) => {
-            ctx.flash(&me, format!("No new kit: {}", esc(&format!("{e:#}"))));
+            ctx.flash(&me, format!("No new kit: {}", esc(&crate::coord::plain(&e))));
             see_other("/devices")
         }
     }
@@ -1708,7 +1724,7 @@ impl SetupForm {
 }
 
 fn setup_failed(ctx: &Ctx, me: &Me, e: anyhow::Error) -> Response {
-    ctx.flash(me, format!("Not set up: {}", esc(&format!("{e:#}"))));
+    ctx.flash(me, format!("Not set up: {}", esc(&crate::coord::plain(&e))));
     see_other("/setup")
 }
 

@@ -73,9 +73,26 @@ pub fn leave_note(can_backup: bool, other_backup_devices: usize) -> Option<&'sta
     }
 }
 
+/// Why this device may not remove itself with `remove-device`, if it may
+/// not: the coordinator removes the calling device at once, so a donating
+/// device's pieces would be dropped (and rebuilt elsewhere by repair) instead
+/// of moved first. A device that doesn't donate holds nothing and may.
+pub fn own_removal_refused(can_donate: bool) -> Option<&'static str> {
+    can_donate.then_some(
+        "this device donates space: removing it would drop the pieces it holds; \
+         use `sparepact-agent leave` (or \"Leave properly\" in the app) so they move to other donors first",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_donating_device_leaves_rather_than_removing_itself() {
+        assert!(own_removal_refused(true).is_some_and(|m| m.contains("sparepact-agent leave")));
+        assert_eq!(own_removal_refused(false), None);
+    }
 
     #[test]
     fn deleting_needs_the_word_and_the_tick() {

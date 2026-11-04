@@ -162,7 +162,7 @@ async fn folders_can_be_added_tuned_and_removed() {
     assert!(!b.contains("evil.example"));
     // Home works without the coordinator, and shows the folder.
     let home = r_body(&app, &cookie, "/").await;
-    assert!(home.contains("Can't reach the coordinator") && home.contains("Documents") && home.contains("Back up now"));
+    assert!(home.contains("Can&#39;t reach Sparepact&#39;s server right now.") && home.contains("Documents") && home.contains("Back up now"), "{home}");
     // Remove.
     req(&app, "POST", "/folders/remove", HOST, Some(&cookie), &[("csrf", &csrf), ("path", &d)]).await;
     assert!(State::load(&dir).unwrap().config.folders.is_empty());
@@ -212,7 +212,7 @@ async fn speed_limits_and_rules_with_the_floor() {
     let (app, secret, _rx) = app(&dir);
     let cookie = login(&app, &secret).await;
     let page = r_body(&app, &cookie, "/speed").await;
-    assert!(page.contains("Now:</b> Unlimited") && page.contains("can't go below 2 Mbps"));
+    assert!(page.contains("Now:</b> Unlimited") && page.contains("can't go below 1 Mbps, or 2 Mbps while it donates"));
     let csrf = csrf_of(&page);
     // Below the floor while donating: refused with the reason.
     req(&app, "POST", "/speed/normal", HOST, Some(&cookie), &[("csrf", &csrf), ("up", "1"), ("down", "")]).await;

@@ -16,10 +16,10 @@
 //! claimed, and only then moves it into place and signs a receipt. Storing
 //! the same piece twice is harmless.
 //!
-//! v0 limitation (LAN alpha): any iroh peer may STORE within the donor's
-//! quota and FETCH any piece it can name. Pieces are encrypted and block IDs
-//! are random 128-bit values, but before the network is exposed, STORE needs
-//! coordinator-signed placement tickets and FETCH needs owner authentication.
+//! Every request carries a ticket signed by the coordinator: STORE a
+//! placement ticket for that piece, hash and length on this donor; FETCH and
+//! FETCH_RANGE a fetch ticket bound to the asking endpoint. A donor refuses
+//! anything without one, and everything until it knows the coordinator's key.
 
 use std::{
     collections::BTreeMap,
@@ -401,7 +401,11 @@ impl PieceStore {
         use std::io::{Cursor, Read};
         check_addr(block_id, index)?;
         let Some((path, _)) = self.locate(block_id, index)? else { bail!("piece not held here") };
-        let mut bytes = std::fs::read(&path).map_err(|_| anyhow!("piece not held here"))?;
+        // A drive unplugged since the last refresh is unavailable, not missing.
+        let mut bytes = std::fs::read(&path).map_err(|_| match self.locs.lock().unwrap().vanished(block_id, index) {
+            Some(offline) => anyhow::Error::from(offline),
+            None => anyhow!("piece not held here"),
+        })?;
         let payload_len = bytes.len().checked_sub(sparepact_core::piece::FOOTER_LEN).context("piece too short")?;
         bytes.truncate(payload_len);
         if offset.checked_add(len).is_none_or(|end| end > payload_len as u64) {
@@ -753,7 +757,7 @@ pub async fn fetch_piece_range(
     let reply: Reply = read_frame(&mut recv).await.map_err(|e| anyhow!("piece {index}: no answer to a range fetch ({e:#})"))?;
     if let Some(e) = reply.error {
         if e == format!("unknown op {OP_FETCH_RANGE}") {
-            bail!("piece {index}: its holder runs an older version that only sends whole pieces");
+            bail!("piece {index}: its holder can't send part of a piece");
         }
         bail!("piece {index}: {e}");
     }

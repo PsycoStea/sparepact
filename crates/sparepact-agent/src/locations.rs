@@ -197,6 +197,14 @@ impl Locations {
         }
     }
 
+    /// A held piece couldn't be read: its location as [`LocationOffline`] if
+    /// that folder is gone now (a drive unplugged since the last refresh), so
+    /// the failed read counts as unavailable, not missing.
+    pub fn vanished(&self, block_id: &str, index: u8) -> Option<LocationOffline> {
+        let &(i, _) = self.index.get(&(block_id.to_string(), index))?;
+        (!self.locs[i].dir.is_dir()).then(|| LocationOffline(self.locs[i].dir.clone()))
+    }
+
     /// Picks the location with most room for `n` bytes and frees that much of
     /// its reservation for the incoming piece. Undo with [`abort_store`].
     pub fn begin_store(&mut self, n: u64) -> Result<usize> {
@@ -569,6 +577,10 @@ mod tests {
         let parked = b.path().join("parked");
         if held.ends_with("usb") {
             fs::rename(&held, &parked).unwrap(); // "unplug"
+            // Before the next refresh it still looks online: a failed read
+            // finds the folder gone.
+            assert!(l.locate("dd", 0).unwrap().is_some());
+            assert!(l.vanished("dd", 0).is_some());
             l.refresh(&cfgs);
             assert!(!l.locations()[1].online);
             assert_eq!(l.offered(), 5_000_000);

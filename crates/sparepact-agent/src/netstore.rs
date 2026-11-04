@@ -183,6 +183,9 @@ pub fn pipeline_depth() -> usize {
     std::env::var("SPAREPACT_LAB_PIPELINE").ok().and_then(|v| v.parse().ok()).unwrap_or(3).clamp(1, 8)
 }
 
+/// The most devices a placement may exclude (the coordinator's `MAX_EXCLUDED`).
+const MAX_EXCLUDED: usize = 256;
+
 /// How many times a block's unsent pieces are re-placed before the block
 /// fails (docs/research/unreachable-donor.md).
 const REPLACE_ROUNDS: usize = 2;
@@ -751,8 +754,10 @@ impl Inner {
         Ok(())
     }
 
+    /// The donors this run couldn't reach, at most [`MAX_EXCLUDED`]: the coordinator refuses a longer
+    /// list, which would fail every placement (continuity-sweep.md, C3).
     fn unreachable_ids(&self) -> Vec<String> {
-        self.unreachable.lock().unwrap().iter().cloned().collect()
+        self.unreachable.lock().unwrap().iter().take(MAX_EXCLUDED).cloned().collect()
     }
 
     /// Sends a block's pieces to `targets`; a piece that can't be sent is
@@ -800,9 +805,9 @@ impl Inner {
                 Ok(p) => p,
                 Err(e) => bail!("{first:#} (and no other donor for it: {e:#})"),
             };
-            // An older coordinator ignores `replace` and places all 16 anew,
-            // possibly on an excluded device: the pieces already sent no
-            // longer match its placement, so the block fails as before.
+            // A reply that ignored `replace` (all 16 anew, possibly on an
+            // excluded device) no longer matches the pieces already sent, so
+            // the block fails as before.
             if !replacement_fits(&placement.targets, &replace, &request.exclude) {
                 bail!("{first:#} (the coordinator couldn't place it elsewhere)");
             }
@@ -1196,7 +1201,8 @@ impl Inner {
         loop {
             let loc = self.rt.block_on(self.locate(block_id, Some((have, end))))?;
             if loc.range != Some([have, end]) {
-                // An older coordinator: it handed out whole-piece tickets.
+                // Whole-piece tickets instead of range ones (an old
+                // coordinator binary): fetch whole pieces instead.
                 return Ok(false);
             }
             let (footers, bytes) = self.rt.block_on(self.range_round(block_id, &loc, (have, end), &chosen, dir))?;
@@ -1384,7 +1390,7 @@ impl Write for Skip<'_> {
 }
 
 /// A re-placement reply targets exactly the indices asked for and none of
-/// the excluded devices (an older coordinator returns all 16, anywhere).
+/// the excluded devices (a reply that ignored `replace` has all 16, anywhere).
 fn replacement_fits(targets: &[PieceTarget], replace: &[u8], exclude: &[String]) -> bool {
     let mut got: Vec<u8> = targets.iter().map(|t| t.index).collect();
     got.sort_unstable();
@@ -1528,7 +1534,8 @@ impl BlockStore for NetworkStore {
             let req = PinRequest { block_ids: part.iter().map(hex::encode).collect(), secs };
             match self.rt.block_on(self.coord.send::<_, PinResponse>("POST", "/v0/pins", Some(&req))) {
                 Ok(r) => pinned.extend(r.pinned.iter().filter_map(|b| BlockId::try_from(hex::decode(b).ok()?).ok())),
-                // An older coordinator: no pins.
+                // A coordinator without pins (an old binary after a
+                // rollback): back up without them rather than fail.
                 Err(e) if e.downcast_ref::<Refused>().is_some_and(|r| r.status == 404) => return Ok(None),
                 Err(e) => return Err(e),
             }

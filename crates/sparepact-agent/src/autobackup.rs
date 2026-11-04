@@ -498,8 +498,11 @@ pub fn repack_line(s: &RepackStats) -> String {
 
 /// Days of replaced versions kept: 14, or 30 at ★3+ (DESIGN.md §6).
 pub fn keep_days(stars: u8) -> i64 {
-    if stars >= 3 { 30 } else { 14 }
+    if stars >= 3 { LONGEST_KEEP_DAYS } else { 14 }
 }
+
+/// The longest retention any account has.
+pub const LONGEST_KEEP_DAYS: i64 = 30;
 
 /// Records a run's outcome and when the next one is due. A good run counts
 /// from when it `started`: a change made while it ran may not be in it, and
@@ -561,9 +564,14 @@ pub fn plain(e: &anyhow::Error) -> String {
         let detail = s.split("over your allowance: ").nth(1).unwrap_or("").split(';').next().unwrap_or("");
         format!("over your allowance ({detail}): donate more space or free some up to back up more")
     } else if s.contains("new backups are paused") {
-        "new backups are paused: this account has a strike for lost data (see `sparepact-agent status`)".into()
+        "new backups are paused: this account has a strike for lost data (details on the app's Home page or in `sparepact-agent status`)".into()
     } else if s.contains("placed") && s.contains("of") || s.contains("503") {
-        format!("not enough donors online to store the backup right now ({s})")
+        // Only the count ("placed 10 of 16"), not the request behind it.
+        let placed = s.find("placed ").map(|i| s[i..].split([';', ')', '(']).next().unwrap_or("").trim().to_string());
+        match placed {
+            Some(p) if !p.is_empty() => format!("not enough donors online to store the backup right now ({p})"),
+            _ => "not enough donors online to store the backup right now".into(),
+        }
     } else if s.contains("another backup or prune is running") {
         "another backup or cleanup was running on this device; try again in a few minutes".into()
     } else {
@@ -905,7 +913,7 @@ pub fn describe(state: &State, t: i64) -> Vec<String> {
                 line.push_str(&format!(", {} online-only left in the cloud", st.online_only));
             }
             if st.skipped > st.online_only {
-                line.push_str(&format!(", {} could not be read", st.skipped - st.online_only));
+                line.push_str(&format!(", {} skipped (unreadable, or not backed up: see the backup's list)", st.skipped - st.online_only));
             }
         }
         if let Some(n) = st.next_run {

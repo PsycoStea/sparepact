@@ -103,7 +103,7 @@ fn render(m: &Manifest, dir: &Path, key: &str) -> Result<String> {
             for p in &plains {
                 write!(s, r#"<a href="{p}">{p}</a> ({})<br>"#, size(p))?;
             }
-            s.push_str("Needs glibc 2.31 or later. Run <code>sparepact-agent app</code> to set it up.</p></details>");
+            s.push_str("Needs glibc 2.31 or later. Start it with <code>sparepact-agent run</code> and keep it running (for example as a systemd user service), then open <code>sparepact-agent app</code> to set it up.</p></details>");
         }
         s.push_str("</section>\n");
     }

@@ -93,8 +93,8 @@ pub struct RecoveryCodeSet {
 }
 
 /// `POST /v0/recover`, signed by a new device, when every device of the
-/// account is lost: proves the account with its recovery code and joins as a
-/// backup device (past the backup-device cap). Unless `keep_devices`, every
+/// account is lost: proves the account with its recovery code and joins as
+/// the device `device` describes (past the backup-device cap). Unless `keep_devices`, every
 /// other device is removed at once. The code is replaced by
 /// `new_recovery_code` straight away, and pending changes made by removed
 /// devices are cancelled.
@@ -349,7 +349,9 @@ pub struct CheckinResponse {
     /// goes offline or comes back.
     #[serde(default)]
     pub reconcile: bool,
-    /// A device that is leaving properly: pieces to copy to new holders.
+    /// Pieces to copy to new holders: a device leaving properly, or pieces
+    /// that break the placement limits (per device or per connection) and
+    /// are spread out to other homes.
     #[serde(default)]
     pub moves: Vec<MoveJob>,
     /// Account changes waiting out their delay. Agents warn about them, so a

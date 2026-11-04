@@ -142,3 +142,26 @@ impl std::fmt::Display for Refused {
 }
 
 impl std::error::Error for Refused {}
+
+/// An error in plain words, for the app and the CLI: a refusal (4xx) is the
+/// coordinator's own reason, without the method and path; an unreachable
+/// coordinator is one sentence; anything else is the whole chain.
+pub fn plain(e: &anyhow::Error) -> String {
+    if let Some(r) = e.chain().find_map(|c| c.downcast_ref::<Refused>())
+        && (400..500).contains(&r.status)
+    {
+        return r.msg.clone();
+    }
+    if unreachable(e) {
+        return "can't reach Sparepact's server right now".into();
+    }
+    format!("{e:#}")
+}
+
+/// The coordinator couldn't be reached, or didn't answer in time.
+pub fn unreachable(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        c.downcast_ref::<reqwest::Error>().is_some_and(|r| r.is_connect() || r.is_timeout() || r.is_request())
+            || c.is::<tokio::time::error::Elapsed>()
+    })
+}
