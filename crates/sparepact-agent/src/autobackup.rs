@@ -275,8 +275,6 @@ pub struct Running {
     /// run began.
     sent: Arc<dyn Fn() -> u64 + Send + Sync>,
     queued: Arc<dyn Fn() -> u64 + Send + Sync>,
-    /// Checking is done; only uploads are left (sent of queued is then exact).
-    pub sending: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Running {
@@ -295,7 +293,7 @@ impl Running {
         let progress = Arc::new(sparepact_backup::BackupProgress::default());
         progress.files.store(files, std::sync::atomic::Ordering::Relaxed);
         progress.bytes.store(bytes, std::sync::atomic::Ordering::Relaxed);
-        Running { folder: folder.into(), nth, of, started: 0, progress, last_bytes, sent: Arc::new(move || sent), queued: Arc::new(move || queued), sending: Arc::default() }
+        Running { folder: folder.into(), nth, of, started: 0, progress, last_bytes, sent: Arc::new(move || sent), queued: Arc::new(move || queued) }
     }
 }
 
@@ -420,7 +418,6 @@ pub async fn run_or_hold(
         let progress = Arc::new(sparepact_backup::BackupProgress::default());
         opts.progress = Some(progress.clone());
         let (sent_at, queued_at) = (crate::limits::own_sent(), crate::limits::own_queued());
-        let sending = Arc::new(std::sync::atomic::AtomicBool::new(false));
         *RUNNING.lock().unwrap() =
             Some(Running {
                 folder: folder.clone(),
@@ -431,13 +428,11 @@ pub async fn run_or_hold(
                 last_bytes: last,
                 sent: Arc::new(move || crate::limits::own_sent().saturating_sub(sent_at)),
                 queued: Arc::new(move || crate::limits::own_queued().saturating_sub(queued_at)),
-                sending: sending.clone(),
             });
         // Held to the end of this closure: past the uploads below, and never
         // cleared while the work still runs.
         let _running = RunningGuard;
         let r = backup(&repo, &key, &folder, &opts, now());
-        sending.store(true, std::sync::atomic::Ordering::Relaxed);
         // Blocks may still be uploading (an early return saves no snapshot,
         // so nothing else waited): finish them before reporting.
         let drained = repo.store().wait_uploads();

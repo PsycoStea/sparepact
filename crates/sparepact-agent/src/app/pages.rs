@@ -497,7 +497,7 @@ struct LiveNow {
 fn live_now(r: &autobackup::Running) -> LiveNow {
     let (files, bytes) = r.progress.get();
     let (sent, queued) = (r.sent(), r.queued());
-    let sending = r.sending.load(std::sync::atomic::Ordering::Relaxed) && queued > sent;
+    let sending = r.progress.is_checked() && queued > sent;
     let pct = if sending {
         Some((sent.saturating_mul(100) / queued).min(99))
     } else {
@@ -2461,12 +2461,12 @@ mod tests {
         assert_eq!(live_now(&r).pct, Some(99));
         // Checking done, uploads left: sent of queued (12 of 32 MB), exact.
         let r = autobackup::Running::test("/home/me/Photos", 1, 1, Some(60_000_000), 30, 60_000_000, 12_000_000, 32_000_000);
-        r.sending.store(true, std::sync::atomic::Ordering::Relaxed);
+        r.progress.checked.store(true, std::sync::atomic::Ordering::Relaxed);
         let n = live_now(&r);
         assert_eq!((n.pct, checked_text(&n)), (Some(37), "checked; sending the last 20\u{a0}MB".to_string()));
         // A first backup gets a percentage once it is only sending.
         let r = autobackup::Running::test("/home/me/Photos", 1, 1, None, 30, 60_000_000, 48_000_000, 96_000_000);
-        r.sending.store(true, std::sync::atomic::Ordering::Relaxed);
+        r.progress.checked.store(true, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(live_now(&r).pct, Some(50));
         // A first backup: nothing to compare with.
         let r = autobackup::Running::test("/home/me/Photos", 1, 1, None, 18_311, 2_300_000_000, 0, 0);
