@@ -212,7 +212,7 @@ async fn speed_limits_and_rules_with_the_floor() {
     let (app, secret, _rx) = app(&dir);
     let cookie = login(&app, &secret).await;
     let page = r_body(&app, &cookie, "/speed").await;
-    assert!(page.contains("Now:</b> Unlimited") && page.contains("can't go below 1 Mbps, or 2 Mbps while it donates"));
+    assert!(page.contains("Now: Unlimited") && page.contains("can't go below 1 Mbps, or 2 Mbps while it donates"));
     let csrf = csrf_of(&page);
     // Below the floor while donating: refused with the reason.
     req(&app, "POST", "/speed/normal", HOST, Some(&cookie), &[("csrf", &csrf), ("up", "1"), ("down", "")]).await;
@@ -291,7 +291,7 @@ async fn restore_conflicts_are_asked_on_the_task_page() {
 
     let rx = ask(&ctx);
     let page = r_body(&app, &cookie, "/job").await;
-    assert!(page.contains("waiting for your choices") && !page.contains("http-equiv=\"refresh\""), "{page}");
+    assert!(page.contains("Waiting for your choices") && !page.contains("http-equiv=\"refresh\""), "{page}");
     assert!(page.contains("3 files of the backup have a name another file already has in /r."), "{page}");
     assert!(page.contains("2.1 MB, modified 2025-10-09 08:53 UTC (newer)") && page.contains("already there: 900 bytes, modified 2023-11-14 22:13 UTC"), "{page}");
     assert!(page.contains("both in the backup, one name on this disk"), "{page}");

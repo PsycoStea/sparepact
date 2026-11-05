@@ -157,6 +157,30 @@ fn attention(kind: &str, title: &str, meta: &str, act: &str) -> String {
     format!(r#"<div class="card"><div class="card-h"><p class="card-t {kind}">{}</p>{act}</div>{meta}</div>"#, esc(title))
 }
 
+/// A page's title and its actions.
+fn head(title: &str, acts: &str) -> String {
+    let acts = if acts.is_empty() { String::new() } else { format!(r#"<div class="acts">{acts}</div>"#) };
+    format!(r#"<div class="pagehead"><h1>{}</h1>{acts}</div>"#, esc(title))
+}
+
+/// A plain card with one line of text (HTML).
+fn note(text: &str) -> String {
+    format!(r#"<div class="card"><p class="meta">{text}</p></div>"#)
+}
+
+/// A count with thousands separators: 18,311.
+fn count(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 fn link_button(href: &str, text: &str) -> String {
     format!(r#"<a class="button plain" href="{href}">{text}</a>"#)
 }
@@ -191,19 +215,22 @@ fn pending_text(p: &PendingChange, me: &str, t: i64) -> String {
     format!("{what}, asked by {by}, in {:.0} h", left as f64 / 3600.0)
 }
 
+/// Pending account changes (not the deletion, which has its own card), each
+/// a card with Cancel where this device may cancel it.
 fn pending_rows(me: &Me, list: &[PendingChange], this: &str, t: i64) -> String {
     let mut h = String::new();
-    for p in list {
+    for p in list.iter().filter(|p| p.kind != change::DELETE_ACCOUNT) {
         let cancel = if p.device_id.as_deref() == Some(this) {
-            r#"<span class="muted">(only another device can cancel its own removal)</span>"#.to_string()
+            String::new()
         } else {
             format!(
-                r#"<form class="inline" method="post" action="/pending/cancel" onsubmit="return confirm('Cancel this change?')">{}<input type="hidden" name="id" value="{}"><button class="plain">Cancel</button></form>"#,
+                r#"<form method="post" action="/pending/cancel" onsubmit="return confirm('Cancel this change?')">{}<input type="hidden" name="id" value="{}"><button class="plain">Cancel</button></form>"#,
                 csrf_input(me),
                 esc(&p.id)
             )
         };
-        write!(h, r#"<div class="card"><span class="warn">Pending:</span> {} {cancel}</div>"#, pending_text(p, this, t)).unwrap();
+        let meta = if cancel.is_empty() { format!("{}. Only another device can cancel its own removal.", capital(&pending_text(p, this, t))) } else { capital(&pending_text(p, this, t)) };
+        h.push_str(&attention("warn", "Account change pending", &meta, &cancel));
     }
     h
 }
@@ -238,7 +265,7 @@ pub async fn home(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
         bad.push(Problem::new("This device has left the network", "You can turn Sparepact off or uninstall it.", ""));
     }
     if let Some(p) = account.and_then(|a| a.pending.iter().find(|p| p.kind == change::DELETE_ACCOUNT)) {
-        let title = format!("Account to be deleted on {} UTC", when(p.effective_at));
+        let title = format!("Account to be deleted on {}", local_when(p.effective_at));
         bad.push(Problem::new(&title, "Everything backed up is deleted then. Any of your devices can cancel it.", &link_button("/devices", "Cancel it")));
     }
     if let Some(st) = &standing {
@@ -290,17 +317,8 @@ pub async fn home(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
     if account.is_some_and(|a| !a.has_recovery_code) {
         warn.push_str(&attention("warn", "No recovery kit yet", "It's the only way back in if every device is lost.", &link_button("/devices", "Make one")));
     }
-    for p in account.iter().flat_map(|a| a.pending.iter()).filter(|p| p.kind != change::DELETE_ACCOUNT) {
-        let cancel = if p.device_id.as_deref() == Some(cfg.device_id.as_str()) {
-            String::new()
-        } else {
-            format!(
-                r#"<form method="post" action="/pending/cancel" onsubmit="return confirm('Cancel this change?')">{}<input type="hidden" name="id" value="{}"><button class="plain">Cancel</button></form>"#,
-                csrf_input(&me),
-                esc(&p.id)
-            )
-        };
-        warn.push_str(&attention("warn", "Account change pending", &capital(&pending_text(p, &cfg.device_id, t)), &cancel));
+    if let Some(a) = account {
+        warn.push_str(&pending_rows(&me, &a.pending, &cfg.device_id, t));
     }
     if leaving {
         warn.push_str(&attention("warn", "This device is leaving the network", "Its pieces are being moved to other donors. Keep it on until that's done.", &link_button("/devices", "Progress")));
@@ -601,24 +619,36 @@ pub async fn job(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
     let Some(state) = load(&ctx) else { return see_other("/setup") };
     let t = now();
     let j = ctx.job.lock().unwrap().clone();
-    let mut h = String::from("<h1>Task</h1>");
+    let mut h = String::new();
     match j {
-        None => h.push_str(r#"<div class="card muted">Nothing has run yet.</div>"#),
+        None => {
+            h.push_str(&head("Task", ""));
+            h.push_str(&note("Nothing has run yet."));
+        }
         Some(j) => {
             let asking = ctx.asking.lock().unwrap().as_ref().map(|a| conflicts_form(&me, a));
-            let state = if asking.is_some() { "waiting for your choices" } else { job_state(&j) };
-            write!(h, r#"<div class="card"><b>{}</b> · started {} · {state}"#, esc(&j.title), ago(t, j.started)).unwrap();
+            let (kind, state) = match (&asking, j.finished, j.ok) {
+                (Some(_), ..) => ("warn", "waiting for your choices"),
+                (None, None, _) => ("ok", job_state(&j)),
+                (None, Some(_), Some(true)) => ("ok", job_state(&j)),
+                _ => ("bad", job_state(&j)),
+            };
+            h.push_str(&head(&j.title, ""));
+            write!(h, r#"<p class="crumbs">{} <span class="muted">· started {}</span></p>"#, st_tag(kind, &capital(state)), ago(t, j.started)).unwrap();
             if let Some(form) = asking {
                 // No refresh: it would lose the choices being made.
-                h.push_str(&form);
+                write!(h, r#"<div class="card">{form}</div>"#).unwrap();
             } else if j.finished.is_none() {
-                write!(h, r#"<p class="muted">Running for {} s. This page refreshes itself.</p><meta http-equiv="refresh" content="3">"#, t - j.started).unwrap();
+                write!(h, r#"<p class="meta">Running for <span class="num">{}</span> s. This page refreshes itself.</p><meta http-equiv="refresh" content="3">"#, t - j.started).unwrap();
             }
-            for l in &j.lines {
-                let class = if l.contains("FAILED") || l.contains("failed") { "bad" } else { "" };
-                write!(h, r#"<div class="{class}">{}</div>"#, esc(l)).unwrap();
+            if !j.lines.is_empty() {
+                h.push_str(r#"<div class="card"><ul class="plain lines">"#);
+                for l in &j.lines {
+                    let class = if l.contains("FAILED") || l.contains("failed") { "bad" } else { "" };
+                    write!(h, r#"<li class="{class}">{}</li>"#, esc(&capital(l))).unwrap();
+                }
+                h.push_str("</ul></div>");
             }
-            h.push_str("</div>");
         }
     }
     page(&me, &state, "Task", "", &h)
@@ -633,7 +663,7 @@ fn conflicts_form(me: &Me, a: &Asking) -> String {
     let n = a.conflicts.len();
     let mut h = format!(
         r#"<form method="post" action="/job/choose">{}<p><b>{n} file{} of the backup {} a name another file already has in {}.</b> Nothing has been written yet. Choose what to keep: nothing is replaced unless you choose so.</p>
-<table><tr><th>File</th><th>From the backup</th><th>The other</th><th>Keep</th></tr>"#,
+<div class="tablewrap"><table><tr><th>File</th><th>From the backup</th><th>The other</th><th>Keep</th></tr>"#,
         csrf_input(me),
         if n == 1 { "" } else { "s" },
         if n == 1 { "has" } else { "have" },
@@ -673,7 +703,7 @@ fn conflicts_form(me: &Me, a: &Asking) -> String {
             .unwrap();
         }
     }
-    h.push_str("</table>");
+    h.push_str("</table></div>");
     if n > CONFLICT_ROWS {
         write!(
             h,
@@ -683,10 +713,10 @@ fn conflicts_form(me: &Me, a: &Asking) -> String {
         .unwrap();
     }
     // The first button is the one Enter presses.
-    h.push_str(r#"<div class="row"><button>Restore with these choices</button> <button name="cancel" value="1">Cancel the restore</button></div>"#);
+    h.push_str(r#"<div class="field"><button>Restore with these choices</button><button class="plain" name="cancel" value="1">Cancel the restore</button></div>"#);
     if a.conflicts.iter().filter(|c| !c.in_backup).count() > 1 {
         h.push_str(
-            r#"<p class="muted">Or the same for every file already there:</p><div class="row"><button name="all" value="t">Replace them all with the backup's</button> <button name="all" value="o">Keep all the ones there</button> <button name="all" value="b">Keep both for all</button></div>"#,
+            r#"<p class="meta">Or the same for every file already there:</p><div class="field"><button class="plain" name="all" value="t">Replace them all with the backup's</button><button class="plain" name="all" value="o">Keep all the ones there</button><button class="plain" name="all" value="b">Keep both for all</button></div>"#,
         );
     }
     h.push_str("</form>");
@@ -745,45 +775,64 @@ pub struct PickQuery {
 
 pub async fn folders(AxState(ctx): AxState<Ctx>, me: Me, Query(q): Query<PickQuery>) -> Response {
     let Some(state) = load(&ctx) else { return see_other("/setup") };
-    let mut h = String::from("<h1>Folders</h1>");
     if !state.config.can_backup {
-        h.push_str(r#"<div class="card">This device only donates space; it doesn't back up its own folders.</div>"#);
+        let h = format!("{}{}", head("Folders", ""), note("This device only donates space; it doesn't back up its own folders."));
         return page(&me, &state, "Folders", "/folders", &h);
     }
-    let every = state.config.backup_interval_secs.unwrap_or(autobackup::DEFAULT_INTERVAL_SECS) / 60;
-    for f in &state.config.folders {
-        let p = esc(&f.path.display().to_string());
-        write!(h, r#"<div class="card"><b>{p}</b>"#).unwrap();
-        let own = if f.skip.is_empty() { "none".to_string() } else { f.skip.iter().map(|s| format!("<code>{}</code>", esc(s))).collect::<Vec<_>>().join(" ") };
-        write!(h, r#"<div>Your skip patterns: {own}</div>"#).unwrap();
-        write!(
-            h,
-            r#"<div class="muted">Built-in junk list ({}): {}</div>"#,
-            if f.builtin_skips { "on" } else { "off" },
-            esc(&sparepact_backup::backup::BUILTIN_SKIPS.join(" "))
-        )
-        .unwrap();
-        write!(
-            h,
-            r#"<div class="row"><form class="inline" method="post" action="/folders/skip">{c}<input type="hidden" name="path" value="{p}"><input type="text" name="pattern" placeholder="e.g. *.iso or Videos/Raw" required> <button class="plain" name="op" value="add">Skip this</button> <button class="plain" name="op" value="remove">Stop skipping</button></form>
-<form class="inline" method="post" action="/folders/skip">{c}<input type="hidden" name="path" value="{p}"><input type="hidden" name="pattern" value=""><button class="plain" name="op" value="{toggle}">{toggle_label}</button></form>
-<form class="inline" method="post" action="/folders/remove" onsubmit="return confirm('Stop backing up this folder? Its older versions expire as usual; its latest backup stays restorable and keeps counting toward your allowance.')">{c}<input type="hidden" name="path" value="{p}"><button class="plain">Stop backing up</button></form></div></div>"#,
-            c = csrf_input(&me),
-            toggle = if f.builtin_skips { "builtin-off" } else { "builtin-on" },
-            toggle_label = if f.builtin_skips { "Turn the built-in list off" } else { "Turn the built-in list on" },
-        )
-        .unwrap();
+    let t = now();
+    let c = csrf_input(&me);
+    let statuses = autobackup::Statuses::load(&state);
+    let mut h = head("Folders", r##"<a class="button" href="#add">Add folder</a>"##);
+    if state.config.folders.is_empty() {
+        h.push_str(&note("No folders yet. Add one and its first backup starts right away."));
+    } else {
+        h.push_str(r#"<section class="sec"><h2>Backed up from this computer</h2><div class="group">"#);
+        for f in &state.config.folders {
+            let st = statuses.folders.get(&autobackup::folder_key(&f.path)).cloned().unwrap_or_default();
+            let p = esc(&f.path.display().to_string());
+            let mut sub = p.clone();
+            if st.last_ok.is_some() {
+                write!(sub, r#" · <span class="num">{}</span> files · {}"#, count(st.files), size_text(st.bytes)).unwrap();
+            }
+            let (tag, when) = if let Some(e) = &st.last_error {
+                (st_tag("bad", "Couldn't back up"), esc(&capital(e)))
+            } else if let Some(ok) = st.last_ok {
+                (st_tag("ok", "Backed up"), ago(t, ok))
+            } else {
+                (st_tag("muted", "Not backed up yet"), st.next_run.map_or("soon".into(), |n| if n <= t { "starting now".into() } else { format!("in {}\u{a0}min", (n - t + 59) / 60) }))
+            };
+            let waiting = st.waiting.as_ref().map_or(String::new(), |w| format!(r#"<div class="item-sub">{}. Back up now sends them straight away.</div>"#, esc(&capital(&autobackup::waiting_line(w, t)))));
+            let own = if f.skip.is_empty() { "nothing of your own".to_string() } else { f.skip.iter().map(|s| format!("<code>{}</code>", esc(s))).collect::<Vec<_>>().join(" ") };
+            write!(
+                h,
+                r#"<div class="item folder-full"><div class="item-main"><div class="item-title">{name}</div><div class="item-sub">{sub}</div>{waiting}
+<details class="more"><summary>Skipping and settings</summary><div class="settings">
+<p>Skipped: {own}</p>
+<p class="item-sub">Built-in junk list ({onoff}): {builtin}</p>
+<form class="field" method="post" action="/folders/skip">{c}<input type="hidden" name="path" value="{p}"><input type="text" name="pattern" placeholder="e.g. *.iso or Videos/Raw" required><button class="plain" name="op" value="add">Skip this</button><button class="plain" name="op" value="remove">Stop skipping</button></form>
+<div class="field"><form method="post" action="/folders/skip">{c}<input type="hidden" name="path" value="{p}"><input type="hidden" name="pattern" value=""><button class="plain" name="op" value="{toggle}">{toggle_label}</button></form>
+<form method="post" action="/folders/remove" onsubmit="return confirm('Stop backing up this folder? Its older versions expire as usual; its latest backup stays restorable and keeps counting toward your allowance.')">{c}<input type="hidden" name="path" value="{p}"><button class="plain">Stop backing up</button></form></div>
+</div></details></div><div class="item-val">{tag}<div class="item-sub">{when}</div></div></div>"#,
+                name = esc(&folder_name(&f.path)),
+                onoff = if f.builtin_skips { "on" } else { "off" },
+                builtin = esc(&sparepact_backup::backup::BUILTIN_SKIPS.join(" ")),
+                toggle = if f.builtin_skips { "builtin-off" } else { "builtin-on" },
+                toggle_label = if f.builtin_skips { "Turn the built-in list off" } else { "Turn the built-in list on" },
+            )
+            .unwrap();
+        }
+        h.push_str("</div></section>");
     }
+    let every = state.config.backup_interval_secs.unwrap_or(autobackup::DEFAULT_INTERVAL_SECS) / 60;
     write!(
         h,
-        r#"<h2>Add a folder</h2><form class="card" method="post" action="/folders/add">{c}
-<div class="row"><input type="text" name="path" value="{pick}" placeholder="/home/you/Documents" style="width:28em" required> <a href="/browse?then=/folders">Browse…</a></div>
-<div class="row"><input type="text" name="skip" placeholder="skip patterns, comma-separated (optional)" style="width:28em"></div>
-<label><input type="checkbox" name="builtin" value="1" checked> leave out junk (caches, temp files, build output)</label>
-<div><button>Add folder</button></div></form>
-<h2>How often</h2><form class="card row" method="post" action="/folders/every">{c}Check every <input type="number" name="minutes" min="15" max="1440" value="{every}" style="width:6em"> minutes; only changes are uploaded. <button class="plain">Save</button>
-<p class="muted">Small changes (under 4 MB) wait up to 4 hours, so the network isn't filled with tiny pieces; Back up now sends them straight away. Checking more often than every 60 minutes sends them every time.</p></form>"#,
-        c = csrf_input(&me),
+        r#"<section class="sec" id="add"><h2>Add a folder</h2><form class="card" method="post" action="/folders/add">{c}
+<div class="field"><input class="wide" type="text" name="path" value="{pick}" placeholder="/home/you/Documents" aria-label="Folder" required><a href="/browse?then=/folders">Browse…</a></div>
+<div class="field"><input class="wide" type="text" name="skip" placeholder="Skip patterns, comma-separated (optional)" aria-label="Skip patterns"></div>
+<div class="field"><label><input type="checkbox" name="builtin" value="1" checked> Leave out junk (caches, temp files, build output)</label></div>
+<div class="field"><button>Add folder</button></div></form></section>
+<section class="sec"><h2>How often</h2><form class="card" method="post" action="/folders/every">{c}<div class="field"><label>Check every <input class="short" type="number" name="minutes" min="15" max="1440" value="{every}"> minutes</label><button class="plain">Save</button></div>
+<p class="meta">Only changes are uploaded. Small changes (under 4 MB) wait up to 4 hours, so the network isn't filled with tiny pieces; Back up now sends them straight away. Checking more often than every 60 minutes sends them every time.</p></form></section>"#,
         pick = esc(&q.pick),
     )
     .unwrap();
@@ -889,12 +938,20 @@ pub async fn browse(AxState(ctx): AxState<Ctx>, me: Me, Query(q): Query<BrowseQu
     // The return address must be one of ours.
     let then = if q.then.starts_with('/') && !q.then.starts_with("//") { q.then.clone() } else { "/".to_string() };
     let start = if q.path.is_empty() { dirs::home_dir().unwrap_or_else(|| PathBuf::from("/")) } else { PathBuf::from(&q.path) };
-    let mut h = format!("<h1>Choose a folder</h1><p><b>{}</b></p>", esc(&start.display().to_string()));
     let sep = if then.contains('?') { '&' } else { '?' };
-    write!(h, r#"<p><a class="button" href="{}{sep}pick={}">Choose this folder</a> <a href="{}">Cancel</a></p>"#, esc(&then), urlenc(&start.display().to_string()), esc(&then)).unwrap();
-    h.push_str(r#"<div class="card">"#);
+    let mut h = head(
+        "Choose a folder",
+        &format!(
+            r#"<a class="button" href="{}{sep}pick={}">Choose this folder</a>{}"#,
+            esc(&then),
+            urlenc(&start.display().to_string()),
+            link_button(&esc(&then), "Cancel")
+        ),
+    );
+    write!(h, r#"<p class="where">{}</p><div class="group">"#, esc(&start.display().to_string())).unwrap();
+    let folder_icon = super::svg(r#"<path d="M3 6.5h6l2 2h10V19H3z"/>"#);
     if let Some(parent) = start.parent() {
-        write!(h, r#"<div><a href="/browse?path={}&then={}">⬆ Up</a></div>"#, urlenc(&parent.display().to_string()), urlenc(&then)).unwrap();
+        write!(h, r#"<a class="item pick" href="/browse?path={}&then={}">{}<span>Up one level</span></a>"#, urlenc(&parent.display().to_string()), urlenc(&then), super::svg(r#"<path d="M12 19V5m-6 6 6-6 6 6"/>"#)).unwrap();
     }
     match std::fs::read_dir(&start) {
         Ok(rd) => {
@@ -902,10 +959,10 @@ pub async fn browse(AxState(ctx): AxState<Ctx>, me: Me, Query(q): Query<BrowseQu
             dirs.sort();
             for d in dirs.iter().take(500) {
                 let name = d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                write!(h, r#"<div>📁 <a href="/browse?path={}&then={}">{}</a></div>"#, urlenc(&d.display().to_string()), urlenc(&then), esc(&name)).unwrap();
+                write!(h, r#"<a class="item pick" href="/browse?path={}&then={}">{folder_icon}<span>{}</span></a>"#, urlenc(&d.display().to_string()), urlenc(&then), esc(&name)).unwrap();
             }
         }
-        Err(e) => write!(h, r#"<div class="warn">Can't open it: {}</div>"#, esc(&e.to_string())).unwrap(),
+        Err(e) => write!(h, r#"<div class="item"><span class="warn">Can't open it: {}</span></div>"#, esc(&e.to_string())).unwrap(),
     }
     h.push_str("</div>");
     match load(&ctx) {
@@ -939,9 +996,9 @@ async fn with_repo<T: Send + 'static>(
 
 pub async fn restore_list(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
     let Some(state) = load(&ctx) else { return see_other("/setup") };
-    let mut h = String::from("<h1>Restore</h1>");
+    let mut h = head("Restore", "");
     if !state.config.can_backup {
-        h.push_str(r#"<div class="card">This device only donates space; it holds no key to restore with.</div>"#);
+        h.push_str(&note("This device only donates space; it holds no key to restore with."));
         return page(&me, &state, "Restore", "/restore", &h);
     }
     let list = with_repo(&ctx, &state, |repo, key| {
@@ -955,35 +1012,57 @@ pub async fn restore_list(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
     })
     .await;
     match list {
-        Err(e) => write!(h, r#"<div class="card warn">Can't list backups right now: {}</div>"#, esc(&crate::coord::plain(&e))).unwrap(),
-        Ok(list) if list.is_empty() => h.push_str(r#"<div class="card">No backups yet.</div>"#),
+        Err(e) => h.push_str(&attention("warn", "Can't list backups right now", &esc(&capital(&crate::coord::plain(&e))), "")),
+        Ok(list) if list.is_empty() => h.push_str(&note("No backups yet. They show here after a folder's first backup.")),
         Ok(mut list) => {
             list.sort_by(|a, b| a.1.source.cmp(&b.1.source).then(b.1.created.cmp(&a.1.created)));
             let mut current = String::new();
             for (id, hd) in &list {
                 if hd.source != current {
                     if !current.is_empty() {
-                        h.push_str("</table></div>");
+                        h.push_str("</div></section>");
                     }
                     current = hd.source.clone();
-                    write!(h, r#"<h2>{}</h2><div class="card"><table><tr><th>Backed up (UTC)</th><th class="num">Files</th><th class="num">Size</th><th></th></tr>"#, esc(&current)).unwrap();
+                    write!(h, r#"<section class="sec"><h2 title="{0}">{1}</h2><div class="group">"#, esc(&current), esc(&folder_name(Path::new(&current)))).unwrap();
                 }
+                let partial = if hd.partial { r#" · <span class="warn">partial: an unfinished backup</span>"# } else { "" };
                 write!(
                     h,
-                    r#"<tr><td><a href="/restore/{}">{}</a>{}</td><td class="num">{}</td><td class="num">{}</td><td><a href="/restore/{}">browse</a></td></tr>"#,
-                    esc(id),
-                    when(hd.created),
-                    if hd.partial { r#" <span class="warn">(partial: an unfinished backup)</span>"# } else { "" },
-                    hd.files,
-                    size(hd.bytes),
-                    esc(id)
+                    r#"<div class="item"><div class="item-main"><div class="item-title">{}</div><div class="item-sub"><span class="num">{}</span> files · {}{partial}</div></div><div class="item-val">{}</div></div>"#,
+                    local_when(hd.created),
+                    count(hd.files),
+                    size_text(hd.bytes),
+                    link_button(&format!("/restore/{}", esc(id)), "Browse")
                 )
                 .unwrap();
             }
-            h.push_str("</table></div>");
+            h.push_str("</div></section>");
         }
     }
+    if let Some(st) = me.standing.as_ref().filter(|st| st.download_cap_bytes > 0) {
+        write!(
+            h,
+            r#"<section class="sec"><h2>Downloads</h2><div class="group"><div class="item"><div class="item-main"><div class="item-title">Last 30 days</div><div class="item-sub">Restores count toward a limit of 1.5 times what you store (at least 5 GB)</div></div><div class="item-val num">{} <span class="muted">of {}</span></div></div></div></section>"#,
+            size_text(st.downloaded_bytes),
+            size_text(st.download_cap_bytes)
+        )
+        .unwrap();
+    }
     page(&me, &state, "Restore", "/restore", &h)
+}
+
+/// A time as the app writes it, in this computer's time zone: "Today, 14:05",
+/// "Yesterday, 22:40", "3 Nov, 14:05", "3 Nov 2025".
+fn local_when(t: i64) -> String {
+    use chrono::{Datelike, Local, TimeZone};
+    let Some(d) = Local.timestamp_opt(t, 0).single() else { return when(t) };
+    let today = Local::now().date_naive();
+    match (today - d.date_naive()).num_days() {
+        0 => d.format("Today, %H:%M").to_string(),
+        1 => d.format("Yesterday, %H:%M").to_string(),
+        _ if d.year() == today.year() => d.format("%-d %b, %H:%M").to_string(),
+        _ => d.format("%-d %b %Y").to_string(),
+    }
 }
 
 #[derive(Deserialize)]
@@ -1029,7 +1108,7 @@ pub async fn restore_browse(AxState(ctx): AxState<Ctx>, me: Me, UrlPath(id): Url
     let (hd, node) = match r {
         Ok(x) => x,
         Err(e) => {
-            let h = format!(r#"<h1>Restore</h1><div class="card warn">Can't open that backup: {}</div><a href="/restore">Back</a>"#, esc(&crate::coord::plain(&e)));
+            let h = format!("{}{}", head("Restore", &link_button("/restore", "All backups")), attention("warn", "Can't open that backup", &esc(&capital(&crate::coord::plain(&e))), ""));
             return page(&me, &state, "Restore", "/restore", &h);
         }
     };
@@ -1037,22 +1116,27 @@ pub async fn restore_browse(AxState(ctx): AxState<Ctx>, me: Me, UrlPath(id): Url
     let shown = if item.is_empty() { "everything".to_string() } else { item.clone() };
     let dest = if q.pick.is_empty() { default_dest(&hd).display().to_string() } else { q.pick.clone() };
     let here = format!("/restore/{}?path={}&item={}", urlenc(&id), urlenc(&path), urlenc(&item));
-    let mut h = format!(
-        r#"<h1>Restore</h1><p><a href="/restore">All backups</a> · <b>{}</b> backed up {} UTC{}</p>
+    let mut h = head("Restore", "");
+    write!(
+        h,
+        r#"<p class="crumbs"><a href="/restore">All backups</a> · <b title="{}">{}</b> · {}{}</p>
 <form class="card" method="post" action="/restore/{}">{}<input type="hidden" name="item" value="{}">
-<div>Restore <b>{}</b> to:</div><div class="row"><input type="text" name="dest" value="{}" style="width:30em" required> <a href="/browse?then={}">Browse…</a></div>
-<label><input type="checkbox" name="overwrite" value="1"> I'm sure: write into a folder that already has files, or into the original folder</label>
-<div><button>Restore</button></div></form>"#,
+<p class="card-t">Restore {}</p>
+<div class="field"><input class="wide" type="text" name="dest" value="{}" aria-label="Restore to" required><a href="/browse?then={}">Browse…</a></div>
+<div class="field"><label><input type="checkbox" name="overwrite" value="1"> I'm sure: write into a folder that already has files, or into the original folder</label></div>
+<div class="field"><button>Restore</button></div></form>"#,
         esc(&hd.source),
-        when(hd.created),
-        if hd.partial { r#" <span class="warn">(partial)</span>"# } else { "" },
+        esc(&folder_name(Path::new(&hd.source))),
+        local_when(hd.created),
+        if hd.partial { r#" · <span class="warn">partial</span>"# } else { "" },
         esc(&id),
         csrf_input(&me),
         esc(&item),
         esc(&shown),
         esc(&dest),
         urlenc(&here),
-    );
+    )
+    .unwrap();
     // What the restore costs against the download cap (download-caps.md §4):
     // known for everything and for one file; a folder's size isn't listed.
     let estimate = if item.is_empty() {
@@ -1063,23 +1147,24 @@ pub async fn restore_browse(AxState(ctx): AxState<Ctx>, me: Me, UrlPath(id): Url
     if let Ok(AccountStatus { standing: Some(st), .. }) = coord_get::<AccountStatus>(&state, "/v0/account").await {
         h.push_str(&download_note(&st, estimate, now()));
     }
-    h.push_str(r#"<div class="card"><table><tr><th>Name</th><th class="num">Size</th><th></th></tr>"#);
+    let folder_icon = super::svg(r#"<path d="M3 6.5h6l2 2h10V19H3z"/>"#);
+    let shown_path = if path.is_empty() { "Everything".to_string() } else { path.clone() };
+    write!(h, r#"<section class="sec"><h2>{}</h2><div class="group">"#, esc(&shown_path)).unwrap();
     if !path.is_empty() {
         let up = path.rsplit_once('/').map_or(String::new(), |(a, _)| a.to_string());
-        write!(h, r#"<tr><td colspan="3"><a href="/restore/{}?path={}">⬆ Up</a></td></tr>"#, urlenc(&id), urlenc(&up)).unwrap();
+        write!(h, r#"<a class="item pick" href="/restore/{}?path={}">{}<span>Up one level</span></a>"#, urlenc(&id), urlenc(&up), super::svg(r#"<path d="M12 19V5m-6 6 6-6 6 6"/>"#)).unwrap();
     }
     for e in &node.entries {
         let child = if path.is_empty() { e.name.clone() } else { format!("{path}/{}", e.name) };
-        let pick = format!(r#"<a href="/restore/{}?path={}&item={}">restore this</a>"#, urlenc(&id), urlenc(&path), urlenc(&child));
-        match e.kind {
-            Kind::Dir => write!(h, r#"<tr><td>📁 <a href="/restore/{}?path={}">{}</a></td><td></td><td>{pick}</td></tr>"#, urlenc(&id), urlenc(&child), esc(&e.name)).unwrap(),
-            Kind::File => match &e.link {
-                Some(l) => write!(h, r#"<tr><td>{} → {}</td><td class="num">link</td><td>{pick}</td></tr>"#, esc(&e.name), esc(&l.target)).unwrap(),
-                None => write!(h, r#"<tr><td>{}</td><td class="num">{}</td><td>{pick}</td></tr>"#, esc(&e.name), size(e.size)).unwrap(),
-            },
-        }
+        let pick = format!(r#"<a href="/restore/{}?path={}&item={}">Restore this</a>"#, urlenc(&id), urlenc(&path), urlenc(&child));
+        let (name, sz) = match (e.kind, &e.link) {
+            (Kind::Dir, _) => (format!(r#"<a class="dirlink" href="/restore/{}?path={}">{folder_icon}{}</a>"#, urlenc(&id), urlenc(&child), esc(&e.name)), String::new()),
+            (Kind::File, Some(l)) => (format!("{} → {}", esc(&e.name), esc(&l.target)), "link".into()),
+            (Kind::File, None) => (esc(&e.name), size_text(e.size)),
+        };
+        write!(h, r#"<div class="item"><div class="item-main item-title">{name}</div><div class="item-size num">{sz}</div><div class="item-val">{pick}</div></div>"#).unwrap();
     }
-    h.push_str("</table></div>");
+    h.push_str("</div></section>");
     page(&me, &state, "Restore", "/restore", &h)
 }
 
@@ -1092,8 +1177,8 @@ fn download_note(st: &sparepact_protocol::Standing, estimate: Option<u64>, t: i6
     }
     let left = st.download_cap_bytes.saturating_sub(st.downloaded_bytes);
     let mut text = match estimate {
-        Some(b) => format!("This restore is about {}; {} of downloads left in the last 30 days.", size(b), size(left)),
-        None => format!("{} of downloads left in the last 30 days.", size(left)),
+        Some(b) => format!("This restore is about {}; {} of downloads left in the last 30 days.", size_text(b), size_text(left)),
+        None => format!("{} of downloads left in the last 30 days.", size_text(left)),
     };
     let short = estimate.is_some_and(|b| b > left);
     if let Some(w) = crate::standing::download_warning(st, t) {
@@ -1101,8 +1186,8 @@ fn download_note(st: &sparepact_protocol::Standing, estimate: Option<u64>, t: i6
     } else if short {
         text.push_str(" That isn't enough for all of it: the restore stops when the cap is reached.");
     }
-    let class = if short || left == 0 { "card warn" } else { "card" };
-    format!(r#"<div class="{class}">{}</div>"#, esc(&text))
+    let class = if short || left == 0 { "warn" } else { "" };
+    format!(r#"<div class="card"><p class="meta {class}">{}</p></div>"#, esc(&text))
 }
 
 fn capitalise(s: &str) -> String {
@@ -1200,49 +1285,67 @@ pub async fn restore_start(AxState(ctx): AxState<Ctx>, me: Me, UrlPath(id): UrlP
 
 pub async fn donating(AxState(ctx): AxState<Ctx>, me: Me, Query(q): Query<PickQuery>) -> Response {
     let Some(state) = load(&ctx) else { return see_other("/setup") };
-    let mut h = String::from("<h1>Donating</h1>");
+    let mut h = head("Donating", "");
     if !state.config.can_donate {
-        h.push_str(r#"<div class="card">This device was set up to back up only; it doesn't donate space.</div>"#);
+        h.push_str(&note("This device was set up to back up only; it doesn't donate space."));
         return page(&me, &state, "Donating", "/donating", &h);
     }
-    let locs = Locations::open(&state.donation_locations());
-    write!(h, r#"<div class="card">Donating <b>{}</b>, holding {} of other people's (encrypted) pieces, {} free.</div>"#, size(locs.offered()), size(locs.used()), size(locs.free())).unwrap();
-    h.push_str(r#"<div class="card"><table><tr><th>Where</th><th class="num">Donating</th><th class="num">Holding</th><th>State</th><th></th></tr>"#);
     let c = csrf_input(&me);
+    let locs = Locations::open(&state.donation_locations());
+    write!(
+        h,
+        r#"<section class="sec"><h2>Space</h2><div class="group">
+<div class="item"><div class="item-main item-title">Offered</div><div class="item-val num">{}</div></div>
+<div class="item"><div class="item-main"><div class="item-title">Held for others</div><div class="item-sub">Other people's pieces, encrypted: nobody here can read them</div></div><div class="item-val num">{}</div></div>
+<div class="item"><div class="item-main item-title">Free</div><div class="item-val num">{}</div></div></div></section>"#,
+        size_text(locs.offered()),
+        size_text(locs.used()),
+        size_text(locs.free())
+    )
+    .unwrap();
+    h.push_str(r#"<section class="sec"><h2>Where</h2><div class="group">"#);
     for l in locs.locations() {
         let p = esc(&l.dir.display().to_string());
         let state_txt = if !l.online {
-            format!(r#"<span class="bad">offline</span> {}"#, esc(l.problem.as_deref().unwrap_or("")))
+            format!(r#"{} {}"#, st_tag("bad", "Offline"), esc(&capital(l.problem.as_deref().unwrap_or(""))))
         } else {
             match &l.reservation {
-                Reservation::Held(r) => format!("space set aside ({} free)", size(*r)),
-                Reservation::QuotaOnly(why) => format!("quota only ({})", esc(why)),
+                Reservation::Held(r) => format!("{} <span class=\"muted\">· space set aside, {} free</span>", st_tag("ok", "In use"), size_text(*r)),
+                Reservation::QuotaOnly(why) => format!("{} <span class=\"muted\">· quota only ({})</span>", st_tag("ok", "In use"), esc(why)),
             }
         };
         write!(
             h,
-            r#"<tr><td>{p}</td><td class="num">{}</td><td class="num">{}</td><td>{state_txt}</td><td>
-<form class="inline" method="post" action="/donating/location">{c}<input type="hidden" name="op" value="set"><input type="hidden" name="path" value="{p}"><input type="number" name="gb" step="any" min="0" value="{:.2}" style="width:6em"> GB <button class="plain">Change</button></form>
-<form class="inline" method="post" action="/donating/location" onsubmit="return confirm('Stop using this place? Its pieces move to your other places first.')">{c}<input type="hidden" name="op" value="remove"><input type="hidden" name="path" value="{p}"><button class="plain">Remove</button></form></td></tr>"#,
-            size(l.quota),
-            size(l.used),
-            gb(l.quota)
+            r#"<div class="item"><div class="item-main"><div class="item-title">{p}</div><div class="item-sub">{state_txt}</div>
+<details class="more"><summary>Change or remove</summary><div class="settings">
+<form class="field" method="post" action="/donating/location">{c}<input type="hidden" name="op" value="set"><input type="hidden" name="path" value="{p}"><label>Donate <input class="short" type="number" name="gb" step="any" min="0" value="{:.2}"> GB</label><button class="plain">Change</button></form>
+<form class="field" method="post" action="/donating/location" onsubmit="return confirm('Stop using this place? Its pieces move to your other places first.')">{c}<input type="hidden" name="op" value="remove"><input type="hidden" name="path" value="{p}"><button class="plain">Stop donating here</button></form>
+</div></details></div><div class="item-val num">{} <span class="muted">of {}</span></div></div>"#,
+            gb(l.quota),
+            size_text(l.used),
+            size_text(l.quota),
         )
         .unwrap();
     }
-    h.push_str("</table></div>");
+    h.push_str("</div></section>");
+    let duty = state.config.repair_duty;
+    let uptime = me.standing.as_ref().filter(|st| st.donating).map_or(String::new(), |st| {
+        let v = if st.uptime_unknown { "not known yet".to_string() } else { format!(r#"<span class="num">{}%</span>"#, st.uptime_pct) };
+        format!(r#"<div class="item"><div class="item-main"><div class="item-title">Uptime, 30 days</div><div class="item-sub">Across the account's donating devices; it sets your <a href="/stars">stars</a></div></div><div class="item-val">{v}</div></div>"#)
+    });
     write!(
         h,
-        r#"<h2>Donate space on another drive</h2><form class="card" method="post" action="/donating/location">{c}<input type="hidden" name="op" value="add">
-<div class="row"><input type="text" name="path" value="{}" placeholder="/mnt/bigdisk/sparepact" style="width:24em" required> <a href="/browse?then=/donating">Browse…</a> <input type="number" name="gb" step="any" min="1" placeholder="GB" style="width:6em" required> GB <button>Add</button></div>
-<p class="muted">Changes pause this device's work for a moment while they're applied.</p></form>
-<h2>Repair duty</h2><form class="card row" method="post" action="/donating/repair-duty">{c}
-Help rebuild other people's backups when their owners are away (uses some bandwidth; you never see their files). Now <b>{}</b>.
-<button class="plain" name="on" value="{}">{}</button></form>"#,
+        r#"<section class="sec"><h2>Standing</h2><div class="group">{uptime}
+<div class="item"><div class="item-main"><div class="item-title">Repair duty</div><div class="item-sub">Help rebuild other people's backups when their owners are away. Uses some bandwidth; you never see their files.</div></div>
+<div class="item-val"><form class="field" method="post" action="/donating/repair-duty">{c}{}<button class="plain" name="on" value="{}">{}</button></form></div></div></div></section>
+<section class="sec"><h2>Donate space on another drive</h2><form class="card" method="post" action="/donating/location">{c}<input type="hidden" name="op" value="add">
+<div class="field"><input class="wide" type="text" name="path" value="{}" placeholder="/mnt/bigdisk/sparepact" aria-label="Folder on the drive" required><a href="/browse?then=/donating">Browse…</a></div>
+<div class="field"><label>Donate <input class="short" type="number" name="gb" step="any" min="1" required> GB</label><button>Add</button></div>
+<p class="meta">Changes pause this device's work for a moment while they're applied.</p></form></section>"#,
+        st_tag(if duty { "ok" } else { "muted" }, if duty { "On" } else { "Off" }),
+        if duty { "0" } else { "1" },
+        if duty { "Turn off" } else { "Turn on" },
         esc(&q.pick),
-        if state.config.repair_duty { "on" } else { "off" },
-        if state.config.repair_duty { "0" } else { "1" },
-        if state.config.repair_duty { "Turn off" } else { "Turn on" },
     )
     .unwrap();
     page(&me, &state, "Donating", "/donating", &h)
@@ -1303,16 +1406,6 @@ pub async fn donating_repair_duty(AxState(ctx): AxState<Ctx>, me: Me, Form(f): F
 }
 
 /// This version and what's available (`update::describe`), as HTML.
-fn update_lines(state: &State, t: i64) -> String {
-    let mut h = String::new();
-    for line in crate::update::describe(&state.dir, &state.config.updates, &state.config.coordinator, t) {
-        match line.strip_prefix("! ") {
-            Some(w) => write!(h, r#"<div class="warn">{}</div>"#, esc(w)).unwrap(),
-            None => write!(h, "<div>{}</div>", esc(&capital(&line))).unwrap(),
-        }
-    }
-    h
-}
 
 fn capital(s: &str) -> String {
     let mut c = s.chars();
@@ -1369,20 +1462,60 @@ pub async fn speed(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
     let Some(state) = load(&ctx) else { return see_other("/setup") };
     let c = csrf_input(&me);
     let (l, donating) = (&state.config.limits, state.config.can_donate);
-    let mut h = String::from("<h1>Speed</h1>");
-    write!(h, r#"<div class="card"><b>Now:</b> {}.</div>"#, esc(&limits::describe_now(l, donating))).unwrap();
-    h.push_str(if state.config.can_backup {
-        r#"<p>One upload and one download limit for all of Sparepact's traffic on this computer: your backups, donating and repair. Restores you start always run at full speed.</p>"#
+    let mut h = head("Speed", "");
+    write!(
+        h,
+        r#"<div class="card"><p class="card-t">Now: {}</p><p class="meta">{}</p></div>"#,
+        esc(&capital(&limits::describe_now(l, donating))),
+        if state.config.can_backup {
+            "One upload and one download limit for all of Sparepact's traffic on this computer: your backups, donating and repair. Restores you start always run at full speed."
+        } else {
+            "One upload and one download limit for all of Sparepact's traffic on this computer: donating and repair."
+        }
+    )
+    .unwrap();
+    write!(
+        h,
+        r#"<section class="sec"><h2>Normal limits</h2><form class="card" method="post" action="/speed/normal">{c}
+<div class="field"><label>Upload <input class="short" type="text" inputmode="decimal" name="up" value="{}" placeholder="unlimited"> Mbps</label>
+<label>Download <input class="short" type="text" inputmode="decimal" name="down" value="{}" placeholder="unlimited"> Mbps</label><button>Save</button></div>
+<p class="meta">Blank means unlimited. They apply whenever no time rule does.</p></form></section>"#,
+        esc(&mbps_value(l.normal.up_kbps)),
+        esc(&mbps_value(l.normal.down_kbps))
+    )
+    .unwrap();
+    h.push_str(r#"<section class="sec"><h2>Time rules</h2>"#);
+    if l.rules.is_empty() {
+        h.push_str(&note("No time rules: the normal limits apply all the time."));
     } else {
-        r#"<p>One upload and one download limit for all of Sparepact's traffic on this computer: donating and repair.</p>"#
-    });
-    if donating {
+        h.push_str(r#"<div class="group">"#);
+        for (i, r) in l.rules.iter().enumerate() {
+            let when = format!("{} {:02}:{:02}–{:02}:{:02}", r.days.label(), r.from / 60, r.from % 60, r.to / 60, r.to % 60);
+            write!(
+                h,
+                r#"<div class="item"><div class="item-main"><div class="item-title">{}</div><div class="item-sub">{}</div></div><div class="item-val"><form method="post" action="/speed/rule/remove">{c}<input type="hidden" name="n" value="{n}"><button class="plain">Remove</button></form></div></div>"#,
+                esc(&capital(&when)),
+                esc(&capital(&limits::rate_text(r.rate))),
+                n = i + 1
+            )
+            .unwrap();
+        }
+        h.push_str(r#"</div><p class="meta">The first rule that matches wins.</p>"#);
+    }
+    if l.rules.len() < limits::MAX_RULES {
+        let days: String = Days::ALL.iter().map(|d| format!(r#"<option value="{}">{}</option>"#, d.key(), capital(d.label()))).collect();
         write!(
             h,
-            r#"<p class="muted">Limits slow down other people's restores and backups that need this computer, so they can't go below 1 Mbps, or 2 Mbps while it donates{}. Serving speed is shown so you can see how you help others restore. It affects which devices get new pieces, not your stars.</p>"#,
-            if state.config.can_backup { "; other people's transfers go first and your backups use the rest" } else { "" }
+            r#"<form class="card" method="post" action="/speed/rule/add">{c}<p class="card-t">Add a rule</p>
+<div class="field"><label>On <select name="days">{days}</select></label><label>from <input type="time" name="from" value="07:00" required></label><label>to <input type="time" name="to" value="18:00" required></label></div>
+<div class="field"><label>Upload <input class="short" type="text" inputmode="decimal" name="up" placeholder="unlimited"> Mbps</label>
+<label>Download <input class="short" type="text" inputmode="decimal" name="down" placeholder="unlimited"> Mbps</label><button>Add rule</button></div>
+<p class="meta">A rule that ends before it starts runs overnight (22:00 to 06:00).</p></form>"#
         )
         .unwrap();
+    }
+    h.push_str("</section>");
+    if donating {
         let measured = coord_get::<DeviceList>(&state, "/v0/devices")
             .await
             .ok()
@@ -1390,49 +1523,11 @@ pub async fn speed(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
             .and_then(|d| d.serve_kbps);
         write!(
             h,
-            r#"<div class="card">How fast other people get this computer's pieces: <b>{}</b>{}.</div>"#,
-            measured.map_or("not measured yet".to_string(), |k| format!("typically {}", limits::mbps(Some(k)))),
-            if measured.is_some() { " (measured by their devices over the last 30 days)" } else { "" }
-        )
-        .unwrap();
-    }
-    write!(
-        h,
-        r#"<h2>Normal limits</h2><form class="card" method="post" action="/speed/normal">{c}
-<div class="row"><label>Upload <input type="text" inputmode="decimal" name="up" value="{}" placeholder="unlimited" style="width:7em"> Mbps</label>
-<label>Download <input type="text" inputmode="decimal" name="down" value="{}" placeholder="unlimited" style="width:7em"> Mbps</label></div>
-<p class="muted">Blank means unlimited. They apply whenever no time rule does.</p><button>Save</button></form>"#,
-        esc(&mbps_value(l.normal.up_kbps)),
-        esc(&mbps_value(l.normal.down_kbps))
-    )
-    .unwrap();
-    h.push_str("<h2>Time rules</h2>");
-    if l.rules.is_empty() {
-        h.push_str(r#"<div class="card muted">No time rules: the normal limits apply all the time.</div>"#);
-    } else {
-        h.push_str(r#"<div class="card"><table><tr><th>#</th><th>When</th><th>Limits</th><th></th></tr>"#);
-        for (i, r) in l.rules.iter().enumerate() {
-            let when = format!("{} {:02}:{:02}–{:02}:{:02}", r.days.label(), r.from / 60, r.from % 60, r.to / 60, r.to % 60);
-            write!(
-                h,
-                r#"<tr><td>{n}</td><td>{}</td><td>{}</td><td><form class="inline" method="post" action="/speed/rule/remove">{c}<input type="hidden" name="n" value="{n}"><button class="plain">Remove</button></form></td></tr>"#,
-                esc(&when),
-                esc(&limits::rate_text(r.rate)),
-                n = i + 1
-            )
-            .unwrap();
-        }
-        h.push_str(r#"</table><p class="muted">The first rule that matches wins.</p></div>"#);
-    }
-    if l.rules.len() < limits::MAX_RULES {
-        let days: String = Days::ALL.iter().map(|d| format!(r#"<option value="{}">{}</option>"#, d.key(), d.label())).collect();
-        write!(
-            h,
-            r#"<form class="card" method="post" action="/speed/rule/add">{c}
-<div class="row"><label>On <select name="days">{days}</select></label> <label>from <input type="time" name="from" value="07:00" required></label> <label>to <input type="time" name="to" value="18:00" required></label></div>
-<div class="row"><label>Upload <input type="text" inputmode="decimal" name="up" placeholder="unlimited" style="width:7em"> Mbps</label>
-<label>Download <input type="text" inputmode="decimal" name="down" placeholder="unlimited" style="width:7em"> Mbps</label></div>
-<p class="muted">A rule that ends before it starts runs overnight (22:00 to 06:00).</p><button>Add rule</button></form>"#
+            r#"<section class="sec"><h2>Serving others</h2><div class="group"><div class="item"><div class="item-main"><div class="item-title">How fast other people get this computer's pieces</div><div class="item-sub">{}</div></div><div class="item-val">{}</div></div></div>
+<p class="meta">Limits slow down other people's restores and backups that need this computer, so they can't go below 1 Mbps, or 2 Mbps while it donates{}. Serving speed affects which devices get new pieces, not your stars.</p></section>"#,
+            if measured.is_some() { "Measured by their devices over the last 30 days" } else { "Measured once other people's devices have fetched pieces from it" },
+            measured.map_or("not measured yet".to_string(), |k| format!(r#"<span class="num">{}</span>"#, esc(&limits::mbps(Some(k))))),
+            if state.config.can_backup { "; other people's transfers go first and your backups use the rest" } else { "" }
         )
         .unwrap();
     }
@@ -1510,53 +1605,69 @@ pub async fn devices(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
     let Some(state) = load(&ctx) else { return see_other("/setup") };
     let t = now();
     let this = state.config.device_id.clone();
-    let mut h = String::from("<h1>Devices</h1>");
+    let c = csrf_input(&me);
     if let Some(at) = state.config.left_at {
         // Removed from the account: the coordinator no longer answers this device.
-        write!(
-            h,
-            r#"<div class="card">This device left the network on {} UTC. You can turn Sparepact off or uninstall it. Its pieces were moved to other donors first.</div>"#,
-            when(at)
-        )
-        .unwrap();
+        let h = format!(
+            "{}{}",
+            head("Devices", ""),
+            note(&format!("This device left the network on {} UTC. You can turn Sparepact off or uninstall it. Its pieces were moved to other donors first.", when(at)))
+        );
         return page(&me, &state, "Devices", "/devices", &h);
     }
-    let c = csrf_input(&me);
+    let mut h = head("Devices", &format!(r#"<form method="post" action="/devices/link-code">{c}<button>Add a device</button></form>"#));
     let mut devices_list: Option<DeviceList> = None;
     match coord_get::<DeviceList>(&state, "/v0/devices").await {
         Ok(list) => {
-            h.push_str(r#"<div class="card"><table><tr><th>Device</th><th>Does</th><th>Last seen</th><th class="num">Uptime</th><th>Serving speed</th><th></th></tr>"#);
+            h.push_str(r#"<section class="sec"><h2>On this account</h2><div class="group">"#);
             for d in &list.devices {
                 let does = match (d.can_backup, d.can_donate) {
-                    (true, true) => "backs up + donates",
+                    (true, true) => "backs up and donates",
                     (true, false) => "backs up",
                     _ => "donates",
                 };
-                let action = if d.device_id == this {
-                    r#"<span class="muted">this device</span>"#.to_string()
+                let platform = match d.platform.as_str() {
+                    "linux" => "Linux",
+                    "macos" => "macOS",
+                    "windows" => "Windows",
+                    other => other,
+                };
+                let mut sub = vec![esc(platform)];
+                sub.extend(d.client_version.as_deref().map(|v| format!("v{}", esc(v))));
+                sub.push(does.into());
+                if d.can_donate {
+                    sub.push(format!(r#"uptime <span class="num">{}%</span>"#, d.uptime_pct));
+                    sub.push(format!("serving {}", esc(&serving(d))));
+                }
+                let seen = match d.last_seen {
+                    Some(s) if t - s < 600 => st_tag("ok", "Online"),
+                    Some(s) => st_tag("muted", &format!("Seen {}", ago(t, s))),
+                    None => st_tag("muted", "Never seen"),
+                };
+                let (name_note, remove) = if d.device_id == this {
+                    (r#" <span class="muted">· this one</span>"#.to_string(), String::new())
                 } else {
-                    format!(
-                        r#"<form class="inline" method="post" action="/devices/remove" onsubmit="return confirm('Remove {n}? A device that backs up is removed after 24 hours; your other devices can cancel that.')">{c}<input type="hidden" name="id" value="{}"><button class="plain">Remove</button></form>"#,
-                        esc(&d.device_id),
-                        n = esc(&d.name)
+                    (
+                        String::new(),
+                        format!(
+                            r#"<form method="post" action="/devices/remove" onsubmit="return confirm('Remove {n}? A device that backs up is removed after 24 hours; your other devices can cancel that.')">{c}<input type="hidden" name="id" value="{}"><button class="plain">Remove</button></form>"#,
+                            esc(&d.device_id),
+                            n = esc(&d.name)
+                        ),
                     )
                 };
                 write!(
                     h,
-                    r#"<tr><td>{} <span class="muted">{} {}</span></td><td>{does}</td><td>{}</td><td class="num">{}%</td><td>{}</td><td>{action}</td></tr>"#,
+                    r#"<div class="item"><div class="item-main"><div class="item-title">{}{name_note}</div><div class="item-sub">{}</div></div><div class="item-val stackv">{seen}{remove}</div></div>"#,
                     esc(&d.name),
-                    esc(&d.platform),
-                    esc(&d.client_version.as_deref().map_or(String::new(), |v| format!("v{v}"))),
-                    d.last_seen.map_or("never".to_string(), |s| ago(t, s)),
-                    d.uptime_pct,
-                    esc(&serving(d))
+                    sub.join(" · ")
                 )
                 .unwrap();
             }
-            h.push_str("</table></div>");
+            h.push_str("</div></section>");
             devices_list = Some(list);
         }
-        Err(e) => write!(h, r#"<div class="card warn">Can't list this account's devices right now: {}</div>"#, esc(&crate::coord::plain(&e))).unwrap(),
+        Err(e) => h.push_str(&attention("warn", "Can't list this account's devices right now", &esc(&capital(&crate::coord::plain(&e))), "")),
     }
     let mut pending: Vec<PendingChange> = Vec::new();
     // Unknown counts as having one: "replaces" is the careful wording.
@@ -1571,26 +1682,30 @@ pub async fn devices(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
     } else {
         ("Make your recovery kit? It takes effect at once.", "Make your recovery kit")
     };
-    write!(
-        h,
-        r#"<h2>Add a device</h2><form class="card" method="post" action="/devices/link-code">{c}<p>Get a code to enter on the new device (valid 10 minutes). A device that backs up also needs your recovery kit.</p><button>Get a code</button></form>
-<h2>Recovery kit</h2><form class="card" method="post" action="/kit" onsubmit="return confirm('{kit_confirm}')">{c}<p>One line of text that gets you back into your account, and decrypts your backups, if every device is lost. Keep it in a password manager or on paper.</p><button class="plain">{kit_button}</button></form>"#
-    )
-    .unwrap();
-    h.push_str(r#"<h2>Updates</h2><div class="card">"#);
-    h.push_str(&update_lines(&state, t));
     let auto = state.config.updates == crate::update::Mode::Auto;
+    let version: String = crate::update::describe(&state.dir, &state.config.updates, &state.config.coordinator, t)
+        .iter()
+        .map(|l| match l.strip_prefix("! ") {
+            Some(w) => format!(r#"<div class="item-sub warn">{}</div>"#, esc(&capital(w))),
+            None => format!(r#"<div class="item-sub">{}</div>"#, esc(&capital(l))),
+        })
+        .collect();
     write!(
         h,
-        r#"<form class="row" method="post" action="/updates">{c}New versions on this device: <b>{}</b>. <button class="plain" name="auto" value="{}">{}</button></form></div>"#,
-        if auto { "install themselves" } else { "just tell me" },
+        r#"<section class="sec"><h2>Account</h2><div class="group">
+<div class="item"><div class="item-main"><div class="item-title">Recovery kit</div><div class="item-sub">One line of text that gets you back into your account, and decrypts your backups, if every device is lost. Keep it in a password manager or on paper.</div></div>
+<div class="item-val"><form method="post" action="/kit" onsubmit="return confirm('{kit_confirm}')">{c}<button class="plain">{kit_button}</button></form></div></div>
+<div class="item"><div class="item-main item-title">Account</div><div class="item-val num muted">{acct}</div></div>
+</div></section>
+<section class="sec"><h2>This device</h2><div class="group">
+<div class="item"><div class="item-main"><div class="item-title">Updates</div>{version}</div>
+<div class="item-val"><form method="post" action="/updates">{c}<button class="plain" name="auto" value="{}">{}</button></form></div></div>
+<div class="item"><div class="item-main"><div class="item-title">Log</div><div class="item-sub">What Sparepact on this device has been doing, for when something looks wrong</div></div><div class="item-val">{log}</div></div>
+</div></section>"#,
         if auto { "0" } else { "1" },
         if auto { "Just tell me instead" } else { "Install them automatically" },
-    )
-    .unwrap();
-    write!(
-        h,
-        r#"<h2>Log</h2><div class="card">What Sparepact on this device has been doing, for when something looks wrong: <a href="/log">show the log</a>.</div>"#
+        acct = esc(state.config.account_id.get(..8).unwrap_or(&state.config.account_id)),
+        log = link_button("/log", "Show the log"),
     )
     .unwrap();
     // Only while this device is leaving: how many pieces are still here.
@@ -1612,21 +1727,21 @@ pub async fn devices(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
 fn account_section(me: &Me, state: &State, list: Option<&DeviceList>, pending: &[PendingChange], leaving: Option<&LeaveStatus>) -> String {
     let c = csrf_input(me);
     let this = &state.config.device_id;
-    let mut h = String::from("<h2>Leave or delete</h2>");
+    let mut h = String::from(r#"<section class="sec"><h2>Leave or delete</h2>"#);
     // Leave properly.
     if let Some(s) = leaving {
         write!(
             h,
-            r#"<div class="card"><p><b>This device is leaving.</b> {} pieces ({:.2} GB) still to move. Keep this computer on and Sparepact running while its pieces move to other donors. This page refreshes itself.</p><meta http-equiv="refresh" content="30"><form class="row" method="post" action="/leave/cancel">{c}<button class="plain">Stay on as a donor</button></form></div>"#,
-            s.pieces_left,
-            s.bytes_left as f64 / 1e9
+            r#"<div class="card"><div class="card-h"><p class="card-t warn">This device is leaving</p><form method="post" action="/leave/cancel">{c}<button class="plain">Stay on as a donor</button></form></div><p class="meta"><span class="num">{}</span> pieces ({}) still to move. Keep this computer on and Sparepact running while its pieces move to other donors. This page refreshes itself.</p><meta http-equiv="refresh" content="30"></div>"#,
+            count(s.pieces_left),
+            size_text(s.bytes_left)
         )
         .unwrap();
     } else if list.is_some_and(|l| l.devices.iter().any(|d| d.device_id == *this && d.leaving_since.is_some())) {
         // Leaving, but the progress call failed this time.
         write!(
             h,
-            r#"<div class="card"><b>This device is leaving.</b> Keep it on and Sparepact running while its pieces move to other donors.<form class="row" method="post" action="/leave/cancel">{c}<button class="plain">Stay on as a donor</button></form></div>"#
+            r#"<div class="card"><div class="card-h"><p class="card-t warn">This device is leaving</p><form method="post" action="/leave/cancel">{c}<button class="plain">Stay on as a donor</button></form></div><p class="meta">Keep it on and Sparepact running while its pieces move to other donors.</p></div>"#
         )
         .unwrap();
     } else {
@@ -1636,10 +1751,10 @@ fn account_section(me: &Me, state: &State, list: Option<&DeviceList>, pending: &
                 let others = l.devices.iter().filter(|d| d.can_backup && d.device_id != *this).count();
                 account_actions::leave_note(state.config.can_backup, others)
             })
-            .map_or(String::new(), |n| format!("<p>{}</p>", esc(n)));
+            .map_or(String::new(), |n| format!(r#"<p class="meta">{}</p>"#, esc(n)));
         write!(
             h,
-            r#"<div class="card"><p><b>Leave properly.</b> Take this device off the network. Its pieces are copied to other donors first, so nobody loses anything and your credit is kept. This can take a long time (about 9 days per TB over a 10 Mbit/s line). Keep this computer on and Sparepact running until it's done.</p>{note}<form method="post" action="/leave" onsubmit="return confirm('Take this device off the network? Its pieces are moved first, which can take days.')">{c}<button class="plain">Leave properly</button></form></div>"#
+            r#"<div class="card"><p class="card-t">Leave properly</p><p class="meta">Take this device off the network. Its pieces are copied to other donors first, so nobody loses anything and your credit is kept. This can take a long time (about 9 days per TB over a 10 Mbit/s line). Keep this computer on and Sparepact running until it's done.</p>{note}<div class="acts"><form method="post" action="/leave" onsubmit="return confirm('Take this device off the network? Its pieces are moved first, which can take days.')">{c}<button class="plain">Leave properly</button></form></div></div>"#
         )
         .unwrap();
     }
@@ -1648,20 +1763,22 @@ fn account_section(me: &Me, state: &State, list: Option<&DeviceList>, pending: &
     if let Some(p) = deleting {
         write!(
             h,
-            r#"<div class="card"><p><b class="bad">Your account will be deleted on {} UTC</b>, with everything backed up. Until then everything works as normal.</p><form class="row" method="post" action="/delete-account/cancel">{c}<button>Cancel the deletion</button></form></div>"#,
-            when(p.effective_at)
+            r#"<div class="card"><div class="card-h"><p class="card-t bad">Your account will be deleted on {}</p><form method="post" action="/delete-account/cancel">{c}<button>Cancel the deletion</button></form></div><p class="meta">Everything backed up goes with it. Until then everything works as normal.</p></div>"#,
+            local_when(p.effective_at)
         )
         .unwrap();
     } else if state.config.can_backup {
         write!(
             h,
-            r#"<div class="card"><p><b>Delete your account.</b> Deletes your account and everything you have backed up, for good, after 7 days. Until then everything works as normal and any of your devices can cancel. Your donating devices start moving other people's pieces away now.</p><p><a href="/restore">Restore what you want to keep first</a>.</p><form method="post" action="/delete-account">{c}<p><label>Type <b>{w}</b> to confirm: <input name="word" pattern="{w}" required autocomplete="off"></label></p><p><label><input type="checkbox" name="understood" value="1" required> I understand my backups are deleted for good</label></p><button class="plain">Delete my account</button></form></div>"#,
+            r#"<div class="card"><p class="card-t">Delete your account</p><p class="meta">Deletes your account and everything you have backed up, for good, after 7 days. Until then everything works as normal and any of your devices can cancel. Your donating devices start moving other people's pieces away now. <a href="/restore">Restore what you want to keep first</a>.</p>
+<form method="post" action="/delete-account">{c}<div class="field"><label>Type <b>{w}</b> to confirm <input class="short" name="word" pattern="{w}" required autocomplete="off"></label></div><div class="field"><label><input type="checkbox" name="understood" value="1" required> I understand my backups are deleted for good</label></div><div class="field"><button class="plain">Delete my account</button></div></form></div>"#,
             w = account_actions::DELETE_WORD
         )
         .unwrap();
     } else {
-        h.push_str(r#"<div class="card muted">To delete your account, use a device that backs up.</div>"#);
+        h.push_str(&note("To delete your account, use a device that backs up."));
     }
+    h.push_str("</section>");
     h
 }
 
@@ -1761,7 +1878,7 @@ const LOG_LINES: usize = 200;
 pub async fn log(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
     let Some(state) = load(&ctx) else { return see_other("/setup") };
     let path = ctx.dir.join("agent.log");
-    let mut h = String::from("<h1>Log</h1>");
+    let mut h = head("Log", "");
     match log_tail(&path, LOG_LINES) {
         Ok(lines) => {
             // A log nothing writes to any more (the service logs elsewhere now)
@@ -1773,7 +1890,7 @@ pub async fn log(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
                 .map_or("at an unknown time".to_string(), |d| ago(now(), d.as_secs() as i64));
             write!(
                 h,
-                r#"<p class="muted">The last {} lines of <code>{}</code> (last written {}), newest at the bottom. Reload for newer ones.</p><div class="card"><pre class="log">{}</pre></div>"#,
+                r#"<p class="meta">The last {} lines of <code>{}</code> (last written {}), newest at the bottom. Reload for newer ones.</p><div class="card"><pre class="log">{}</pre></div>"#,
                 lines.len(),
                 esc(&path.display().to_string()),
                 esc(&written),
@@ -1783,12 +1900,12 @@ pub async fn log(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
         }
         Err(_) => write!(
             h,
-            r#"<div class="card">This device keeps no <code>{}</code>: its service sends the log somewhere else (<code>docker logs</code> for Docker, <code>journalctl</code> for a systemd service).</div>"#,
+            r#"<div class="card"><p class="meta">This device keeps no <code>{}</code>: its service sends the log somewhere else (<code>docker logs</code> for Docker, <code>journalctl</code> for a systemd service).</p></div>"#,
             esc(&path.display().to_string())
         )
         .unwrap(),
     }
-    page(&me, &state, "Log", "/devices", &h)
+    page(&me, &state, "Log", "/log", &h)
 }
 
 /// The last `n` lines of a log, reading only its end (the file can be 10 MB).
@@ -1876,14 +1993,14 @@ fn kit_page(kit: &Kit, intro: &str, done_action: Option<&str>, me_csrf: Option<&
     let backs_up = kit.master.is_some();
     let next = match (done_action, me_csrf) {
         (Some(action), Some(csrf)) => format!(
-            r#"<form method="post" action="{action}"><input type="hidden" name="csrf" value="{}"><label><input type="checkbox" name="saved" value="1" required> I've saved my recovery kit somewhere safe</label><div><button>Continue</button></div></form>"#,
+            r#"<form method="post" action="{action}"><input type="hidden" name="csrf" value="{}"><div class="field"><label><input type="checkbox" name="saved" value="1" required> I've saved my recovery kit somewhere safe</label></div><div class="field"><button>Continue</button></div></form>"#,
             esc(csrf)
         ),
-        _ => r#"<p><a href="/devices">I've saved it</a></p>"#.into(),
+        _ => r#"<div class="acts"><a class="button" href="/devices">I've saved it</a></div>"#.into(),
     };
     format!(
-        r#"<h1>Your recovery kit</h1><p>{intro}</p><div class="card"><div class="code" id="kit">{}</div><button type="button" class="plain" onclick="navigator.clipboard&&navigator.clipboard.writeText(document.getElementById('kit').textContent)">Copy</button></div>
-<div class="card warn">This is shown <b>only now</b>. Save it in a password manager or on paper. {}Anyone who has it can do the same, so keep it private.</div>{next}"#,
+        r#"<div class="pagehead"><h1>Your recovery kit</h1><p class="meta">{intro}</p></div><div class="card"><div class="code" id="kit">{}</div><div class="acts"><button type="button" class="plain" onclick="navigator.clipboard&&navigator.clipboard.writeText(document.getElementById('kit').textContent)">Copy</button></div></div>
+<div class="card"><p class="card-t warn">Shown only now</p><p class="meta">Save it in a password manager or on paper. {}Anyone who has it can do the same, so keep it private.</p></div>{next}"#,
         esc(&kit.encode()),
         if backs_up { "If every device is lost, it gets you back in and decrypts your backups; without it nobody can. " } else { "If every device is lost, it gets you back into your account. " },
     )
@@ -1931,28 +2048,28 @@ pub async fn setup(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
     let coord = setup::DEFAULT_COORDINATOR;
     let name = esc(&setup::default_name());
     let device = format!(
-        r#"<div class="row"><label>This device's name <input type="text" name="name" value="{name}" required maxlength="100"></label></div>
-<label><input type="checkbox" name="backup" value="1" checked> back up folders on this device</label>
-<div class="row"><label>Donate <input type="number" name="donate_gb" step="any" min="0" value="0" style="width:6em"> GB of this computer's space</label></div>"#
+        r#"<div class="field"><label class="stack">This device's name <input class="wide" type="text" name="name" value="{name}" required maxlength="100"></label></div>
+<div class="field"><label><input type="checkbox" name="backup" value="1" checked> Back up folders on this device</label></div>
+<div class="field"><label>Donate <input class="short" type="number" name="donate_gb" step="any" min="0" value="0"> GB of this computer's space</label></div>"#
     );
     // Another coordinator (a test or self-hosted one): like `init --coordinator`.
     let advanced = format!(
-        r#"<details><summary class="muted">Advanced</summary><div class="row"><label>Coordinator <input type="text" name="coordinator" value="{coord}" required style="width:24em"></label></div></details>"#
+        r#"<details class="more"><summary>Advanced</summary><div class="field"><label class="stack">Coordinator <input class="wide" type="text" name="coordinator" value="{coord}" required></label></div></details>"#
     );
     let flash = me.flash.as_deref().map_or(String::new(), |f| format!(r#"<div class="flash">{f}</div>"#));
     let inner = format!(
-        r#"{flash}<h1>Set up Sparepact</h1><p>Sparepact backs your folders up, encrypted, onto other people's spare disk space, in return for some of yours.</p>
-<h2>New here: create an account</h2><form class="card" method="post" action="/setup/create">{c}
-<div class="row"><label>Email <input type="text" name="email" required></label> <label>Invite code <input type="text" name="invite" placeholder="SPKT-…"></label></div>{device}
-{advanced}<div><button>Create account</button></div></form>
-<h2>Add this computer to your account</h2><form class="card" method="post" action="/setup/join">{c}
-<div class="row"><label>Code from one of your devices <input type="text" name="code" inputmode="numeric" required style="width:8em"></label></div>
-<div class="row"><label>Recovery kit (needed to back up) <input type="text" name="kit" placeholder="SPR1-…" style="width:30em"></label></div>{device}
-{advanced}<div><button>Join</button></div></form>
-<h2>Lost every device: recover</h2><form class="card" method="post" action="/setup/recover">{c}
-<div class="row"><label>Recovery kit <input type="text" name="kit" placeholder="SPR1-…" style="width:30em" required></label></div>
-<label><input type="checkbox" name="keep_devices" value="1"> keep my other devices (only if they're not lost or stolen)</label>{device}
-{advanced}<div><button>Recover</button></div></form>"#
+        r#"{flash}<div class="pagehead"><h1>Set up Sparepact</h1><p class="meta">Sparepact backs your folders up, encrypted, onto other people's spare disk space, in return for some of yours.</p></div>
+<section class="sec"><h2>New here: create an account</h2><form class="card" method="post" action="/setup/create">{c}
+<div class="field"><label class="stack">Email <input class="wide" type="text" name="email" required></label></div><div class="field"><label class="stack">Invite code <input class="wide" type="text" name="invite" placeholder="SPKT-…"></label></div>{device}
+{advanced}<div class="field"><button>Create account</button></div></form></section>
+<section class="sec"><h2>Add this computer to your account</h2><form class="card" method="post" action="/setup/join">{c}
+<div class="field"><label class="stack">Code from one of your devices <input class="short" type="text" name="code" inputmode="numeric" required></label></div>
+<div class="field"><label class="stack">Recovery kit (needed to back up) <input class="wide" type="text" name="kit" placeholder="SPR1-…"></label></div>{device}
+{advanced}<div class="field"><button>Join</button></div></form></section>
+<section class="sec"><h2>Lost every device: recover</h2><form class="card" method="post" action="/setup/recover">{c}
+<div class="field"><label class="stack">Recovery kit <input class="wide" type="text" name="kit" placeholder="SPR1-…" required></label></div>
+<div class="field"><label><input type="checkbox" name="keep_devices" value="1"> Keep my other devices (only if they're not lost or stolen)</label></div>{device}
+{advanced}<div class="field"><button>Recover</button></div></form></section>"#
     );
     html(shell_bare("Set up Sparepact", &inner))
 }
@@ -2080,10 +2197,10 @@ mod tests {
     fn restore_cost_against_the_download_cap() {
         let mut st = sparepact_protocol::Standing { downloaded_bytes: 2_000_000_000, download_cap_bytes: 10_000_000_000, ..Default::default() };
         let n = download_note(&st, Some(3_000_000_000), 0);
-        assert!(n.contains("This restore is about 3.00 GB; 8.00 GB of downloads left") && n.contains(r#"class="card""#), "{n}");
+        assert!(n.contains("This restore is about 3.0\u{a0}GB; 8.0\u{a0}GB of downloads left") && !n.contains("warn"), "{n}");
         let n = download_note(&st, Some(9_000_000_000), 0);
-        assert!(n.contains("isn&#39;t enough") && n.contains("card warn"), "{n}");
-        assert!(download_note(&st, None, 0).starts_with(r#"<div class="card">8.00 GB of downloads left"#));
+        assert!(n.contains("isn&#39;t enough") && n.contains(r#"class="meta warn""#), "{n}");
+        assert!(download_note(&st, None, 0).contains("8.0\u{a0}GB of downloads left"));
         st.downloaded_bytes = 10_000_000_000;
         assert!(download_note(&st, None, 0).contains("Download cap reached"));
         assert_eq!(download_note(&sparepact_protocol::Standing::default(), Some(1), 0), "");
@@ -2094,6 +2211,10 @@ mod tests {
         assert_eq!(when(0), "1970-01-01 00:00");
         assert_eq!([size(0), size(5), size(4_800_000), size(2_345_000_000)], ["0 GB", "under 1 MB", "5 MB", "2.35 GB"]);
         assert_eq!(when(1_791_457_879), "2026-10-08 11:11");
+        // The app's own style (design/content.md): one decimal under 100 GB, none above.
+        let nb = |t: &str| t.replace(' ', "\u{a0}");
+        assert_eq!([size_text(0), size_text(4_800_000), size_text(41_230_000_000), size_text(120_400_000_000)], [nb("0 GB"), nb("5 MB"), nb("41.2 GB"), nb("120 GB")]);
+        assert_eq!([count(7), count(2_140), count(18_311_042)], ["7", "2,140", "18,311,042"]);
         let tmp = tempfile::tempdir().unwrap();
         let empty = tmp.path().join("empty");
         std::fs::create_dir(&empty).unwrap();

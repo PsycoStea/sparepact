@@ -439,7 +439,7 @@ h1{font:600 var(--fs-xl)/1.2 var(--f-display);margin:0 0 var(--s4)}h2{font-size:
 .stack > .card,.cols .card{margin:0}.stack > * + .card{margin-top:var(--s4)}
 .card-h{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:var(--s3)}
 .card-t{font-weight:600;font-size:var(--fs-lg);margin:0}
-.card .meta{color:var(--muted);margin:var(--s1) 0 0}
+.meta{color:var(--muted);margin:var(--s1) 0 0}.sec > .meta{margin-top:var(--s2)}
 .card-label{font-weight:600;margin-bottom:var(--s3)}
 .bar{height:4px;background:var(--line);border-radius:2px;overflow:hidden}
 .bar i{display:block;height:100%;background:var(--text);transform-origin:left}
@@ -462,6 +462,20 @@ details.more[open] summary::before{transform:rotate(45deg);margin-bottom:3px}
 details.more .group{padding:0;background:transparent}details.more .item{padding-left:0;padding-right:0}
 ul.plain{margin:var(--s1) 0 0;padding:0;list-style:none}ul.plain li{padding:3px 0}
 .card h2{margin:var(--s4) 0 0}
+.pagehead{margin-bottom:var(--s5)}.pagehead h1{margin:0}.pagehead .acts{margin-top:var(--s4)}
+.sec + .sec,.sec + .card,.card + .sec{margin-top:var(--s5)}
+.field{display:flex;flex-wrap:wrap;gap:var(--s2);align-items:center;margin:var(--s2) 0}.field form{margin:0}
+input.wide{width:28em}input.short{width:6em}
+.item details.more{margin-top:var(--s1)}.item.folder-full{align-items:flex-start}.settings{padding:var(--s1) 0 var(--s2)}.settings p{margin:var(--s1) 0}
+.item-val .item-sub{text-align:right;white-space:normal;max-width:260px}
+.where{font-weight:500;overflow-wrap:anywhere;margin:0 0 var(--s3)}
+.crumbs{margin:0 0 var(--s4);overflow-wrap:anywhere}
+.stackv{display:flex;flex-direction:column;align-items:flex-end;gap:var(--s2)}.stackv form{margin:0}
+label.stack{display:flex;flex-direction:column;gap:var(--s1);margin:0;max-width:100%}
+.tablewrap{overflow-x:auto}.lines li{overflow-wrap:anywhere}
+.card .code{margin-bottom:var(--s1)}
+a.dirlink{display:inline-flex;gap:var(--s3);align-items:center;text-decoration:none}a.dirlink svg{width:16px;height:16px;color:var(--muted);flex:none}
+a.item{text-decoration:none;gap:var(--s3)}a.item svg{width:16px;height:16px;flex:none;color:var(--muted)}a.item:hover{background:var(--bg)}
 .starpage{max-width:640px}.starpage details > .card{margin-top:var(--s3)}
 .lost .item{padding-left:0;padding-right:0;align-items:flex-start}.lost-text{margin:2px 0 0;color:var(--muted);line-height:1.5}
 
@@ -487,7 +501,7 @@ form.inline{display:inline}label{margin-right:10px}
 .main{padding:var(--s5) var(--s4) var(--s7)}.mainbar{margin:calc(-1 * var(--s3)) 0 var(--s2)}
 .item-st{width:auto}td,th{padding:5px 4px}
 }
-@media (max-width:480px){.item.folder{flex-wrap:wrap}.item.folder .item-main{flex-basis:100%}.item.folder .item-size{text-align:left;min-width:0}.item-val{white-space:normal}}
+@media (max-width:480px){.item:has(> .item-val form,> .item-val a.button){flex-wrap:wrap}.item:has(> .item-val form,> .item-val a.button) > .item-main{flex-basis:100%}.item:has(> .item-val form,> .item-val a.button) > .item-val{text-align:left}.stackv{flex-direction:row;align-items:center;gap:var(--s3)}.item.folder{flex-wrap:wrap}.item.folder .item-main{flex-basis:100%}.item.folder .item-size{text-align:left;min-width:0}.item-val{white-space:normal}}
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}
 "#;
 
