@@ -1601,6 +1601,9 @@ impl BlockSink for NetSink<'_> {
             sink.into_inner().map_err(|e| e.into_error())?.sync_all()?;
         }
         let store = &self.store.inner;
+        if !self.repack {
+            crate::limits::count_own_queued(info.piece_len * TOTAL_SHARDS as u64);
+        }
         if pipeline_depth() <= 1 {
             store.rt.block_on(store.upload(&info, &self.dir, self.kind, self.repack))?;
             store.cache_tree(&info, &self.dir, self.kind);

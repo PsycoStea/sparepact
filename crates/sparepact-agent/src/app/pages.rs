@@ -315,6 +315,15 @@ pub async fn home(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
         if let Some(w) = crate::standing::download_warning(st, t) {
             warn.push_str(&attention("warn", "Near the download limit", &esc(&capital(&w)), ""));
         }
+        // Over, but the coordinator only shows the allowance: backups carry on.
+        if st.over_since.is_some() && st.credit_enforced == Some(false) {
+            let meta = format!(
+                "Using {} of {}. Backups carry on for now and nothing is trimmed; donate more space to stay within it.",
+                size_text(st.used_bytes),
+                size_text(st.allowance_bytes)
+            );
+            warn.push_str(&attention("warn", "Over the backup allowance", &meta, &link_button("/donating", "Donate more")));
+        }
     }
     if account.is_some_and(|a| !a.has_recovery_code) {
         warn.push_str(&attention("warn", "No recovery kit yet", "It's the only way back in if every device is lost.", &link_button("/devices", "Make one")));
@@ -338,7 +347,9 @@ pub async fn home(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
     // The verdict.
     let backups = cfg.can_backup && !left;
     // Refused by the coordinator: offering "Back up now" would only fail.
-    let refused = standing.as_ref().is_some_and(|st| st.frozen || st.over_since.is_some() || st.grace_ends.is_some());
+    let refused = standing
+        .as_ref()
+        .is_some_and(|st| st.frozen || (st.credit_enforced != Some(false) && (st.over_since.is_some() || st.grace_ends.is_some())));
     let never: Vec<_> = cfg.folders.iter().filter(|f| folder(f).last_ok.is_none()).collect();
     let last_ok = cfg.folders.iter().filter_map(|f| folder(f).last_ok).max();
     let next_run = cfg.folders.iter().filter_map(|f| folder(f).next_run).min();
@@ -468,28 +479,43 @@ pub async fn home(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
     page_with(&me, &state, standing.as_ref(), "Home", "/", &h)
 }
 
-/// What a running backup has done so far, for Home and `/live`: about how
-/// far it is (against the folder's last total, never 100% before it ends),
-/// what it has checked, and what it has sent.
+/// What a running backup has done so far, for Home and `/live`, in two
+/// plain phases. Checking: about how far the walk is against the folder's
+/// total at its last backup (a first backup has nothing to compare with).
+/// Sending, once checking is done and only uploads are left: what has been
+/// sent of what was queued, which is exact then. Under 100% until it ends.
 struct LiveNow {
+    sending: bool,
     pct: Option<u64>,
     files: u64,
     bytes: u64,
     last_bytes: Option<u64>,
     sent: u64,
+    queued: u64,
 }
 
 fn live_now(r: &autobackup::Running) -> LiveNow {
     let (files, bytes) = r.progress.get();
-    let pct = r.last_bytes.filter(|&l| l > 0).map(|l| (bytes.saturating_mul(100) / l).min(99));
-    LiveNow { pct, files, bytes, last_bytes: r.last_bytes, sent: r.sent() }
+    let (sent, queued) = (r.sent(), r.queued());
+    let sending = r.sending.load(std::sync::atomic::Ordering::Relaxed) && queued > sent;
+    let pct = if sending {
+        Some((sent.saturating_mul(100) / queued).min(99))
+    } else {
+        r.last_bytes.filter(|&l| l > 0).map(|l| (bytes.saturating_mul(100) / l).min(99))
+    };
+    LiveNow { sending, pct, files, bytes, last_bytes: r.last_bytes, sent, queued }
 }
 
 fn checked_text(n: &LiveNow) -> String {
-    match (n.pct, n.last_bytes) {
-        (Some(_), Some(l)) => format!("about, {} of {} checked", size_text(n.bytes.min(l)), size_text(l)),
+    match (n.sending, n.pct, n.last_bytes) {
+        (true, _, _) => format!("checked; sending the last {}", size_text(n.queued - n.sent)),
+        (false, Some(_), Some(l)) => format!("about, {} of {} checked", size_text(n.bytes.min(l)), size_text(l)),
         _ => format!("checked, {} files", count(n.files)),
     }
+}
+
+fn sent_label(n: &LiveNow) -> String {
+    if n.queued > 0 { format!("sent of {} so far", size_text(n.queued.max(n.sent))) } else { "sent".into() }
 }
 
 /// The running backup's card: the one moving bar on the page (the accent).
@@ -501,13 +527,14 @@ fn live_card(r: &autobackup::Running) -> String {
     };
     format!(
         r#"<div class="card" id="live" data-folder="{}" data-pct="{}"><div class="card-h"><p class="card-t">{}</p>{}</div>{bar}
-<div class="nums"><div><b class="num" data-live="big">{big}</b><span data-live="checked">{}</span></div><div><b class="num" data-live="sent">{}</b><span>sent</span></div><div><b class="num" data-live="mbps">–</b><span>Mbps up</span></div></div></div>"#,
+<div class="nums"><div><b class="num" data-live="big">{big}</b><span data-live="checked">{}</span></div><div><b class="num" data-live="sent">{}</b><span data-live="sentlabel">{}</span></div><div><b class="num" data-live="mbps">–</b><span>Mbps up</span></div></div></div>"#,
         esc(&r.folder.display().to_string()),
         u8::from(n.pct.is_some()),
         esc(&folder_name(&r.folder)),
         if r.of > 1 { format!(r#"<span class="muted">{} of {}</span>"#, r.nth, r.of) } else { String::new() },
         checked_text(&n),
         size_text(n.sent),
+        sent_label(&n),
     )
 }
 
@@ -532,6 +559,8 @@ pub async fn live(AxState(_ctx): AxState<Ctx>, _me: Me) -> Response {
                 "big": n.pct.map_or_else(|| size_text(n.bytes), |p| format!("{p}%")),
                 "checked": checked_text(&n),
                 "sent_text": size_text(n.sent),
+                "sent_label": sent_label(&n),
+                "queued": n.queued,
             })
         }
     };
@@ -564,6 +593,7 @@ const LIVE_JS: &str = r#"<script>
         q('big').textContent = d.big;
         q('checked').textContent = d.checked;
         q('sent').textContent = d.sent_text;
+        q('sentlabel').textContent = d.sent_label;
         const bar = q('bar');
         if (bar && d.pct !== null) bar.style.transform = 'scaleX(' + (d.pct / 100) + ')';
         const now = Date.now();
@@ -2419,16 +2449,27 @@ mod tests {
     /// before it ends; a first backup shows what it has checked, no bar.
     #[test]
     fn live_progress_numbers() {
-        let r = autobackup::Running::test("/home/me/Photos", 2, 3, Some(10_000_000_000), 1_203, 3_100_000_000, 1_200_000_000);
+        // Checking: against the last total.
+        let r = autobackup::Running::test("/home/me/Photos", 2, 3, Some(10_000_000_000), 1_203, 3_100_000_000, 1_200_000_000, 1_300_000_000);
         let n = live_now(&r);
         assert_eq!((n.pct, checked_text(&n)), (Some(31), "about, 3.1\u{a0}GB of 10.0\u{a0}GB checked".to_string()));
+        assert_eq!(sent_label(&n), "sent of 1.3\u{a0}GB so far");
         let card = live_card(&r);
         assert!(card.contains(r#"data-live="bar""#) && card.contains(">31%<") && card.contains("2 of 3") && card.contains(">Photos<"), "{card}");
         // Grown past last time's total: still "about 99%" until it ends.
-        let r = autobackup::Running::test("/home/me/Photos", 1, 1, Some(10_000_000_000), 1, 12_000_000_000, 0);
+        let r = autobackup::Running::test("/home/me/Photos", 1, 1, Some(10_000_000_000), 1, 12_000_000_000, 0, 0);
         assert_eq!(live_now(&r).pct, Some(99));
+        // Checking done, uploads left: sent of queued (12 of 32 MB), exact.
+        let r = autobackup::Running::test("/home/me/Photos", 1, 1, Some(60_000_000), 30, 60_000_000, 12_000_000, 32_000_000);
+        r.sending.store(true, std::sync::atomic::Ordering::Relaxed);
+        let n = live_now(&r);
+        assert_eq!((n.pct, checked_text(&n)), (Some(37), "checked; sending the last 20\u{a0}MB".to_string()));
+        // A first backup gets a percentage once it is only sending.
+        let r = autobackup::Running::test("/home/me/Photos", 1, 1, None, 30, 60_000_000, 48_000_000, 96_000_000);
+        r.sending.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(live_now(&r).pct, Some(50));
         // A first backup: nothing to compare with.
-        let r = autobackup::Running::test("/home/me/Photos", 1, 1, None, 18_311, 2_300_000_000, 0);
+        let r = autobackup::Running::test("/home/me/Photos", 1, 1, None, 18_311, 2_300_000_000, 0, 0);
         let card = live_card(&r);
         assert!(live_now(&r).pct.is_none() && !card.contains(r#"data-live="bar""#) && card.contains("checked, 18,311 files"), "{card}");
     }

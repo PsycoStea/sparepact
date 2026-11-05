@@ -474,6 +474,18 @@ pub fn count_own_sent(n: usize) {
     OWN_SENT.fetch_add(n as u64, Ordering::Relaxed);
 }
 
+/// Bytes of this device's own pieces handed over for upload, ever: with
+/// [`own_sent`], how much of what a run has queued is still to go.
+static OWN_QUEUED: AtomicU64 = AtomicU64::new(0);
+
+pub fn own_queued() -> u64 {
+    OWN_QUEUED.load(Ordering::Relaxed)
+}
+
+pub fn count_own_queued(n: u64) {
+    OWN_QUEUED.fetch_add(n, Ordering::Relaxed);
+}
+
 /// Waits until `n` bytes may pass in direction `dir`.
 pub async fn take(dir: Dir, lane: Lane, n: usize) {
     bucket(dir).take(lane, n).await

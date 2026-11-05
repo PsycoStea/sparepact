@@ -271,8 +271,12 @@ pub struct Running {
     pub progress: Arc<sparepact_backup::BackupProgress>,
     /// The folder's total at its last good backup: how far this run is.
     pub last_bytes: Option<u64>,
-    /// Bytes of this device's pieces sent since the run began.
+    /// Bytes of this device's pieces sent, and queued to send, since the
+    /// run began.
     sent: Arc<dyn Fn() -> u64 + Send + Sync>,
+    queued: Arc<dyn Fn() -> u64 + Send + Sync>,
+    /// Checking is done; only uploads are left (sent of queued is then exact).
+    pub sending: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Running {
@@ -281,13 +285,17 @@ impl Running {
         (self.sent)()
     }
 
+    pub fn queued(&self) -> u64 {
+        (self.queued)()
+    }
+
     /// A run with these numbers so far, for tests.
     #[cfg(test)]
-    pub(crate) fn test(folder: &str, nth: usize, of: usize, last_bytes: Option<u64>, files: u64, bytes: u64, sent: u64) -> Self {
+    pub(crate) fn test(folder: &str, nth: usize, of: usize, last_bytes: Option<u64>, files: u64, bytes: u64, sent: u64, queued: u64) -> Self {
         let progress = Arc::new(sparepact_backup::BackupProgress::default());
         progress.files.store(files, std::sync::atomic::Ordering::Relaxed);
         progress.bytes.store(bytes, std::sync::atomic::Ordering::Relaxed);
-        Running { folder: folder.into(), nth, of, started: 0, progress, last_bytes, sent: Arc::new(move || sent) }
+        Running { folder: folder.into(), nth, of, started: 0, progress, last_bytes, sent: Arc::new(move || sent), queued: Arc::new(move || queued), sending: Arc::default() }
     }
 }
 
@@ -411,13 +419,25 @@ pub async fn run_or_hold(
         }
         let progress = Arc::new(sparepact_backup::BackupProgress::default());
         opts.progress = Some(progress.clone());
-        let sent_at = crate::limits::own_sent();
+        let (sent_at, queued_at) = (crate::limits::own_sent(), crate::limits::own_queued());
+        let sending = Arc::new(std::sync::atomic::AtomicBool::new(false));
         *RUNNING.lock().unwrap() =
-            Some(Running { folder: folder.clone(), nth, of, started: now(), progress, last_bytes: last, sent: Arc::new(move || crate::limits::own_sent() - sent_at) });
+            Some(Running {
+                folder: folder.clone(),
+                nth,
+                of,
+                started: now(),
+                progress,
+                last_bytes: last,
+                sent: Arc::new(move || crate::limits::own_sent().saturating_sub(sent_at)),
+                queued: Arc::new(move || crate::limits::own_queued().saturating_sub(queued_at)),
+                sending: sending.clone(),
+            });
         // Held to the end of this closure: past the uploads below, and never
         // cleared while the work still runs.
         let _running = RunningGuard;
         let r = backup(&repo, &key, &folder, &opts, now());
+        sending.store(true, std::sync::atomic::Ordering::Relaxed);
         // Blocks may still be uploading (an early return saves no snapshot,
         // so nothing else waited): finish them before reporting.
         let drained = repo.store().wait_uploads();
