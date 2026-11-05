@@ -728,7 +728,11 @@ async fn tick(dir: &Path, standing: &SharedStanding) -> Result<()> {
     // period (credit.md decision 4): keep no old versions or deleted files,
     // only every folder's latest backup.
     let st = standing.lock().unwrap().clone();
-    let trimming = st.as_ref().is_some_and(|s| s.grace_ends.is_some_and(|g| g <= now()) && s.used_bytes > s.allowance_bytes);
+    // Never when the coordinator only shows the allowance (it then sends no
+    // grace_ends either; this guards against one that does).
+    let trimming = st.as_ref().is_some_and(|s| {
+        s.credit_enforced != Some(false) && s.grace_ends.is_some_and(|g| g <= now()) && s.used_bytes > s.allowance_bytes
+    });
     if (ran || trimming) && statuses.last_prune.is_none_or(|p| now() - p >= PRUNE_EVERY_SECS) && !manual_waiting(&state) {
         let days = if trimming { 0 } else { keep_days(st.as_ref().map_or(1, |s| s.stars)) };
         if trimming {

@@ -47,6 +47,9 @@ pub fn describe(st: &Standing, this_device: &str, now: i64) -> Vec<String> {
     } else if !st.donating {
         out.push("Backups: no allowance yet: donate space (or ask the admin) to back up".into());
     }
+    if st.over_since.is_some() && st.credit_enforced == Some(false) {
+        out.push("over the allowance, not enforced yet: backups carry on and nothing is trimmed; donate more space to stay within it".into());
+    }
     if let Some(g) = st.grace_ends {
         out.push(if g > now {
             format!(
@@ -166,6 +169,10 @@ mod tests {
         st.grace_ends = Some(30 * 86_400);
         let lines = describe(&st, "me", 0);
         assert!(lines.iter().any(|l| l.starts_with("! over the allowance: new backups are paused") && l.contains("30 days")));
+        // Only shown (enforcement off): no pause claimed, nothing trimmed.
+        let shown = Standing { credit_enforced: Some(false), grace_ends: None, ..st.clone() };
+        let lines = describe(&shown, "me", 0);
+        assert!(lines.iter().any(|l| l.starts_with("over the allowance, not enforced yet")) && !lines.iter().any(|l| l.contains("paused")), "{lines:?}");
         let lines = describe(&Standing { donating: false, ..Default::default() }, "me", 0);
         assert!(lines.iter().any(|l| l.contains("no allowance yet")));
     }
