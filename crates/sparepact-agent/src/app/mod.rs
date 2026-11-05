@@ -353,27 +353,41 @@ pub fn esc(s: &str) -> String {
     out
 }
 
+/// Design tokens (design/DESIGN.md "Tokens") and the base rules that use them.
+/// Light by default, dark from the system or `data-theme="dark"` on <html>.
 pub const CSS: &str = r#"
-:root{--bg:#f7f7f5;--fg:#1b1b1a;--muted:#6b6b66;--line:#e2e2dc;--card:#fff;--accent:#2563eb;--ok:#15803d;--warn:#b45309;--bad:#b91c1c;--warnbg:#fff6e5}
-@media (prefers-color-scheme:dark){:root{--bg:#141413;--fg:#ececea;--muted:#a1a19b;--line:#2c2c29;--card:#1c1c1a;--accent:#60a5fa;--ok:#4ade80;--warn:#fbbf24;--bad:#f87171;--warnbg:#2a2213}}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
-main{max-width:860px;margin:0 auto;padding:16px}a{color:var(--accent)}
-header{display:flex;flex-wrap:wrap;gap:8px 16px;align-items:baseline;padding:12px 16px;border-bottom:1px solid var(--line);background:var(--card)}
-header b{font-size:17px}nav a{margin-right:12px;text-decoration:none}nav a.on{font-weight:600;text-decoration:underline}
-h1{font-size:20px;margin:8px 0 12px}h2{font-size:16px;margin:20px 0 8px}
-.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 14px;margin:10px 0}
+:root{
+--bg:#f3f4f6;--surface:#fff;--text:#15171c;--muted:#5a606b;--line:#dcdfe4;--accent:#ff9b3d;--on-accent:#111318;--ok:#18794e;--warn:#9a5b00;--bad:#b42318;
+--side-bg:#15171c;--side-item:#262930;--side-text:#eceef1;--side-muted:#a3a9b3;
+--f-ui:Archivo,system-ui,-apple-system,"Segoe UI",sans-serif;--f-display:"Archivo Narrow",Archivo,system-ui,-apple-system,"Segoe UI",sans-serif;--f-mono:ui-monospace,"Cascadia Mono",Menlo,monospace;
+--fs-xs:12px;--fs-sm:13px;--fs-md:15px;--fs-lg:18px;--fs-xl:24px;--fs-2xl:34px;
+--s1:4px;--s2:8px;--s3:12px;--s4:16px;--s5:24px;--s6:32px;--s7:48px;--row-y:10px;--row-x:14px;--r:12px;
+--ease-out:cubic-bezier(0.23,1,0.32,1);--ease-in-out:cubic-bezier(0.77,0,0.175,1);--ease-drawer:cubic-bezier(0.32,0.72,0,1);
+--dur-press:120ms;--dur-small:160ms;--dur-menu:200ms;--dur-panel:300ms;
+color-scheme:light}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#101216;--surface:#191c22;--text:#e7e9ed;--muted:#9ba1ac;--line:#2b3038;--accent:#ffaa5a;--ok:#48c78e;--warn:#e5a53a;--bad:#f2735f;--side-bg:#0a0c0f;--side-item:#191c22;--side-text:#e7e9ed;--side-muted:#9ba1ac;color-scheme:dark}}
+:root[data-theme=dark]{--bg:#101216;--surface:#191c22;--text:#e7e9ed;--muted:#9ba1ac;--line:#2b3038;--accent:#ffaa5a;--ok:#48c78e;--warn:#e5a53a;--bad:#f2735f;--side-bg:#0a0c0f;--side-item:#191c22;--side-text:#e7e9ed;--side-muted:#9ba1ac;color-scheme:dark}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:var(--fs-md)/1.45 var(--f-ui);-webkit-font-smoothing:antialiased}
+main{max-width:880px;margin:0 auto;padding:var(--s4)}a{color:var(--text)}
+:focus-visible{outline:2px solid var(--text);outline-offset:2px;border-radius:2px}
+header{display:flex;flex-wrap:wrap;gap:var(--s2) var(--s4);align-items:baseline;padding:var(--s3) var(--s4);background:var(--surface)}
+header b{font:600 18px var(--f-display)}nav a{margin-right:var(--s3);text-decoration:none;color:var(--muted);font-size:var(--fs-sm);font-weight:500}nav a:hover{color:var(--text)}nav a.on{color:var(--text);font-weight:600;box-shadow:inset 0 -2px 0 var(--accent)}
+h1{font:600 var(--fs-xl)/1.2 var(--f-display);margin:var(--s2) 0 var(--s3)}h2{font-size:var(--fs-sm);font-weight:600;color:var(--muted);margin:var(--s5) 0 var(--s2)}
+.card{background:var(--surface);border-radius:var(--r);padding:var(--s5);margin:var(--s3) 0}
 .muted{color:var(--muted)}.ok{color:var(--ok)}.warn{color:var(--warn)}.bad{color:var(--bad)}
-.flash{background:var(--warnbg);border-radius:10px;padding:10px 14px;margin:10px 0}
-.code{font-family:ui-monospace,monospace;font-size:17px;user-select:all;word-break:break-all}
-code{font-family:ui-monospace,monospace}
-pre.log{margin:0;font:12px/1.4 ui-monospace,monospace;white-space:pre-wrap;word-break:break-all;max-height:70vh;overflow:auto}
-table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);vertical-align:top}
-th{font-size:12px;color:var(--muted);font-weight:600}.num{text-align:right}
-input,select,button,a.button{font:inherit;padding:5px 9px;margin:2px 0;border:1px solid var(--line);border-radius:7px;background:var(--card);color:var(--fg)}
-button,a.button{cursor:pointer;background:var(--accent);color:#fff;border-color:transparent}a.button{display:inline-block;text-decoration:none}button.plain{background:var(--card);color:var(--fg);border-color:var(--line)}
+.flash{background:var(--surface);border-radius:var(--r);padding:var(--s3) var(--s4);margin:var(--s3) 0}
+.code{font-family:var(--f-mono);font-size:17px;user-select:all;word-break:break-all}
+code{font-family:var(--f-mono)}
+pre.log{margin:0;font:12px/1.4 var(--f-mono);white-space:pre-wrap;word-break:break-all;max-height:70vh;overflow:auto}
+table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:var(--s2);border-bottom:1px solid var(--line);vertical-align:top}
+th{font-size:var(--fs-xs);color:var(--muted);font-weight:600}.num{text-align:right;font-variant-numeric:tabular-nums}
+input,select,button,a.button{font:inherit;padding:6px 10px;margin:2px 0;border:1px solid var(--muted);border-radius:var(--r);background:var(--bg);color:var(--text)}
+button,a.button{cursor:pointer;font-weight:500;background:var(--accent);color:var(--on-accent);border-color:var(--accent);transition:transform var(--dur-press) var(--ease-out)}button:active,a.button:active{transform:scale(0.97)}
+a.button{display:inline-block;text-decoration:none}button.plain{background:var(--surface);color:var(--text);border-color:var(--line)}
 form.inline{display:inline}label{margin-right:10px}input[type=text],input[type=search]{max-width:100%}
-.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.row{display:flex;flex-wrap:wrap;gap:var(--s2);align-items:center}
 @media (max-width:600px){td,th{padding:5px 4px}main{padding:10px}}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
 "#;
 
 /// A page without navigation (login problems, setup).
