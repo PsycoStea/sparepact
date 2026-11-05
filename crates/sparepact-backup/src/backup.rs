@@ -20,7 +20,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Instant,
 };
@@ -87,12 +87,19 @@ pub struct BackupOptions {
 pub struct BackupProgress {
     pub files: AtomicU64,
     pub bytes: AtomicU64,
+    /// The walk is done and every data block is handed to the store: what
+    /// is left is uploading and saving the snapshot.
+    pub checked: AtomicBool,
 }
 
 impl BackupProgress {
     /// (files, bytes) counted so far.
     pub fn get(&self) -> (u64, u64) {
         (self.files.load(Ordering::Relaxed), self.bytes.load(Ordering::Relaxed))
+    }
+
+    pub fn is_checked(&self) -> bool {
+        self.checked.load(Ordering::Relaxed)
     }
 }
 
@@ -347,6 +354,9 @@ pub fn backup<S: BlockStore, I: SnapshotIndex>(
     let parent_roots: Vec<NodeRef> = parents.iter().map(|(_, h)| h.root.clone()).collect();
     let root = w.walk_dir(&source, "", &parent_roots, None)?;
     w.data.finish_block()?;
+    if let Some(p) = &opts.progress {
+        p.checked.store(true, Ordering::Relaxed);
+    }
 
     let Walker { mut tree, data, mut stats, skipped, .. } = w;
     let created = created.get();
