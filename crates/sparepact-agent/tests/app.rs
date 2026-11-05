@@ -439,6 +439,30 @@ async fn the_stars_badge_and_page_show_the_last_check_in() {
     ctx.standing.lock().unwrap().as_mut().unwrap().frozen = false;
     let stars = r_body(&app, &cookie, "/stars").await;
     assert!(stars.contains("Up to 4 backup devices") && stars.contains("Deleted files kept 30 days") && stars.contains("for every 2"), "{stars}");
+    // With the coordinator's star table: the next star, how far it is, all levels and its periods.
+    let level = |stars: u8, days: i64, up: u8, dev: u8, ratio: &str| sparepact_protocol::StarLevel { stars, days, uptime_pct: up, backup_devices: dev, ratio: ratio.into() };
+    let table = sparepact_protocol::StarTable {
+        levels: vec![level(1, 0, 0, 3, "2:1"), level(2, 30, 90, 4, "2:1"), level(3, 60, 93, 4, "2:1"), level(4, 120, 95, 5, "1.75:1"), level(5, 180, 97, 5, "1.5:1")],
+        day_secs: 86_400,
+        warning_days: 6,
+        strike_days: 40,
+        donating_gap_days: 30,
+    };
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64 - 73 * 86_400 - 60;
+    {
+        let mut g = ctx.standing.lock().unwrap();
+        let st = g.as_mut().unwrap();
+        st.levels = Some(table);
+        st.donating_since = Some(since);
+    }
+    let stars = r_body(&app, &cookie, "/stars").await;
+    assert!(stars.contains(r#"Next star: <span class="lvl">Trusted</span> in <span class="num">47</span>"#), "{stars}");
+    assert!(stars.contains("73 of 120 days donating") && stars.contains("5 backup devices") && stars.contains("More backup per GB donated"), "{stars}");
+    assert!(stars.contains("All levels") && stars.contains("you have 6 days to bring it back up") && stars.contains("after 40 days without another strike"), "{stars}");
+    // Uptime under what the next star needs: the days alone won't bring it.
+    ctx.standing.lock().unwrap().as_mut().unwrap().uptime_pct = 91;
+    let stars = r_body(&app, &cookie, "/stars").await;
+    assert!(stars.contains("once uptime is back at") && stars.contains("Uptime is 91%; Trusted needs 95% or more"), "{stars}");
     // The fonts come from the agent itself, without a session (the setup page uses them), but only on our host.
     let font = |path: &str, host: &str| {
         let r = Request::builder().uri(path).header("host", host).body(Body::empty()).unwrap();

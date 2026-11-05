@@ -478,8 +478,10 @@ fn in_days(secs: i64) -> String {
 
 // ------------------------------------------------------------------ stars
 
-/// The account's stars: the level and what it gives up front, how stars are
-/// lost one level down. Reached from the badge, not the menu.
+/// The account's stars: the next star and what it adds up front; all levels
+/// and how stars are lost one level down. Reached from the badge, not the
+/// menu. The numbers are the coordinator's (`Standing::levels`); one that
+/// doesn't send them gets the current level only.
 pub async fn stars(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
     let Some(state) = load(&ctx) else { return see_other("/setup") };
     let t = now();
@@ -493,45 +495,127 @@ pub async fn stars(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
         let meta = format!("{}: the account drops to {} {} unless it recovers. Keep your donating devices on and connected.", capital(&w.reason), level_name(w.drops_to), in_days(w.at - t));
         h.push_str(&attention("warn", "A star is at risk", &esc(&meta), ""));
     }
-    let since = st.donating_since.map(|s| (t - s).max(0) / 86_400);
-    let about = if !st.donating {
-        r#"No device on this account donates space, so stars can't grow. <a href="/donating">Donate space</a> to start."#.to_string()
-    } else {
-        let up = if st.uptime_unknown { "uptime not known yet".to_string() } else { format!("{}% uptime over the last 30 days", st.uptime_pct) };
-        match since {
-            Some(d) => format!(r#"Donating for <span class="num">{d}</span> days, {up}"#),
-            None => capital(&up),
-        }
-    };
-    write!(
-        h,
-        r#"<div class="card"><div class="card-h"><p class="card-t"><span class="lvl">{}</span></p>{}</div><p class="meta">{about}</p>"#,
-        level_name(n),
-        star_row(n)
-    )
-    .unwrap();
-    if st.earned > n {
-        let clear = st.strikes_clear_at.map_or(String::new(), |c| format!(" until the strike wears off {}", in_days(c - t)));
-        write!(h, r#"<p class="meta warn">Earned {}: a strike takes a star away{clear}.</p>"#, level_name(st.earned)).unwrap();
-    }
-    write!(
-        h,
-        r#"<h2>What you have now</h2><ul class="plain"><li>Up to {} backup devices</li><li>Deleted files kept {} days</li><li>{}</li></ul></div>"#,
+    let table = st.levels.as_ref().filter(|tb| tb.levels.len() == 5 && tb.day_secs > 0);
+    let day = table.map_or(86_400, |tb| tb.day_secs);
+    let days = st.donating_since.map_or(0, |s| (t - s).max(0) / day);
+    let uptime = (!st.uptime_unknown).then_some(st.uptime_pct);
+    let now_list = format!(
+        r#"<h2>What you have now</h2><ul class="plain"><li>Up to {} backup devices</li><li>Deleted files kept {} days</li><li>{}</li></ul>"#,
         st.backup_device_limit,
         autobackup::keep_days(n),
         ratio_text(&st.ratio)
-    )
-    .unwrap();
+    );
+    // The next star counts from the earned level: a strike only hides one.
+    let earned = st.earned.clamp(1, 5);
+    let next = table.and_then(|tb| tb.levels.get(usize::from(earned)));
+    let strike_note = if st.earned > n {
+        let clear = st.strikes_clear_at.map_or(String::new(), |c| format!(" until the strike wears off {}", in_days(c - t)));
+        format!(r#"<p class="meta warn">Earned {}: a strike takes a star away{clear}.</p>"#, level_name(st.earned))
+    } else {
+        String::new()
+    };
+    if !st.donating {
+        write!(
+            h,
+            r#"<div class="card"><div class="card-h"><p class="card-t"><span class="lvl">{}</span></p>{}</div><p class="meta">No device on this account donates space, so stars can't grow. <a href="/donating">Donate space</a> to start.</p>{now_list}</div>"#,
+            level_name(n),
+            star_row(n)
+        )
+        .unwrap();
+    } else if let (Some(tb), Some(nx)) = (table, next) {
+        let cur = &tb.levels[usize::from(earned) - 1];
+        let left = (nx.days - days).max(0);
+        let low = uptime.is_some_and(|u| u < nx.uptime_pct);
+        let name = level_name(nx.stars);
+        let title = if low {
+            format!(r#"Next star: <span class="lvl">{name}</span>, once uptime is back at <span class="num">{}%</span>"#, nx.uptime_pct)
+        } else {
+            format!(r#"Next star: <span class="lvl">{name}</span> in <span class="num">{left}</span>{}"#, if left == 1 { "\u{a0}day" } else { "\u{a0}days" })
+        };
+        let up_line = match uptime {
+            Some(u) if low => format!("Uptime is {u}%; {name} needs {}% or more", nx.uptime_pct),
+            Some(u) => format!("Keep uptime at {}% or more (now {u}%)", nx.uptime_pct),
+            None => format!("Keep uptime at {}% or more (not known yet: new devices count after their first day)", nx.uptime_pct),
+        };
+        let mut adds = Vec::new();
+        if nx.backup_devices > cur.backup_devices {
+            adds.push(format!(r#"{} backup devices <span class="muted">(now {})</span>"#, nx.backup_devices, cur.backup_devices));
+        }
+        if autobackup::keep_days(nx.stars) > autobackup::keep_days(cur.stars) {
+            adds.push(format!(r#"Deleted files kept {} days <span class="muted">(now {})</span>"#, autobackup::keep_days(nx.stars), autobackup::keep_days(cur.stars)));
+        }
+        if nx.ratio != cur.ratio {
+            adds.push("More backup per GB donated".into());
+        }
+        let adds = if adds.is_empty() { String::new() } else { format!(r#"<h2>Adds</h2><ul class="plain">{}</ul>"#, adds.iter().map(|a| format!("<li>{a}</li>")).collect::<String>()) };
+        let p = if nx.days > 0 { (days as f64 / nx.days as f64).min(1.0) } else { 1.0 };
+        write!(
+            h,
+            r#"<div class="card next"><p class="card-t">{title}</p><div class="bar"><i style="transform:scaleX({p:.4})"></i></div><p class="item-sub num">{} of {} days donating</p><p class="item-sub num">{}</p>{strike_note}{adds}{now_list}</div>"#,
+            days.min(nx.days),
+            nx.days,
+            esc(&up_line)
+        )
+        .unwrap();
+    } else {
+        // The top level, or a coordinator that doesn't send the table.
+        let top = table.is_some();
+        let about = match (top, uptime, table) {
+            (true, Some(u), Some(tb)) => format!("Keep uptime at {}% or more to stay here (now {u}%)", tb.levels[4].uptime_pct),
+            (_, Some(u), _) => format!("Donating for {days} days, {u}% uptime over the last 30 days"),
+            (_, None, _) => format!("Donating for {days} days, uptime not known yet"),
+        };
+        write!(
+            h,
+            r#"<div class="card"><div class="card-h"><p class="card-t"><span class="lvl">{}</span>{}</p>{}</div><p class="meta num">{}</p>{strike_note}{now_list}</div>"#,
+            level_name(n),
+            if top { " is the top level" } else { "" },
+            star_row(n),
+            esc(&about)
+        )
+        .unwrap();
+    }
+
+    // One level down: every level, and how stars are lost.
+    h.push_str(r#"<details class="more"><summary>Details</summary>"#);
+    if let Some(tb) = table {
+        h.push_str(r#"<div class="card ladder"><p class="card-t">All levels</p>"#);
+        for (i, l) in tb.levels.iter().enumerate() {
+            let needs = if i == 0 { "A donating device".to_string() } else { format!("{} days donating · {}% uptime", l.days, l.uptime_pct) };
+            let mut gives = Vec::new();
+            let prev = i.checked_sub(1).map(|j| &tb.levels[j]);
+            if prev.is_none_or(|p| l.backup_devices > p.backup_devices) {
+                gives.push(format!("{} backup devices", l.backup_devices));
+            }
+            if prev.is_some_and(|p| autobackup::keep_days(l.stars) > autobackup::keep_days(p.stars)) {
+                gives.push(format!("deleted files kept {} days", autobackup::keep_days(l.stars)));
+            }
+            if prev.is_some_and(|p| l.ratio != p.ratio) {
+                gives.push(format!("ratio {}", esc(&l.ratio)));
+            }
+            let gives = capital(&gives.join(", "));
+            write!(
+                h,
+                r#"<div class="item"{cur}><div class="item-main"><div class="item-title lvl-row">{}<span>{}</span></div><div class="item-sub">{needs}</div></div><div class="item-val item-sub">{gives}</div></div>"#,
+                star_row(l.stars),
+                level_name(l.stars),
+                cur = if l.stars == n { r#" aria-current="true""# } else { "" },
+            )
+            .unwrap();
+        }
+        h.push_str("</div>");
+    }
+    let (warn_d, strike_d, gap_d) = table.map_or((7, 30, 30), |tb| (tb.warning_days, tb.strike_days, tb.donating_gap_days));
     let lost = [
-        ("Uptime falls below your level", "Uptime is measured over the last 30 days, across all of the account's donating devices. When it drops below what your level needs, the stars badge and Home show a warning and you have 7 days to bring it back up. If it is still low after 7 days, the account drops one star. The star returns as soon as uptime is back above the line."),
-        ("A storage check fails", "Donors are checked regularly to prove they still hold the pieces they were given. If pieces are missing or damaged, the account gets a strike and drops one star straight away, with no warning. The star returns after 30 days without another strike. A second strike within those 30 days removes that device from donating."),
-        ("A strike at one star", "With one star there is no star to take, so new backups pause until the strike wears off. Restores and donating carry on as normal."),
-        ("No donating device for 30 days", "If none of the account's devices donate for 30 days in a row, the days donating start again from zero and the account climbs again from Newcomer."),
-        ("What never costs a star", "A computer that is switched off or a drive that is unplugged is not a failed check. If Sparepact finds lost pieces itself and reports them, that device gets no new pieces for 7 days instead of a strike."),
+        ("Uptime falls below your level".to_string(), format!("Uptime is measured over the last 30 days, across all of the account's donating devices. When it drops below what your level needs, the stars badge and Home show a warning and you have {warn_d} days to bring it back up. If it is still low after {warn_d} days, the account drops one star. The star returns as soon as uptime is back above the line.")),
+        ("A storage check fails".to_string(), format!("Donors are checked regularly to prove they still hold the pieces they were given. If pieces are missing or damaged, the account gets a strike and drops one star straight away, with no warning. The star returns after {strike_d} days without another strike. A second strike within those {strike_d} days removes that device from donating.")),
+        ("A strike at one star".to_string(), "With one star there is no star to take, so new backups pause until the strike wears off. Restores and donating carry on as normal.".to_string()),
+        (format!("No donating device for {gap_d} days"), format!("If none of the account's devices donate for {gap_d} days in a row, the days donating start again from zero and the account climbs again from Newcomer.")),
+        ("What never costs a star".to_string(), "A computer that is switched off or a drive that is unplugged is not a failed check. If Sparepact finds lost pieces itself and reports them, that device gets no new pieces for a while instead of a strike.".to_string()),
     ];
-    h.push_str(r#"<details class="more"><summary>Details</summary><div class="card lost"><p class="card-t">How stars are lost</p>"#);
+    h.push_str(r#"<div class="card lost"><p class="card-t">How stars are lost</p>"#);
     for (title, text) in lost {
-        write!(h, r#"<div class="item"><div class="item-main"><div class="item-title">{title}</div><p class="lost-text">{text}</p></div></div>"#).unwrap();
+        write!(h, r#"<div class="item"><div class="item-main"><div class="item-title">{}</div><p class="lost-text">{}</p></div></div>"#, esc(&title), esc(&text)).unwrap();
     }
     h.push_str("</div></details></div>");
     page(&me, &state, "Stars", "/stars", &h)
