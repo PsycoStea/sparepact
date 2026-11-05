@@ -18,6 +18,10 @@ use std::{
     fs::{self, File},
     io::{self, Read},
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Instant,
 };
 
@@ -71,6 +75,25 @@ pub struct BackupOptions {
     pub dedup_devices: bool,
     /// This device, recorded in each snapshot (research/repack.md).
     pub device: Option<String>,
+    /// Counters another thread can read while the run goes (the app's live
+    /// progress). Only read, never steering the run.
+    pub progress: Option<Arc<BackupProgress>>,
+}
+
+/// The files and bytes a running backup has counted so far: the same
+/// numbers [`BackupStats::files`] and [`BackupStats::bytes`] end with, so the
+/// last run's totals tell how far this one is.
+#[derive(Debug, Default)]
+pub struct BackupProgress {
+    pub files: AtomicU64,
+    pub bytes: AtomicU64,
+}
+
+impl BackupProgress {
+    /// (files, bytes) counted so far.
+    pub fn get(&self) -> (u64, u64) {
+        (self.files.load(Ordering::Relaxed), self.bytes.load(Ordering::Relaxed))
+    }
 }
 
 impl Default for BackupOptions {
@@ -89,6 +112,7 @@ impl Default for BackupOptions {
             dedup_history: true,
             dedup_devices: true,
             device: None,
+            progress: None,
         }
     }
 }
@@ -686,6 +710,10 @@ impl Walker<'_> {
     fn count_file(&mut self, size: u64) {
         self.stats.files += 1;
         self.stats.bytes += size;
+        if let Some(p) = &self.opts.progress {
+            p.files.store(self.stats.files, Ordering::Relaxed);
+            p.bytes.store(self.stats.bytes, Ordering::Relaxed);
+        }
     }
 
     /// Reads the older snapshots into the index, once, when the run first
