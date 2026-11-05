@@ -426,6 +426,17 @@ async fn the_stars_badge_and_page_show_the_last_check_in() {
     // Every page carries the badge; it opens the Stars page.
     let page = r_body(&app, &cookie, "/devices").await;
     assert!(page.contains(r#"href="/stars" aria-label="3 of 5 stars, Established. Star details""#), "{page}");
+    // A folder, so Home offers "Back up now".
+    let docs = tmp.path().join("Documents");
+    std::fs::create_dir_all(&docs).unwrap();
+    let csrf = csrf_of(&r_body(&app, &cookie, "/folders").await);
+    req(&app, "POST", "/folders/add", HOST, Some(&cookie), &[("csrf", &csrf), ("path", &docs.display().to_string()), ("builtin", "1")]).await;
+    assert!(r_body(&app, &cookie, "/").await.contains(r#"action="/backup-now""#));
+    // New backups refused (a strike at one star): Home says so and offers no backup.
+    ctx.standing.lock().unwrap().as_mut().unwrap().frozen = true;
+    let home = r_body(&app, &cookie, "/").await;
+    assert!(home.contains("New backups are paused") && !home.contains(r#"action="/backup-now""#), "{home}");
+    ctx.standing.lock().unwrap().as_mut().unwrap().frozen = false;
     let stars = r_body(&app, &cookie, "/stars").await;
     assert!(stars.contains("Up to 4 backup devices") && stars.contains("Deleted files kept 30 days") && stars.contains("for every 2"), "{stars}");
     // The fonts come from the agent itself, without a session (the setup page uses them), but only on our host.

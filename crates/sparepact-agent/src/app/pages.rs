@@ -317,6 +317,8 @@ pub async fn home(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
 
     // The verdict.
     let backups = cfg.can_backup && !left;
+    // Refused by the coordinator: offering "Back up now" would only fail.
+    let refused = standing.as_ref().is_some_and(|st| st.frozen || st.over_since.is_some() || st.grace_ends.is_some());
     let never: Vec<_> = cfg.folders.iter().filter(|f| folder(f).last_ok.is_none()).collect();
     let last_ok = cfg.folders.iter().filter_map(|f| folder(f).last_ok).max();
     let next_run = cfg.folders.iter().filter_map(|f| folder(f).next_run).min();
@@ -351,7 +353,7 @@ pub async fn home(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
         acts.push_str(r#"<a class="button" href="/folders">Add folder</a>"#);
     } else if running.is_some() {
         acts.push_str(&link_button("/job", "See progress"));
-    } else if backups {
+    } else if backups && !refused {
         write!(acts, r#"<form method="post" action="/backup-now">{}<button>Back up now</button></form>"#, csrf_input(&me)).unwrap();
     }
     if let Some(p) = lead {
