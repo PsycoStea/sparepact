@@ -843,6 +843,7 @@ fn progress_counts_what_the_stats_count() {
     let (_, _, s) = backup(&e.repo, &e.key, &e.src, &o, t0()).unwrap();
     let first = (s.files, s.bytes);
     assert_eq!(progress.get(), first, "{s:?}");
+    assert!(progress.is_checked(), "the walk is done when the run returns");
     assert!(s.excluded >= 1 && first.1 >= 73_005, "{s:?}");
     // Unchanged: nothing is read, yet every file is still counted.
     let again = std::sync::Arc::new(sparepact_backup::BackupProgress::default());
@@ -850,6 +851,7 @@ fn progress_counts_what_the_stats_count() {
     let (_, _, s) = backup(&e.repo, &e.key, &e.src, &o, t0() + 60).unwrap();
     assert_eq!((s.unchanged, s.packed_files), (s.files, 0), "{s:?}");
     assert_eq!(again.get(), first);
+    assert!(again.is_checked(), "an unchanged run is checked too");
 }
 
 /// Fails every block after the first `limit`: an interrupted backup.
