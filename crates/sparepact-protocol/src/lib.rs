@@ -496,6 +496,39 @@ pub struct Standing {
     /// available then).
     #[serde(default)]
     pub download_frees_at: Option<i64>,
+    /// The star table and the penalty periods this coordinator applies
+    /// (they are settings), so the app can say how far the next star is.
+    /// Older coordinators don't send it.
+    #[serde(default)]
+    pub levels: Option<StarTable>,
+}
+
+/// The stars as the coordinator applies them (DESIGN.md §6; every number
+/// is a setting, and a lab shortens the day).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StarTable {
+    /// ★1 to ★5, in order.
+    pub levels: Vec<StarLevel>,
+    /// Seconds in a "day" here: 86400, unless a lab shortens it.
+    pub day_secs: i64,
+    /// Days of warning before a star drops for uptime.
+    pub warning_days: i64,
+    /// Days without a new strike before strikes wear off.
+    pub strike_days: i64,
+    /// Days with no donating device online that restart the days donating.
+    pub donating_gap_days: i64,
+}
+
+/// One star level: what it needs and what it gives.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StarLevel {
+    pub stars: u8,
+    /// Days donating needed (0 for ★1: a donating device is enough).
+    pub days: i64,
+    /// 30-day uptime needed, in percent (0 for ★1).
+    pub uptime_pct: u8,
+    pub backup_devices: u8,
+    pub ratio: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -1014,6 +1047,26 @@ mod tests {
         assert!(!serde_json::to_string(&r).unwrap().contains("relay_token"), "none isn't sent");
         let a: ChallengeAnswer = serde_json::from_str(r#"{"proof":null,"error":"gone"}"#).unwrap();
         assert!(!a.unavailable);
+    }
+
+    /// A standing from a coordinator without the star table still reads, and
+    /// the table round-trips.
+    #[test]
+    fn standing_without_the_star_table_still_parses() {
+        let old = r#"{"stars":3,"earned":3,"donating":true,"donating_since":1,"uptime_pct":99,"strikes":[],"strikes_clear_at":null,
+                      "warning":null,"frozen":false,"paused":[],"backup_device_limit":4,"ratio":"2:1"}"#;
+        let st: Standing = serde_json::from_str(old).unwrap();
+        assert!(st.levels.is_none());
+        let table = StarTable {
+            levels: vec![StarLevel { stars: 1, days: 0, uptime_pct: 0, backup_devices: 3, ratio: "2:1".into() }],
+            day_secs: 86_400,
+            warning_days: 7,
+            strike_days: 30,
+            donating_gap_days: 30,
+        };
+        let st = Standing { levels: Some(table.clone()), ..st };
+        let back: Standing = serde_json::from_str(&serde_json::to_string(&st).unwrap()).unwrap();
+        assert_eq!(back.levels, Some(table));
     }
 
     #[test]
