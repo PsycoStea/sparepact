@@ -826,6 +826,32 @@ fn skipped_by_pattern_is_left_out_and_counted() {
     assert!(!names.iter().any(|n| n.contains("node_modules") || n.contains("DS_Store") || n.contains("secret") || n.ends_with(".tmp")), "{names:?}");
 }
 
+/// The live counters end where the run's totals end, so the last run's
+/// totals tell how far a run is: a first backup, an unchanged one (nothing
+/// read, every folder reused), and one with skipped junk and a link.
+#[test]
+fn progress_counts_what_the_stats_count() {
+    let e = env();
+    write(&e.src, "docs/a.txt", &random(70_000, 1));
+    write(&e.src, "docs/deep/b.bin", &random(3_000, 2));
+    write(&e.src, "c.txt", b"small");
+    write(&e.src, "web/node_modules/lib.js", b"junk");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("c.txt", e.src.join("link")).unwrap();
+    let progress = std::sync::Arc::new(sparepact_backup::BackupProgress::default());
+    let o = BackupOptions { builtin_skips: true, progress: Some(progress.clone()), ..opts() };
+    let (_, _, s) = backup(&e.repo, &e.key, &e.src, &o, t0()).unwrap();
+    let first = (s.files, s.bytes);
+    assert_eq!(progress.get(), first, "{s:?}");
+    assert!(s.excluded >= 1 && first.1 >= 73_005, "{s:?}");
+    // Unchanged: nothing is read, yet every file is still counted.
+    let again = std::sync::Arc::new(sparepact_backup::BackupProgress::default());
+    let o = BackupOptions { progress: Some(again.clone()), ..o };
+    let (_, _, s) = backup(&e.repo, &e.key, &e.src, &o, t0() + 60).unwrap();
+    assert_eq!((s.unchanged, s.packed_files), (s.files, 0), "{s:?}");
+    assert_eq!(again.get(), first);
+}
+
 /// Fails every block after the first `limit`: an interrupted backup.
 struct Flaky<'a> {
     inner: &'a dyn BlockStore,

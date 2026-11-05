@@ -23,7 +23,7 @@ pub mod restore;
 pub mod store;
 pub mod tree;
 
-pub use backup::{BackupOptions, BackupStats, backup};
+pub use backup::{BackupOptions, BackupProgress, BackupStats, backup};
 pub use prune::{PruneStats, UNREFERENCED_GRACE_SECS, prune, referenced_blocks};
 pub use repack::{RepackOptions, RepackStats, repack};
 pub use repo::{LocalIndex, Repo, SnapshotGone, SnapshotIndex, SnapshotRef};
