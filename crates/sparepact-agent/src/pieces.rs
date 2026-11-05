@@ -671,6 +671,9 @@ pub async fn store_piece(conn: &Connection, h: &StoreHeader, file: &Path, lane: 
             }
             limits::take(Dir::Up, lane, n).await;
             send.write_all(&buf[..n]).await?;
+            if lane == Lane::Own {
+                limits::count_own_sent(n);
+            }
         }
         send.finish()?;
         Ok(())

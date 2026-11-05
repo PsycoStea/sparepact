@@ -462,6 +462,18 @@ fn bucket(dir: Dir) -> &'static Bucket {
     }
 }
 
+/// Bytes this device has sent of its own pieces (backups), ever: a run's
+/// share is the difference from its start (the app's live progress).
+static OWN_SENT: AtomicU64 = AtomicU64::new(0);
+
+pub fn own_sent() -> u64 {
+    OWN_SENT.load(Ordering::Relaxed)
+}
+
+pub fn count_own_sent(n: usize) {
+    OWN_SENT.fetch_add(n as u64, Ordering::Relaxed);
+}
+
 /// Waits until `n` bytes may pass in direction `dir`.
 pub async fn take(dir: Dir, lane: Lane, n: usize) {
     bucket(dir).take(lane, n).await

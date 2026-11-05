@@ -271,6 +271,7 @@ pub struct Running {
     pub progress: Arc<sparepact_backup::BackupProgress>,
     /// The folder's total at its last good backup: how far this run is.
     pub last_bytes: Option<u64>,
+    /// Bytes of this device's pieces sent since the run began.
     sent: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
 
@@ -410,8 +411,9 @@ pub async fn run_or_hold(
         }
         let progress = Arc::new(sparepact_backup::BackupProgress::default());
         opts.progress = Some(progress.clone());
+        let sent_at = crate::limits::own_sent();
         *RUNNING.lock().unwrap() =
-            Some(Running { folder: folder.clone(), nth, of, started: now(), progress, last_bytes: last, sent: repo.store().bytes_up_reader() });
+            Some(Running { folder: folder.clone(), nth, of, started: now(), progress, last_bytes: last, sent: Arc::new(move || crate::limits::own_sent() - sent_at) });
         // Held to the end of this closure: past the uploads below, and never
         // cleared while the work still runs.
         let _running = RunningGuard;

@@ -510,13 +510,6 @@ where
 }
 
 impl NetworkStore {
-    /// Bytes uploaded so far, readable from elsewhere while a run goes on
-    /// (the app's live progress).
-    pub fn bytes_up_reader(&self) -> Arc<dyn Fn() -> u64 + Send + Sync> {
-        let inner = self.inner.clone();
-        Arc::new(move || inner.stats.lock().unwrap().bytes_up)
-    }
-
     pub fn new(
         rt: Handle,
         coord: Arc<Coordinator>,
