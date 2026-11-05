@@ -23,16 +23,17 @@ use std::{
 use anyhow::{Context, Result};
 use axum::{
     Router,
-    extract::{FromRequestParts, Query, State},
+    extract::{FromRequestParts, Path as UrlPath, Query, State},
     http::{HeaderMap, StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
 use serde::{Deserialize, Serialize};
 use sparepact_core::keys::random_bytes;
+use sparepact_protocol::Standing;
 use tracing::info;
 
-use crate::service::ServiceCtl;
+use crate::{autobackup::SharedStanding, service::ServiceCtl};
 
 pub const DEFAULT_PORT: u16 = 7450;
 
@@ -78,6 +79,9 @@ pub struct AppCtx {
     /// coming online takes seconds, too slow for every page.
     pub endpoint: tokio::sync::OnceCell<iroh::Endpoint>,
     pub asking: Mutex<Option<Asking>>,
+    /// The account's standing from the service's last check-in (the stars
+    /// badge on every page); `None` until the first one.
+    pub standing: SharedStanding,
 }
 
 pub type Ctx = Arc<AppCtx>;
@@ -117,7 +121,7 @@ fn load_or_create_secret(dir: &Path) -> Result<String> {
 
 /// Starts the page (in the background): on last time's port if it's free,
 /// so a bookmark keeps working, else the first free one from 7450.
-pub async fn start(dir: PathBuf, ctl: ServiceCtl) -> Result<()> {
+pub async fn start(dir: PathBuf, ctl: ServiceCtl, standing: SharedStanding) -> Result<()> {
     let secret = load_or_create_secret(&dir)?;
     let last = fs::read(dir.join("app.json")).ok().and_then(|b| serde_json::from_slice::<AppFile>(&b).ok()).map(|f| f.port);
     let mut bound = None;
@@ -138,6 +142,7 @@ pub async fn start(dir: PathBuf, ctl: ServiceCtl) -> Result<()> {
         job: Mutex::new(None),
         endpoint: tokio::sync::OnceCell::new(),
         asking: Mutex::new(None),
+        standing,
     });
     let app = router(ctx);
     info!(%port, "the app's page is at http://127.0.0.1:{port}/ (open it with `sparepact-agent app`)");
@@ -166,6 +171,7 @@ pub fn test_router_ctx(dir: PathBuf, ctl: ServiceCtl, port: u16) -> Result<(Rout
         job: Mutex::new(None),
         endpoint: tokio::sync::OnceCell::new(),
         asking: Mutex::new(None),
+        standing: SharedStanding::default(),
     });
     Ok((router(ctx.clone()), secret, ctx))
 }
@@ -173,6 +179,8 @@ pub fn test_router_ctx(dir: PathBuf, ctl: ServiceCtl, port: u16) -> Result<(Rout
 fn router(ctx: Ctx) -> Router {
     Router::new()
         .route("/login", get(login))
+        .route("/fonts/{name}", get(font))
+        .route("/stars", get(pages::stars))
         .route("/", get(pages::home))
         .route("/backup-now", post(pages::backup_now))
         .route("/job", get(pages::job))
@@ -282,11 +290,29 @@ async fn login(State(ctx): State<Ctx>, headers: HeaderMap, Query(q): Query<Login
     r
 }
 
+/// The fonts, bundled (OFL, assets/fonts): the page loads nothing from the
+/// internet. No session needed: the setup and bad-link pages use them too.
+async fn font(State(ctx): State<Ctx>, headers: HeaderMap, UrlPath(name): UrlPath<String>) -> Response {
+    if !host_ok(&headers, ctx.port) {
+        return (StatusCode::FORBIDDEN, "wrong host").into_response();
+    }
+    let bytes: &'static [u8] = match name.as_str() {
+        "archivo-400.woff2" => include_bytes!("../../assets/fonts/archivo-latin-400-normal.woff2"),
+        "archivo-500.woff2" => include_bytes!("../../assets/fonts/archivo-latin-500-normal.woff2"),
+        "archivo-600.woff2" => include_bytes!("../../assets/fonts/archivo-latin-600-normal.woff2"),
+        "archivo-narrow-600.woff2" => include_bytes!("../../assets/fonts/archivo-narrow-latin-600-normal.woff2"),
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    ([(header::CONTENT_TYPE, "font/woff2"), (header::CACHE_CONTROL, "max-age=604800")], bytes).into_response()
+}
+
 /// A request from this computer's user: right host, a live session.
 pub struct Me {
     pub token: String,
     pub csrf: String,
     pub flash: Option<String>,
+    /// The standing at this request, for the stars badge.
+    pub standing: Option<Standing>,
 }
 
 impl FromRequestParts<Ctx> for Me {
@@ -305,7 +331,7 @@ impl FromRequestParts<Ctx> for Me {
             .find_map(|c| c.trim().split_once('=').filter(|(k, _)| *k == name).map(|(_, v)| v.to_string()));
         let mut sessions = ctx.sessions.lock().unwrap();
         match token.and_then(|t| sessions.get_mut(&t).map(|s| (t, s))) {
-            Some((token, s)) => Ok(Me { token, csrf: s.csrf.clone(), flash: s.flash.take() }),
+            Some((token, s)) => Ok(Me { token, csrf: s.csrf.clone(), flash: s.flash.take(), standing: ctx.standing.lock().unwrap().clone() }),
             None => Err((
                 StatusCode::UNAUTHORIZED,
                 html(shell_bare("Sparepact", &format!("<p>{} For your safety this page only opens that way.</p>", how_to_open()))),
@@ -356,6 +382,10 @@ pub fn esc(s: &str) -> String {
 /// Design tokens (design/DESIGN.md "Tokens") and the base rules that use them.
 /// Light by default, dark from the system or `data-theme="dark"` on <html>.
 pub const CSS: &str = r#"
+@font-face{font-family:Archivo;src:url(/fonts/archivo-400.woff2) format("woff2");font-weight:400;font-display:swap}
+@font-face{font-family:Archivo;src:url(/fonts/archivo-500.woff2) format("woff2");font-weight:500;font-display:swap}
+@font-face{font-family:Archivo;src:url(/fonts/archivo-600.woff2) format("woff2");font-weight:600;font-display:swap}
+@font-face{font-family:"Archivo Narrow";src:url(/fonts/archivo-narrow-600.woff2) format("woff2");font-weight:500 700;font-display:swap}
 :root{
 --bg:#f3f4f6;--surface:#fff;--text:#15171c;--muted:#5a606b;--line:#dcdfe4;--accent:#ff9b3d;--on-accent:#111318;--ok:#18794e;--warn:#9a5b00;--bad:#b42318;
 --side-bg:#15171c;--side-item:#262930;--side-text:#eceef1;--side-muted:#a3a9b3;
@@ -368,49 +398,176 @@ color-scheme:light}
 @media (prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#101216;--surface:#191c22;--text:#e7e9ed;--muted:#9ba1ac;--line:#2b3038;--accent:#ffaa5a;--ok:#48c78e;--warn:#e5a53a;--bad:#f2735f;--side-bg:#0a0c0f;--side-item:#191c22;--side-text:#e7e9ed;--side-muted:#9ba1ac;color-scheme:dark}}
 :root[data-theme=dark]{--bg:#101216;--surface:#191c22;--text:#e7e9ed;--muted:#9ba1ac;--line:#2b3038;--accent:#ffaa5a;--ok:#48c78e;--warn:#e5a53a;--bad:#f2735f;--side-bg:#0a0c0f;--side-item:#191c22;--side-text:#e7e9ed;--side-muted:#9ba1ac;color-scheme:dark}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:var(--fs-md)/1.45 var(--f-ui);-webkit-font-smoothing:antialiased}
-main{max-width:880px;margin:0 auto;padding:var(--s4)}a{color:var(--text)}
-:focus-visible{outline:2px solid var(--text);outline-offset:2px;border-radius:2px}
-header{display:flex;flex-wrap:wrap;gap:var(--s2) var(--s4);align-items:baseline;padding:var(--s3) var(--s4);background:var(--surface)}
-header b{font:600 18px var(--f-display)}nav a{margin-right:var(--s3);text-decoration:none;color:var(--muted);font-size:var(--fs-sm);font-weight:500}nav a:hover{color:var(--text)}nav a.on{color:var(--text);font-weight:600;box-shadow:inset 0 -2px 0 var(--accent)}
-h1{font:600 var(--fs-xl)/1.2 var(--f-display);margin:var(--s2) 0 var(--s3)}h2{font-size:var(--fs-sm);font-weight:600;color:var(--muted);margin:var(--s5) 0 var(--s2)}
+a{color:var(--text)}:focus-visible{outline:2px solid var(--text);outline-offset:2px;border-radius:2px}
+h1{font:600 var(--fs-xl)/1.2 var(--f-display);margin:0 0 var(--s4)}h2{font-size:var(--fs-sm);font-weight:600;color:var(--muted);margin:var(--s5) 0 var(--s2)}
+.muted{color:var(--muted)}.ok{color:var(--ok)}.warn{color:var(--warn)}.bad{color:var(--bad)}.num{font-variant-numeric:tabular-nums}
+
+/* shell: a dark sidebar in both themes, the stars badge top right */
+.app{display:grid;grid-template-columns:224px minmax(0,1fr);min-height:100vh}
+.side{display:flex;flex-direction:column;gap:2px;padding:var(--s5) var(--s3);background:var(--side-bg);color:var(--side-text);position:sticky;top:0;height:100vh;overflow-y:auto}
+.side :focus-visible{outline-color:var(--side-text)}
+.word{font:600 18px var(--f-display);color:inherit;text-decoration:none}
+.side .word{padding:0 var(--s2) 2px}
+.side .dev{padding:0 var(--s2) var(--s4);color:var(--side-muted);font-size:var(--fs-sm);overflow-wrap:anywhere}
+.side .nav{position:relative;display:flex;align-items:center;gap:10px;text-decoration:none;color:var(--side-muted);font-size:var(--fs-sm);font-weight:500;padding:7px var(--s2);border-radius:var(--r)}
+.side .nav svg{width:16px;height:16px;flex:none}
+.side .nav:hover{color:var(--side-text)}
+.side .nav[aria-current=page]{color:var(--side-text);background:var(--side-item);font-weight:600}
+.side .nav[aria-current=page]::before{content:"";position:absolute;left:calc(-1 * var(--s3));top:7px;bottom:7px;width:3px;border-radius:0 2px 2px 0;background:var(--accent)}
+.side .foot{margin-top:auto}
+.main{padding:var(--s7) var(--s6);min-width:0}
+.mainbar{display:flex;justify-content:flex-end;margin:calc(-1 * var(--s5)) 0 var(--s4);min-height:32px}
+.wrap{max-width:1000px}
+.starbadge{display:inline-flex;align-items:center;gap:8px;text-decoration:none;font-size:var(--fs-sm);font-weight:500;padding:6px 10px;border-radius:var(--r);white-space:nowrap}
+.starbadge:hover,.starbadge[aria-current=page]{background:var(--surface)}
+.stars{display:inline-flex;gap:2px}.stars svg{width:15px;height:15px}.star-off{color:var(--muted)}
+.lvl{font-family:var(--f-display);font-weight:600}
+.bare{max-width:880px;margin:0 auto;padding:var(--s5) var(--s4)}.bare > .word{display:block;margin-bottom:var(--s5)}
+
+/* verdict: the headline stays in the text colour, the icon carries ok or bad */
+.hero{display:flex;gap:var(--s4);align-items:flex-start}
+.hero .mark{flex:none;width:28px;height:28px;margin-top:1px}
+.hero h1{margin:0;line-height:1.15}
+.hero .sub{color:var(--muted);margin:var(--s1) 0 0}
+.acts{display:flex;gap:var(--s2);flex-wrap:wrap;margin-top:var(--s4)}.acts form{margin:0}
+.mark-live{color:var(--text)}.mark-none{color:var(--muted)}
+
+/* panels: borderless tones on the background */
+.cols{display:grid;grid-template-columns:minmax(0,1.6fr) minmax(0,1fr);gap:var(--s4) var(--s5);margin-top:var(--s6);align-items:start}
+.stack > * + *{margin-top:var(--s4)}
 .card{background:var(--surface);border-radius:var(--r);padding:var(--s5);margin:var(--s3) 0}
-.muted{color:var(--muted)}.ok{color:var(--ok)}.warn{color:var(--warn)}.bad{color:var(--bad)}
-.flash{background:var(--surface);border-radius:var(--r);padding:var(--s3) var(--s4);margin:var(--s3) 0}
+.stack > .card,.cols .card{margin:0}.stack > * + .card{margin-top:var(--s4)}
+.card-h{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:var(--s3)}
+.card-t{font-weight:600;font-size:var(--fs-lg);margin:0}
+.card .meta{color:var(--muted);margin:var(--s1) 0 0}
+.card-label{font-weight:600;margin-bottom:var(--s3)}
+.bar{height:4px;background:var(--line);border-radius:2px;overflow:hidden}
+.bar i{display:block;height:100%;background:var(--text);transform-origin:left}
+.bar.live i{background:var(--accent)}
+.bal + .bal{margin-top:var(--s4)}.bal .bar{margin-top:var(--s2)}
+.sec h2{margin-top:0}
+.group{background:var(--surface);border-radius:var(--r);padding:var(--s2) 0}
+.item{display:flex;align-items:center;gap:var(--s4);padding:var(--row-y) var(--row-x)}
+.item-main{flex:1;min-width:0}.item-title{font-weight:500;overflow-wrap:anywhere}
+.item-sub{font-size:var(--fs-sm);color:var(--muted);overflow-wrap:anywhere}
+.item-val{text-align:right;white-space:nowrap}
+.item-size{color:var(--muted);font-size:var(--fs-sm);min-width:56px;text-align:right}
+.item-st{width:270px;display:flex;gap:6px;align-items:baseline;white-space:nowrap}.item-st .muted{font-size:var(--fs-sm)}
+.st{display:inline-flex;align-items:center;gap:6px;font-size:var(--fs-sm);font-weight:500;white-space:nowrap}
+.st .dot{width:7px;height:7px;border-radius:50%;background:currentColor;flex:none}
+details.more summary{cursor:pointer;font-size:var(--fs-sm);font-weight:500;list-style:none;padding:var(--s2) 0}
+details.more summary::-webkit-details-marker{display:none}
+details.more summary::before{content:"";display:inline-block;width:6px;height:6px;border-right:1.5px solid currentColor;border-bottom:1.5px solid currentColor;transform:rotate(-45deg);margin:0 9px 1px 1px}
+details.more[open] summary::before{transform:rotate(45deg);margin-bottom:3px}
+details.more .group{padding:0;background:transparent}details.more .item{padding-left:0;padding-right:0}
+ul.plain{margin:var(--s1) 0 0;padding:0;list-style:none}ul.plain li{padding:3px 0}
+.card h2{margin:var(--s4) 0 0}
+.starpage{max-width:640px}.starpage details > .card{margin-top:var(--s3)}
+.lost .item{padding-left:0;padding-right:0;align-items:flex-start}.lost-text{margin:2px 0 0;color:var(--muted);line-height:1.5}
+
+/* forms and the pages not yet redrawn */
+.flash{background:var(--surface);border-radius:var(--r);padding:var(--s3) var(--s4);margin:0 0 var(--s4)}
 .code{font-family:var(--f-mono);font-size:17px;user-select:all;word-break:break-all}
 code{font-family:var(--f-mono)}
 pre.log{margin:0;font:12px/1.4 var(--f-mono);white-space:pre-wrap;word-break:break-all;max-height:70vh;overflow:auto}
 table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:var(--s2);border-bottom:1px solid var(--line);vertical-align:top}
-th{font-size:var(--fs-xs);color:var(--muted);font-weight:600}.num{text-align:right;font-variant-numeric:tabular-nums}
-input,select,button,a.button{font:inherit;padding:6px 10px;margin:2px 0;border:1px solid var(--muted);border-radius:var(--r);background:var(--bg);color:var(--text)}
-button,a.button{cursor:pointer;font-weight:500;background:var(--accent);color:var(--on-accent);border-color:var(--accent);transition:transform var(--dur-press) var(--ease-out)}button:active,a.button:active{transform:scale(0.97)}
-a.button{display:inline-block;text-decoration:none}button.plain{background:var(--surface);color:var(--text);border-color:var(--line)}
-form.inline{display:inline}label{margin-right:10px}input[type=text],input[type=search]{max-width:100%}
+th{font-size:var(--fs-xs);color:var(--muted);font-weight:600}td.num,th.num{text-align:right}
+input,select,button,a.button{font:inherit;padding:6px 10px;margin:2px 0;border:1px solid var(--muted);border-radius:var(--r);background:var(--bg);color:var(--text);max-width:100%}
+button,a.button{cursor:pointer;font-weight:500;font-size:var(--fs-sm);padding:7px 12px;background:var(--accent);color:var(--on-accent);border-color:var(--accent);white-space:nowrap;transition:transform var(--dur-press) var(--ease-out)}button:active,a.button:active{transform:scale(0.97)}
+a.button{display:inline-block;text-decoration:none}button.plain,a.button.plain{background:var(--surface);color:var(--text);border-color:var(--line)}
+form.inline{display:inline}label{margin-right:10px}
 .row{display:flex;flex-wrap:wrap;gap:var(--s2);align-items:center}
-@media (max-width:600px){td,th{padding:5px 4px}main{padding:10px}}
+
+@media (max-width:900px){.cols{grid-template-columns:minmax(0,1fr)}}
+@media (max-width:760px){
+.app{grid-template-columns:minmax(0,1fr);grid-template-rows:auto 1fr}
+.side{flex-direction:row;align-items:center;position:static;height:auto;overflow-x:auto;padding:var(--s2) var(--s3)}
+.side .dev,.side .nav svg{display:none}.side .word{padding-right:var(--s3)}.side .nav{white-space:nowrap}.side .foot{margin-top:0}
+.side .nav[aria-current=page]::before{left:var(--s2);right:var(--s2);top:auto;bottom:-6px;width:auto;height:2px;border-radius:1px}
+.main{padding:var(--s5) var(--s4) var(--s7)}.mainbar{margin:calc(-1 * var(--s3)) 0 var(--s2)}
+.item-st{width:auto}td,th{padding:5px 4px}
+}
+@media (max-width:480px){.item.folder{flex-wrap:wrap}.item.folder .item-main{flex-basis:100%}.item.folder .item-size{text-align:left;min-width:0}.item-val{white-space:normal}}
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}
 "#;
 
-/// A page without navigation (login problems, setup).
-pub fn shell_bare(title: &str, inner: &str) -> String {
+/// Line icons, drawn in the text colour.
+fn icon(name: &str) -> &'static str {
+    match name {
+        "/" => r#"<path d="M3 10.5 12 4l9 6.5V20h-6v-6H9v6H3z"/>"#,
+        "/folders" => r#"<path d="M3 6.5h6l2 2h10V19H3z"/>"#,
+        "/restore" => r#"<path d="M4 12a8 8 0 1 0 2.4-5.7"/><path d="M4 4v4h4"/><path d="M12 8v4l3 2"/>"#,
+        "/donating" => r#"<rect x="3" y="6" width="18" height="12" rx="2"/><path d="M7 14h.01M11 14h6"/>"#,
+        "/speed" => r#"<path d="M5 18a8 8 0 1 1 14 0"/><path d="m12 14 4-5"/>"#,
+        "/devices" => r#"<rect x="4" y="5" width="16" height="11" rx="1.5"/><path d="M2 19h20"/>"#,
+        _ => "",
+    }
+}
+
+pub fn svg(paths: &str) -> String {
+    format!(r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">{paths}</svg>"#)
+}
+
+/// The star levels' names (docs/DESIGN.md §6).
+pub const LEVELS: [&str; 5] = ["Newcomer", "Reliable", "Established", "Trusted", "Pillar"];
+
+pub fn level_name(stars: u8) -> &'static str {
+    LEVELS[usize::from(stars.clamp(1, 5)) - 1]
+}
+
+/// Five stars, `n` filled.
+pub fn star_row(n: u8) -> String {
+    const STAR: &str = r#"<path d="M12 3.2l2.6 5.6 6.1.7-4.5 4.2 1.2 6-5.4-3-5.4 3 1.2-6-4.5-4.2 6.1-.7z"/>"#;
+    let mut h = format!(r#"<span class="stars" role="img" aria-label="{n} of 5 stars">"#);
+    for i in 0..5 {
+        let (class, fill) = if i < n { ("", "currentColor") } else { (" class=\"star-off\"", "none") };
+        write!(h, r#"<svg{class} viewBox="0 0 24 24" fill="{fill}" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" aria-hidden="true">{STAR}</svg>"#).unwrap();
+    }
+    h.push_str("</span>");
+    h
+}
+
+pub const WARN_ICON: &str = r#"<svg class="warn" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4 2.5 20h19z"/><path d="M12 10v4.5M12 17.5v.01"/></svg>"#;
+
+/// The stars badge (top right of every page): the level, and a mark when a
+/// star is at risk. Opens the Stars page.
+fn star_badge(st: &Standing, active: &str) -> String {
+    let n = st.stars.clamp(1, 5);
+    let at_risk = st.warning.is_some();
+    let label = format!("{n} of 5 stars, {}{}. Star details", level_name(n), if at_risk { ". A star is at risk" } else { "" });
     format!(
-        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{t}</title><link rel="icon" href="data:,"><style>{CSS}</style></head><body><header><b>Sparepact</b></header><main>{inner}</main></body></html>"#,
-        t = esc(title)
+        r#"<a class="starbadge" href="/stars"{cur} aria-label="{label}">{stars}<span class="lvl">{name}</span>{warn}</a>"#,
+        cur = if active == "/stars" { r#" aria-current="page""# } else { "" },
+        stars = star_row(n),
+        name = level_name(n),
+        warn = if at_risk { WARN_ICON } else { "" },
     )
 }
 
-/// A page with navigation, the flash message first.
-/// A donate-only device (no master key) gets no Folders or Restore.
-pub fn shell(title: &str, active: &str, me: &Me, device: &str, backs_up: bool, inner: &str) -> String {
+const HEAD: &str = r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="data:,">"#;
+
+/// A page without navigation (login problems, setup).
+pub fn shell_bare(title: &str, inner: &str) -> String {
+    format!(r#"{HEAD}<title>{t}</title><style>{CSS}</style></head><body><main class="bare"><span class="word">Sparepact</span>{inner}</main></body></html>"#, t = esc(title))
+}
+
+/// A page with navigation, the flash message first. A donate-only device
+/// (no master key) gets no Folders or Restore. `standing` puts the stars
+/// badge top right.
+pub fn shell(title: &str, active: &str, me: &Me, device: &str, backs_up: bool, standing: Option<&Standing>, inner: &str) -> String {
     let mut nav = String::new();
     for (path, label) in [("/", "Home"), ("/folders", "Folders"), ("/restore", "Restore"), ("/donating", "Donating"), ("/speed", "Speed"), ("/devices", "Devices")] {
         if !backs_up && matches!(path, "/folders" | "/restore") {
             continue;
         }
-        write!(nav, r#"<a href="{path}"{}>{label}</a>"#, if path == active { r#" class="on""# } else { "" }).unwrap();
+        let cur = if path == active { r#" aria-current="page""# } else { "" };
+        write!(nav, r#"<a class="nav" href="{path}"{cur}>{}{label}</a>"#, svg(icon(path))).unwrap();
     }
+    let log_cur = if active == "/log" { r#" aria-current="page""# } else { "" };
+    let badge = standing.map_or(String::new(), |st| star_badge(st, active));
     let flash = me.flash.as_deref().map_or(String::new(), |f| format!(r#"<div class="flash">{f}</div>"#));
     format!(
-        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{t} · Sparepact</title><link rel="icon" href="data:,"><style>{CSS}</style></head><body><header><b>Sparepact</b><span class="muted">{d}</span><nav>{nav}</nav></header><main>{flash}{inner}</main></body></html>"#,
+        r#"{HEAD}<title>{t} · Sparepact</title><style>{CSS}</style></head><body><div class="app"><nav class="side" aria-label="Sparepact"><a class="word" href="/">Sparepact</a><span class="dev">{d}</span>{nav}<a class="nav foot" href="/log"{log_cur}>Log</a></nav><main class="main"><div class="mainbar">{badge}</div><div class="wrap">{flash}{inner}</div></main></div></body></html>"#,
         t = esc(title),
         d = esc(device)
     )

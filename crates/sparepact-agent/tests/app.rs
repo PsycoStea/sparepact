@@ -162,7 +162,7 @@ async fn folders_can_be_added_tuned_and_removed() {
     assert!(!b.contains("evil.example"));
     // Home works without the coordinator, and shows the folder.
     let home = r_body(&app, &cookie, "/").await;
-    assert!(home.contains("Can&#39;t reach Sparepact&#39;s server right now.") && home.contains("Documents") && home.contains("Back up now"), "{home}");
+    assert!(home.contains("Can&#39;t reach Sparepact&#39;s server") && home.contains("Documents") && home.contains("Back up now"), "{home}");
     // Remove.
     req(&app, "POST", "/folders/remove", HOST, Some(&cookie), &[("csrf", &csrf), ("path", &d)]).await;
     assert!(State::load(&dir).unwrap().config.folders.is_empty());
@@ -226,8 +226,9 @@ async fn speed_limits_and_rules_with_the_floor() {
     assert!(page.contains(r#"name="up" value="10""#));
     let l = State::load(&dir).unwrap().config.limits;
     assert_eq!((l.normal.up_kbps, l.rules.len(), l.rules[0].rate.down_kbps), (Some(10_000), 1, Some(20_000)));
-    // Home says what applies now.
-    assert!(r_body(&app, &cookie, "/").await.contains("Speed: Limited to"));
+    // Home says what applies now (under Details).
+    let home = r_body(&app, &cookie, "/").await;
+    assert!(home.contains(r#"<a href="/speed">Speed</a>"#) && home.contains("Limited to"), "{home}");
     // Same start and end: refused; remove the rule.
     req(&app, "POST", "/speed/rule/add", HOST, Some(&cookie), &[("csrf", &csrf), ("days", "everyday"), ("from", "09:00"), ("to", "09:00"), ("up", "5")]).await;
     assert!(r_body(&app, &cookie, "/speed").await.contains("different start and end"));
@@ -399,5 +400,42 @@ async fn a_device_that_has_left_says_so_instead_of_asking_the_coordinator() {
     assert!(!page.contains("Leave properly") && !page.contains("Can&#39;t reach") && !page.contains("Can't reach"));
     // Home doesn't ask the coordinator either (it would say "can't reach" next to "has left").
     let home = r_body(&app, &cookie, "/").await;
-    assert!(home.contains("This device has left the network.") && !home.contains("reach the coordinator"), "{home}");
+    assert!(home.contains("This device has left the network") && !home.contains("reach Sparepact"), "{home}");
+}
+
+#[tokio::test]
+async fn the_stars_badge_and_page_show_the_last_check_in() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("state");
+    set_up(&dir, true);
+    let (ctl, _rx) = ServiceCtl::channel();
+    let (app, secret, ctx) = sparepact_agent::app::test_router_ctx(dir.clone(), ctl, PORT).unwrap();
+    let cookie = login(&app, &secret).await;
+    // No check-in yet: no badge, and the Stars page says why.
+    assert!(!r_body(&app, &cookie, "/devices").await.contains(r#"class="starbadge""#));
+    assert!(r_body(&app, &cookie, "/stars").await.contains("first check-in"));
+    *ctx.standing.lock().unwrap() = Some(sparepact_protocol::Standing {
+        stars: 3,
+        earned: 3,
+        donating: true,
+        uptime_pct: 99,
+        backup_device_limit: 4,
+        ratio: "2:1".into(),
+        ..Default::default()
+    });
+    // Every page carries the badge; it opens the Stars page.
+    let page = r_body(&app, &cookie, "/devices").await;
+    assert!(page.contains(r#"href="/stars" aria-label="3 of 5 stars, Established. Star details""#), "{page}");
+    let stars = r_body(&app, &cookie, "/stars").await;
+    assert!(stars.contains("Up to 4 backup devices") && stars.contains("Deleted files kept 30 days") && stars.contains("for every 2"), "{stars}");
+    // The fonts come from the agent itself, without a session (the setup page uses them), but only on our host.
+    let font = |path: &str, host: &str| {
+        let r = Request::builder().uri(path).header("host", host).body(Body::empty()).unwrap();
+        let app = app.clone();
+        async move { app.oneshot(r).await.unwrap() }
+    };
+    let ok = font("/fonts/archivo-400.woff2", HOST).await;
+    assert_eq!((ok.status(), ok.headers()["content-type"].to_str().unwrap()), (StatusCode::OK, "font/woff2"));
+    assert_eq!(font("/fonts/archivo-400.woff2", "evil.example:7999").await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(font("/fonts/other.woff2", HOST).await.status(), StatusCode::NOT_FOUND);
 }

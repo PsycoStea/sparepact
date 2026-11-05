@@ -72,8 +72,11 @@ pub async fn run(dir: PathBuf, opts: ServiceOptions) -> Result<()> {
         anyhow::bail!("lab: this version fails to start on purpose");
     }
     tokio::spawn(crate::update::run_loop(dir.clone(), tx.clone()));
+    // The account's standing from the last check-in: the work keeps it, the
+    // app shows it (the stars badge) without asking the coordinator.
+    let standing: crate::autobackup::SharedStanding = Arc::default();
     if opts.app {
-        if let Err(e) = crate::app::start(dir.clone(), ServiceCtl { tx: tx.clone() }).await {
+        if let Err(e) = crate::app::start(dir.clone(), ServiceCtl { tx: tx.clone() }, standing.clone()).await {
             warn!("the app's page isn't available: {e:#}");
         }
     }
@@ -99,7 +102,7 @@ pub async fn run(dir: PathBuf, opts: ServiceOptions) -> Result<()> {
         let stop = Arc::new(Notify::new());
         let work = daemon::run(
             &state,
-            RunOptions { checkin_secs: opts.checkin_secs, backups: opts.backups, stop: Some(stop.clone()) },
+            RunOptions { checkin_secs: opts.checkin_secs, backups: opts.backups, stop: Some(stop.clone()), standing: Some(standing.clone()) },
         );
         tokio::pin!(work);
         let req = tokio::select! {

@@ -40,6 +40,8 @@ pub struct RunOptions {
     /// Stops the service's work when notified (the app pauses it to change
     /// settings; `service.rs`).
     pub stop: Option<Arc<tokio::sync::Notify>>,
+    /// Where the latest standing goes, shared with the app's page.
+    pub standing: Option<crate::autobackup::SharedStanding>,
 }
 
 /// Waits for `stop`, or forever without one.
@@ -98,7 +100,7 @@ pub async fn run(state: &State, opts: RunOptions) -> Result<()> {
     let mut last_standing: Option<String> = None;
     // Automatic backups (backup devices): stars set how long old versions
     // are kept, so the check-in loop shares them.
-    let shared_standing: crate::autobackup::SharedStanding = Arc::default();
+    let shared_standing: crate::autobackup::SharedStanding = opts.standing.clone().unwrap_or_default();
     let scheduler = (cfg.can_backup && opts.backups)
         .then(|| tokio::spawn(crate::autobackup::scheduler(state.dir.clone(), shared_standing.clone())));
     if scheduler.is_some() {

@@ -17,9 +17,9 @@ use axum::{
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use sparepact_backup::{Conflict, Keep, Kind, Node, SnapshotHeader, TreeReader, restore::utc, restore_choosing, scan};
-use sparepact_protocol::{AccountStatus, DeviceList, LeaveStatus, LinkCode, PendingChange, RecoveryCodeSet, SetRecoveryCode, change};
+use sparepact_protocol::{AccountStatus, DeviceList, LeaveStatus, LinkCode, PendingChange, RecoveryCodeSet, SetRecoveryCode, Standing, change};
 
-use super::{Asking, Ctx, Job, Me, esc, html, see_other, shell, shell_bare};
+use super::{Asking, Ctx, Job, Me, esc, html, level_name, see_other, shell, shell_bare, star_row};
 use crate::{
     account_actions,
     autobackup,
@@ -96,12 +96,69 @@ async fn coord_get<T: DeserializeOwned>(state: &State, path: &str) -> Result<T> 
     tokio::time::timeout(COORD_TIMEOUT, c.get(path)).await.context("the coordinator didn't answer in time")?
 }
 
-fn device_line(state: &State) -> String {
-    format!("{} · account {}", state.config.name, &state.config.account_id[..8])
+fn page(me: &Me, state: &State, title: &str, active: &str, inner: &str) -> Response {
+    page_with(me, state, me.standing.as_ref(), title, active, inner)
 }
 
-fn page(me: &Me, state: &State, title: &str, active: &str, inner: &str) -> Response {
-    html(shell(title, active, me, &device_line(state), state.config.can_backup, inner))
+/// [`page`] with a standing fresher than the service's last check-in. A
+/// device that has left has no stars to show.
+fn page_with(me: &Me, state: &State, standing: Option<&Standing>, title: &str, active: &str, inner: &str) -> Response {
+    let standing = standing.filter(|_| state.config.left_at.is_none());
+    html(shell(title, active, me, &state.config.name, state.config.can_backup, standing, inner))
+}
+
+/// A size as the app writes it (design/content.md): MB under a gigabyte, one
+/// decimal under 100 GB, none above.
+fn size_text(b: u64) -> String {
+    let g = b as f64 / 1e9;
+    match b {
+        0 => "0\u{a0}GB".into(),
+        1..1_000_000 => "under 1\u{a0}MB".into(),
+        1_000_000..1_000_000_000 => format!("{:.0}\u{a0}MB", b as f64 / 1e6),
+        _ if g < 100.0 => format!("{g:.1}\u{a0}GB"),
+        _ => format!("{g:.0}\u{a0}GB"),
+    }
+}
+
+/// A folder as Home names it: its last part.
+fn folder_name(p: &Path) -> String {
+    p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned())
+}
+
+/// "Back up 1 GB for every 2 GB donated" from a ratio like "2:1".
+fn ratio_text(ratio: &str) -> String {
+    let give = ratio.split(':').next().unwrap_or(ratio).trim();
+    format!("Back up 1\u{a0}GB for every {}\u{a0}GB donated", esc(give))
+}
+
+/// The verdict's icon: the headline stays in the text colour, this carries
+/// ok or bad.
+fn mark(kind: &str) -> String {
+    let inner = match kind {
+        "ok" => r#"<path d="m12.5 20.5 5 5 10-11" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>"#,
+        "bad" => r#"<path d="M20 11v11M20 28v.5" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/>"#,
+        "live" => r#"<path d="M20 27V13m-6 6 6-6 6 6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>"#,
+        _ => r#"<path d="M20 13v14M13 20h14" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>"#,
+    };
+    format!(
+        r#"<svg class="mark mark-{kind} {kind}" viewBox="0 0 40 40" aria-hidden="true"><circle cx="20" cy="20" r="18" fill="none" stroke="currentColor" stroke-width="2"/>{inner}</svg>"#
+    )
+}
+
+/// A state as a dot and coloured words.
+fn st_tag(kind: &str, text: &str) -> String {
+    format!(r#"<span class="st {kind}"><span class="dot"></span>{text}</span>"#)
+}
+
+/// A card for something that needs attention: `kind` is bad or warn,
+/// `act` a link or form (HTML), `meta` HTML.
+fn attention(kind: &str, title: &str, meta: &str, act: &str) -> String {
+    let meta = if meta.is_empty() { String::new() } else { format!(r#"<p class="meta">{meta}</p>"#) };
+    format!(r#"<div class="card"><div class="card-h"><p class="card-t {kind}">{}</p>{act}</div>{meta}</div>"#, esc(title))
+}
+
+fn link_button(href: &str, text: &str) -> String {
+    format!(r#"<a class="button plain" href="{href}">{text}</a>"#)
 }
 
 /// Refuses a stale or forged form; otherwise runs `ok`.
@@ -113,9 +170,6 @@ macro_rules! checked {
     };
 }
 
-fn job_running(ctx: &Ctx) -> bool {
-    ctx.job.lock().unwrap().as_ref().is_some_and(|j| j.finished.is_none())
-}
 
 fn csrf_input(me: &Me) -> String {
     format!(r#"<input type="hidden" name="csrf" value="{}">"#, esc(&me.csrf))
@@ -159,99 +213,308 @@ fn pending_rows(me: &Me, list: &[PendingChange], this: &str, t: i64) -> String {
 pub async fn home(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
     let Some(state) = load(&ctx) else { return see_other("/setup") };
     let t = now();
-    let mut h = String::from("<h1>Home</h1>");
+    let cfg = &state.config;
+    let left = cfg.left_at.is_some();
     // A device that has left was removed: the coordinator no longer answers it.
-    let acct = if state.config.left_at.is_some() { None } else { Some(coord_get::<AccountStatus>(&state, "/v0/account").await) };
-    match &acct {
-        None => {}
-        Some(Ok(a)) => {
-            if let Some(st) = &a.standing {
-                h.push_str(r#"<div class="card">"#);
-                for line in crate::standing::describe(st, &state.config.device_id, t) {
-                    match line.strip_prefix("! ") {
-                        Some(w) => write!(h, r#"<div class="warn">{}</div>"#, esc(w)).unwrap(),
-                        None => write!(h, "<div>{}</div>", esc(line.trim())).unwrap(),
-                    }
-                }
-                h.push_str("</div>");
-            }
-            if !a.has_recovery_code {
-                h.push_str(r#"<div class="card warn">This account has no recovery kit yet. Make one under <a href="/devices">Devices</a>: it's the only way back in if every device is lost.</div>"#);
-            }
-            h.push_str(&pending_rows(&me, &a.pending, &state.config.device_id, t));
-            if let Some(p) = a.pending.iter().find(|p| p.kind == change::DELETE_ACCOUNT) {
-                write!(h, r#"<div class="card"><b class="bad">Your account will be deleted on {} UTC.</b> <a href="/devices">Cancel it</a> if you've changed your mind.</div>"#, when(p.effective_at)).unwrap();
-            }
-            if state.config.left_at.is_none() {
-                if let Ok(list) = coord_get::<DeviceList>(&state, "/v0/devices").await {
-                    if list.devices.iter().any(|d| d.device_id == state.config.device_id && d.leaving_since.is_some()) {
-                        h.push_str(r#"<div class="card warn">This device is leaving the network: its pieces are being moved to other donors. Keep it on. <a href="/devices">Progress</a></div>"#);
-                    }
-                }
-            }
-        }
-        Some(Err(e)) => {
-            let why = if crate::coord::unreachable(e) {
-                "Can't reach Sparepact's server right now.".to_string()
+    let acct = if left { None } else { Some(coord_get::<AccountStatus>(&state, "/v0/account").await) };
+    let leaving = match &acct {
+        Some(Ok(_)) => coord_get::<DeviceList>(&state, "/v0/devices")
+            .await
+            .is_ok_and(|l| l.devices.iter().any(|d| d.device_id == cfg.device_id && d.leaving_since.is_some())),
+        _ => false,
+    };
+    let account = acct.as_ref().and_then(|a| a.as_ref().ok());
+    let standing = account.and_then(|a| a.standing.clone()).or_else(|| me.standing.clone());
+    let statuses = autobackup::Statuses::load(&state);
+    let folder = |f: &autobackup::FolderConfig| statuses.folders.get(&autobackup::folder_key(&f.path)).cloned().unwrap_or_default();
+    let locs = cfg.can_donate.then(|| Locations::open(&state.donation_locations()));
+    let job = ctx.job.lock().unwrap().clone();
+    let running = job.as_ref().filter(|j| j.finished.is_none());
+
+    // Problems, most serious first (design/content.md "Home: what wins the
+    // verdict"); the first is the headline, the rest are cards.
+    let mut bad: Vec<Problem> = Vec::new();
+    if left {
+        bad.push(Problem::new("This device has left the network", "You can turn Sparepact off or uninstall it.", ""));
+    }
+    if let Some(p) = account.and_then(|a| a.pending.iter().find(|p| p.kind == change::DELETE_ACCOUNT)) {
+        let title = format!("Account to be deleted on {} UTC", when(p.effective_at));
+        bad.push(Problem::new(&title, "Everything backed up is deleted then. Any of your devices can cancel it.", &link_button("/devices", "Cancel it")));
+    }
+    if let Some(st) = &standing {
+        if st.frozen {
+            let title = "New backups are paused";
+            bad.push(Problem::new(title, "A storage check failed with only one star left. Backups resume when the strike wears off; restores and donating carry on.", &link_button("/stars", "Details")));
+        } else if let Some(g) = st.grace_ends {
+            let title = "Over the backup allowance";
+            let meta = if g > t {
+                format!("New backups are paused. Old versions and deleted files are trimmed {} unless you donate more or free some up.", in_days(g - t))
             } else {
-                format!("Couldn't get this account's details: {}.", crate::coord::plain(e))
+                "Old versions and deleted files are being trimmed; every folder's latest backup is kept.".into()
             };
-            write!(h, r#"<div class="card warn">{} Backups and donating carry on and catch up later.</div>"#, esc(&why)).unwrap();
+            bad.push(Problem { verdict: "New backups are paused".into(), ..Problem::new(title, &esc(&meta), &link_button("/donating", "Donate more")) });
         }
     }
-    if state.config.left_at.is_some() {
-        h.push_str(r#"<div class="card warn">This device has left the network. You can turn Sparepact off or uninstall it.</div>"#);
+    let failed: Vec<_> = cfg.folders.iter().filter(|f| folder(f).last_error.is_some()).collect();
+    for f in &failed {
+        let st = folder(f);
+        let title = format!("{} couldn't back up", folder_name(&f.path));
+        let verdict = if failed.len() > 1 { format!("{} folders couldn't back up", failed.len()) } else { title.clone() };
+        bad.push(Problem { verdict, ..Problem::new(&title, &esc(&capital(st.last_error.as_deref().unwrap_or(""))), &link_button("/folders", "Folders")) });
     }
-    write!(h, r#"<div class="card">{} <a href="/devices">Updates</a></div>"#, update_lines(&state, t)).unwrap();
-    if !state.config.limits.is_default() {
-        let now = limits::describe_now(&state.config.limits, state.config.can_donate);
-        write!(h, r#"<div class="card">Speed: {}. <a href="/speed">Change</a></div>"#, esc(&now)).unwrap();
+    for l in locs.iter().flat_map(|l| l.locations()).filter(|l| !l.online) {
+        let title = format!("Donating paused: {} is offline", l.dir.display());
+        bad.push(Problem::new(&title, &esc(&capital(l.problem.as_deref().unwrap_or(""))), &link_button("/donating", "Donating")));
     }
 
-    if state.config.can_backup {
-        h.push_str("<h2>Backups</h2>");
-        if state.config.folders.is_empty() {
-            h.push_str(r#"<div class="card">No folders yet. <a href="/folders">Add a folder</a> and it's backed up automatically.</div>"#);
-        } else {
-            let statuses = autobackup::Statuses::load(&state);
-            h.push_str(r#"<div class="card"><table><tr><th>Folder</th><th>Last good backup</th><th>Next</th></tr>"#);
-            for f in &state.config.folders {
-                let st = statuses.folders.get(&autobackup::folder_key(&f.path)).cloned().unwrap_or_default();
-                let last = st.last_ok.map_or("never".to_string(), |ok| format!("{} · {} files, {}", ago(t, ok), st.files, size(st.bytes)));
-                let next = st.next_run.map_or("soon".to_string(), |n| if n <= t { "now".into() } else { format!("in {} min", (n - t + 59) / 60) });
-                write!(h, "<tr><td>{}</td><td>{}</td><td>{}</td></tr>", esc(&f.path.display().to_string()), esc(&last), esc(&next)).unwrap();
-                if let Some(w) = &st.waiting {
-                    let line = autobackup::waiting_line(w, t);
-                    write!(h, r#"<tr><td colspan="3" class="muted">{}. <b>Back up now</b> sends them straight away.</td></tr>"#, esc(&line)).unwrap();
-                }
-                if let Some(e) = &st.last_error {
-                    write!(h, r#"<tr><td colspan="3" class="warn">{}</td></tr>"#, esc(e)).unwrap();
-                }
-            }
-            h.push_str("</table>");
-            if job_running(&ctx) {
-                h.push_str(r#"<p class="muted">A task is running: <a href="/job">see progress</a>.</p>"#);
-            } else {
-                write!(h, r#"<form method="post" action="/backup-now">{}<button>Back up now</button></form>"#, csrf_input(&me)).unwrap();
-            }
-            h.push_str("</div>");
+    // Needs attention, never the headline.
+    let mut warn = String::new();
+    if let Some(st) = &standing {
+        if let Some(w) = &st.warning {
+            let meta = format!("{}: the account drops to {} {} unless it recovers. Keep your donating devices on and connected.", capital(&w.reason), level_name(w.drops_to), in_days(w.at - t));
+            warn.push_str(&attention("warn", "A star is at risk", &esc(&meta), &link_button("/stars", "Details")));
+        }
+        if !st.strikes.is_empty() && !st.frozen {
+            let clear = st.strikes_clear_at.map_or(String::new(), |c| format!(" It wears off {} if no new one comes.", in_days(c - t)));
+            warn.push_str(&attention("warn", &format!("{} strike for lost data", st.strikes.len()), &esc(&format!("One star less while it lasts.{clear}")), &link_button("/stars", "Details")));
+        }
+        for p in &st.paused {
+            let who = if p.device_id == cfg.device_id { "This device".to_string() } else { format!("Device {}", p.device_id.get(..8).unwrap_or(&p.device_id)) };
+            let until = p.until.map_or("until its checks are answered again".to_string(), |u| format!("for {}", in_days(u - t).trim_start_matches("in ")));
+            warn.push_str(&attention("warn", &format!("{who} gets no new pieces"), &esc(&format!("{} {until}.", capital(&p.reason))), ""));
+        }
+        if let Some(w) = crate::standing::download_warning(st, t) {
+            warn.push_str(&attention("warn", "Near the download limit", &esc(&capital(&w)), ""));
         }
     }
-    if state.config.can_donate {
-        let locs = Locations::open(&state.donation_locations());
-        write!(
-            h,
-            r#"<h2>Donating</h2><div class="card">Donating {} · holding {} of other people's pieces · repair duty {} · <a href="/donating">details</a></div>"#,
-            size(locs.offered()),
-            size(locs.used()),
-            if state.config.repair_duty { "on" } else { "off" }
-        )
-        .unwrap();
+    if account.is_some_and(|a| !a.has_recovery_code) {
+        warn.push_str(&attention("warn", "No recovery kit yet", "It's the only way back in if every device is lost.", &link_button("/devices", "Make one")));
     }
-    if let Some(j) = ctx.job.lock().unwrap().clone() {
-        write!(h, r#"<h2>Last task</h2><div class="card">{}: {} <a href="/job">details</a></div>"#, esc(&j.title), job_state(&j)).unwrap();
+    for p in account.iter().flat_map(|a| a.pending.iter()).filter(|p| p.kind != change::DELETE_ACCOUNT) {
+        let cancel = if p.device_id.as_deref() == Some(cfg.device_id.as_str()) {
+            String::new()
+        } else {
+            format!(
+                r#"<form method="post" action="/pending/cancel" onsubmit="return confirm('Cancel this change?')">{}<input type="hidden" name="id" value="{}"><button class="plain">Cancel</button></form>"#,
+                csrf_input(&me),
+                esc(&p.id)
+            )
+        };
+        warn.push_str(&attention("warn", "Account change pending", &capital(&pending_text(p, &cfg.device_id, t)), &cancel));
     }
-    page(&me, &state, "Home", "/", &h)
+    if leaving {
+        warn.push_str(&attention("warn", "This device is leaving the network", "Its pieces are being moved to other donors. Keep it on until that's done.", &link_button("/devices", "Progress")));
+    }
+    if let Some(Err(e)) = &acct {
+        let title = if crate::coord::unreachable(e) { "Can't reach Sparepact's server".to_string() } else { format!("Couldn't get this account's details: {}", crate::coord::plain(e)) };
+        warn.push_str(&attention("warn", &title, "Backups and donating carry on and catch up later.", ""));
+    }
+    for l in crate::update::describe(&state.dir, &cfg.updates, &cfg.coordinator, t) {
+        if let Some(w) = l.strip_prefix("! ") {
+            warn.push_str(&attention("warn", "Update problem", &esc(&capital(w)), &link_button("/devices", "Updates")));
+        }
+    }
+
+    // The verdict.
+    let backups = cfg.can_backup && !left;
+    let never: Vec<_> = cfg.folders.iter().filter(|f| folder(f).last_ok.is_none()).collect();
+    let last_ok = cfg.folders.iter().filter_map(|f| folder(f).last_ok).max();
+    let next_run = cfg.folders.iter().filter_map(|f| folder(f).next_run).min();
+    let next_text = next_run.map(|n| if n <= t { "next one now".to_string() } else { format!("next in {}\u{a0}min", (n - t + 59) / 60) });
+    // A headline naming one problem takes its explanation and button; one
+    // summing up several ("2 folders couldn't back up") leaves them the cards.
+    let lead = bad.first().filter(|p| p.verdict == p.title);
+    let (kind, headline, sub) = if let Some(p) = bad.first() {
+        ("bad", p.verdict.clone(), lead.map(|p| p.meta.clone()).unwrap_or_default())
+    } else if let Some(j) = running {
+        let v = if j.title == "Back up now" { "Backing up now".to_string() } else { format!("{}: running", j.title) };
+        ("live", v, format!(r#"Started {}. <a href="/job">See progress</a>"#, ago(t, j.started)))
+    } else if backups && cfg.folders.is_empty() {
+        ("none", "Choose what to back up".into(), "Add a folder and its first backup starts right away.".into())
+    } else if backups && !never.is_empty() {
+        let names: Vec<_> = never.iter().map(|f| folder_name(&f.path)).collect();
+        ("none", format!("First backup of {} on its way", names.join(", ")), next_text.as_deref().map(capital).unwrap_or_default())
+    } else if backups {
+        let v = match cfg.folders.as_slice() {
+            [one] => format!("{} backed up", folder_name(&one.path)),
+            all => format!("All {} folders backed up", all.len()),
+        };
+        let sub = [last_ok.map(|l| format!("Last backup {}", ago(t, l))), next_text.clone()].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+        ("ok", v, sub)
+    } else if let Some(l) = &locs {
+        ("ok", format!("Donating {}", size_text(l.offered())), format!("Holding {} of other people's pieces", size_text(l.used())))
+    } else {
+        ("ok", "Sparepact is running".into(), String::new())
+    };
+    let mut acts = String::new();
+    if backups && cfg.folders.is_empty() {
+        acts.push_str(r#"<a class="button" href="/folders">Add folder</a>"#);
+    } else if running.is_some() {
+        acts.push_str(&link_button("/job", "See progress"));
+    } else if backups {
+        write!(acts, r#"<form method="post" action="/backup-now">{}<button>Back up now</button></form>"#, csrf_input(&me)).unwrap();
+    }
+    if let Some(p) = lead {
+        acts.push_str(&p.act);
+    }
+    let mut h = format!(
+        r#"<div class="hero">{}<div><h1>{}</h1>{}{}</div></div>"#,
+        mark(kind),
+        esc(&headline),
+        if sub.is_empty() { String::new() } else { format!(r#"<p class="sub">{sub}</p>"#) },
+        if acts.is_empty() { String::new() } else { format!(r#"<div class="acts">{acts}</div>"#) }
+    );
+
+    // Left: problems, then what needs attention, then the folders.
+    let mut stack: String = bad.iter().skip(usize::from(lead.is_some())).map(|p| attention("bad", &p.title, &p.meta, &p.act)).collect();
+    stack.push_str(&warn);
+    if backups && !cfg.folders.is_empty() {
+        stack.push_str(r#"<section class="sec"><h2>Folders</h2><div class="group">"#);
+        for f in &cfg.folders {
+            let st = folder(f);
+            let status = if st.last_error.is_some() {
+                format!("{}{}", st_tag("bad", "Couldn't back up"), st.last_try.map_or(String::new(), |l| format!(r#"<span class="muted">· {}</span>"#, ago(t, l))))
+            } else if let Some(ok) = st.last_ok {
+                let waiting = if st.waiting.is_some() { " · changes waiting" } else { "" };
+                format!(r#"{}<span class="muted">{}{waiting}</span>"#, st_tag("ok", "Backed up"), ago(t, ok))
+            } else {
+                st_tag("muted", "Not backed up yet")
+            };
+            write!(
+                stack,
+                r#"<div class="item folder"><div class="item-main item-title" title="{}">{}</div><div class="item-size num">{}</div><div class="item-st">{status}</div></div>"#,
+                esc(&f.path.display().to_string()),
+                esc(&folder_name(&f.path)),
+                if st.last_ok.is_some() { size_text(st.bytes) } else { String::new() }
+            )
+            .unwrap();
+        }
+        stack.push_str("</div></section>");
+    }
+    if let Some(j) = job.as_ref().filter(|j| j.finished.is_some()) {
+        write!(stack, r#"<div class="card"><div class="card-h"><p class="card-t">Last task: {}</p>{}</div><p class="meta">{}</p></div>"#, esc(&j.title), link_button("/job", "Details"), job_state(j)).unwrap();
+    }
+
+    // Right: give and take, the detail one level down.
+    let mut bal = String::new();
+    if let Some(st) = standing.as_ref().filter(|s| backups && (s.used_bytes > 0 || s.allowance_bytes > 0)) {
+        let p = if st.allowance_bytes > 0 { (st.used_bytes as f64 / st.allowance_bytes as f64).min(1.0) } else { 1.0 };
+        write!(bal, r#"<div class="bal"><div class="item-title">Backups</div><div class="item-sub num">{} of {} allowance</div><div class="bar"><i style="transform:scaleX({p:.4})"></i></div></div>"#, size_text(st.used_bytes), size_text(st.allowance_bytes)).unwrap();
+    }
+    if let Some(l) = &locs {
+        let p = if l.offered() > 0 { (l.used() as f64 / l.offered() as f64).min(1.0) } else { 0.0 };
+        write!(bal, r#"<div class="bal"><div class="item-title">Donating</div><div class="item-sub num">{} held of {} offered</div><div class="bar"><i style="transform:scaleX({p:.4})"></i></div></div>"#, size_text(l.used()), size_text(l.offered())).unwrap();
+    }
+    let mut details = String::new();
+    let row = |title: &str, val: &str| format!(r#"<div class="item"><div class="item-main">{title}</div><div class="item-val">{val}</div></div>"#);
+    if let Some(st) = &standing {
+        if st.donating {
+            details.push_str(&row("Uptime, 30 days", &if st.uptime_unknown { "not known yet".into() } else { format!(r#"<span class="num">{}%</span>"#, st.uptime_pct) }));
+        }
+        details.push_str(&row("Allowance", &ratio_text(&st.ratio)));
+        details.push_str(&row("Backup devices", &format!(r#"<span class="num">up to {}</span>"#, st.backup_device_limit)));
+        if st.download_cap_bytes > 0 {
+            details.push_str(&row("Downloads, 30 days", &format!(r#"<span class="num">{} of {}</span>"#, size_text(st.downloaded_bytes), size_text(st.download_cap_bytes))));
+        }
+    }
+    if cfg.can_donate {
+        details.push_str(&row("Repair duty", if cfg.repair_duty { "On" } else { "Off" }));
+    }
+    if !cfg.limits.is_default() {
+        details.push_str(&row(r#"<a href="/speed">Speed</a>"#, &esc(&capital(&limits::describe_now(&cfg.limits, cfg.can_donate)))));
+    }
+    for l in crate::update::describe(&state.dir, &cfg.updates, &cfg.coordinator, t).iter().filter(|l| !l.starts_with("! ")) {
+        details.push_str(&format!(r#"<div class="item"><div class="item-main item-sub">{}</div></div>"#, esc(&capital(l))));
+    }
+    let side = if bal.is_empty() && details.is_empty() {
+        String::new()
+    } else {
+        format!(r#"<div class="card"><div class="card-label">Give and take</div>{bal}<details class="more"><summary>Details</summary><div class="group">{details}</div></details></div>"#)
+    };
+    write!(h, r#"<div class="cols"><div class="stack">{stack}</div><div>{side}</div></div>"#).unwrap();
+    page_with(&me, &state, standing.as_ref(), "Home", "/", &h)
+}
+
+/// Something wrong, for Home: the headline it gives as the verdict, and its
+/// card (title, explanation and button as HTML).
+struct Problem {
+    verdict: String,
+    title: String,
+    meta: String,
+    act: String,
+}
+
+impl Problem {
+    fn new(title: &str, meta: &str, act: &str) -> Self {
+        Problem { verdict: title.into(), title: title.into(), meta: meta.into(), act: act.into() }
+    }
+}
+
+/// "in 6 days", "in 5 hours".
+fn in_days(secs: i64) -> String {
+    let s = secs.max(0);
+    if s >= 86_400 { format!("in {} days", (s + 43_200) / 86_400) } else { format!("in {} hours", (s + 1800) / 3600) }
+}
+
+// ------------------------------------------------------------------ stars
+
+/// The account's stars: the level and what it gives up front, how stars are
+/// lost one level down. Reached from the badge, not the menu.
+pub async fn stars(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
+    let Some(state) = load(&ctx) else { return see_other("/setup") };
+    let t = now();
+    let mut h = String::from(r#"<div class="starpage"><h1>Stars</h1>"#);
+    let Some(st) = me.standing.clone().filter(|_| state.config.left_at.is_none()) else {
+        h.push_str(r#"<div class="card"><p class="meta">Stars show here after this device's first check-in with Sparepact's server.</p></div></div>"#);
+        return page(&me, &state, "Stars", "/stars", &h);
+    };
+    let n = st.stars.clamp(1, 5);
+    if let Some(w) = &st.warning {
+        let meta = format!("{}: the account drops to {} {} unless it recovers. Keep your donating devices on and connected.", capital(&w.reason), level_name(w.drops_to), in_days(w.at - t));
+        h.push_str(&attention("warn", "A star is at risk", &esc(&meta), ""));
+    }
+    let since = st.donating_since.map(|s| (t - s).max(0) / 86_400);
+    let about = if !st.donating {
+        r#"No device on this account donates space, so stars can't grow. <a href="/donating">Donate space</a> to start."#.to_string()
+    } else {
+        let up = if st.uptime_unknown { "uptime not known yet".to_string() } else { format!("{}% uptime over the last 30 days", st.uptime_pct) };
+        match since {
+            Some(d) => format!(r#"Donating for <span class="num">{d}</span> days, {up}"#),
+            None => capital(&up),
+        }
+    };
+    write!(
+        h,
+        r#"<div class="card"><div class="card-h"><p class="card-t"><span class="lvl">{}</span></p>{}</div><p class="meta">{about}</p>"#,
+        level_name(n),
+        star_row(n)
+    )
+    .unwrap();
+    if st.earned > n {
+        let clear = st.strikes_clear_at.map_or(String::new(), |c| format!(" until the strike wears off {}", in_days(c - t)));
+        write!(h, r#"<p class="meta warn">Earned {}: a strike takes a star away{clear}.</p>"#, level_name(st.earned)).unwrap();
+    }
+    write!(
+        h,
+        r#"<h2>What you have now</h2><ul class="plain"><li>Up to {} backup devices</li><li>Deleted files kept {} days</li><li>{}</li></ul></div>"#,
+        st.backup_device_limit,
+        autobackup::keep_days(n),
+        ratio_text(&st.ratio)
+    )
+    .unwrap();
+    let lost = [
+        ("Uptime falls below your level", "Uptime is measured over the last 30 days, across all of the account's donating devices. When it drops below what your level needs, the stars badge and Home show a warning and you have 7 days to bring it back up. If it is still low after 7 days, the account drops one star. The star returns as soon as uptime is back above the line."),
+        ("A storage check fails", "Donors are checked regularly to prove they still hold the pieces they were given. If pieces are missing or damaged, the account gets a strike and drops one star straight away, with no warning. The star returns after 30 days without another strike. A second strike within those 30 days removes that device from donating."),
+        ("A strike at one star", "With one star there is no star to take, so new backups pause until the strike wears off. Restores and donating carry on as normal."),
+        ("No donating device for 30 days", "If none of the account's devices donate for 30 days in a row, the days donating start again from zero and the account climbs again from Newcomer."),
+        ("What never costs a star", "A computer that is switched off or a drive that is unplugged is not a failed check. If Sparepact finds lost pieces itself and reports them, that device gets no new pieces for 7 days instead of a strike."),
+    ];
+    h.push_str(r#"<details class="more"><summary>Details</summary><div class="card lost"><p class="card-t">How stars are lost</p>"#);
+    for (title, text) in lost {
+        write!(h, r#"<div class="item"><div class="item-main"><div class="item-title">{title}</div><p class="lost-text">{text}</p></div></div>"#).unwrap();
+    }
+    h.push_str("</div></details></div>");
+    page(&me, &state, "Stars", "/stars", &h)
 }
 
 fn job_state(j: &Job) -> &'static str {
