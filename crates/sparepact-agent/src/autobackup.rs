@@ -289,6 +289,7 @@ impl Running {
 
     /// A run with these numbers so far, for tests.
     #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn test(folder: &str, nth: usize, of: usize, last_bytes: Option<u64>, files: u64, bytes: u64, sent: u64, queued: u64) -> Self {
         let progress = Arc::new(sparepact_backup::BackupProgress::default());
         progress.files.store(files, std::sync::atomic::Ordering::Relaxed);

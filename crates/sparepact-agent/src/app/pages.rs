@@ -1644,8 +1644,6 @@ pub async fn donating_repair_duty(AxState(ctx): AxState<Ctx>, me: Me, Form(f): F
     see_other("/donating")
 }
 
-/// This version and what's available (`update::describe`), as HTML.
-
 fn capital(s: &str) -> String {
     let mut c = s.chars();
     c.next().map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
