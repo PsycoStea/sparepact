@@ -496,6 +496,12 @@ pub struct Standing {
     /// available then).
     #[serde(default)]
     pub download_frees_at: Option<i64>,
+    /// Whether the coordinator refuses new backups over the allowance (and
+    /// sends `grace_ends`, after which old versions are trimmed). `false`:
+    /// the allowance is only shown, backups carry on and nothing is trimmed.
+    /// Older coordinators don't send it: enforced, as they always were.
+    #[serde(default)]
+    pub credit_enforced: Option<bool>,
     /// The star table and the penalty periods this coordinator applies
     /// (they are settings), so the app can say how far the next star is.
     /// Older coordinators don't send it.
@@ -1064,6 +1070,7 @@ mod tests {
             strike_days: 30,
             donating_gap_days: 30,
         };
+        assert!(st.credit_enforced.is_none(), "older coordinators: enforced, as before");
         let st = Standing { levels: Some(table.clone()), ..st };
         let back: Standing = serde_json::from_str(&serde_json::to_string(&st).unwrap()).unwrap();
         assert_eq!(back.levels, Some(table));
