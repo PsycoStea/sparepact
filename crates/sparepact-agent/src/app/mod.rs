@@ -181,6 +181,7 @@ fn router(ctx: Ctx) -> Router {
         .route("/login", get(login))
         .route("/fonts/{name}", get(font))
         .route("/stars", get(pages::stars))
+        .route("/live", get(pages::live))
         .route("/", get(pages::home))
         .route("/backup-now", post(pages::backup_now))
         .route("/job", get(pages::job))
@@ -444,6 +445,9 @@ h1{font:600 var(--fs-xl)/1.2 var(--f-display);margin:0 0 var(--s4)}h2{font-size:
 .bar{height:4px;background:var(--line);border-radius:2px;overflow:hidden}
 .bar i{display:block;height:100%;background:var(--text);transform-origin:left}
 .bar.live i{background:var(--accent)}
+.bar i{transition:transform 1s linear}.st.live{color:var(--text)}
+.nums{display:flex;gap:var(--s5);margin-top:var(--s3);flex-wrap:wrap}.nums b{display:block;font:600 var(--fs-xl)/1.2 var(--f-display)}.nums span{font-size:var(--fs-sm);color:var(--muted)}
+#live .bar{margin-top:var(--s4);height:6px;border-radius:3px}
 .bal + .bal{margin-top:var(--s4)}.bal .bar{margin-top:var(--s2)}
 .sec h2{margin-top:0}
 .group{background:var(--surface);border-radius:var(--r);padding:var(--s2) 0}

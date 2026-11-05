@@ -463,6 +463,10 @@ async fn the_stars_badge_and_page_show_the_last_check_in() {
     ctx.standing.lock().unwrap().as_mut().unwrap().uptime_pct = 91;
     let stars = r_body(&app, &cookie, "/stars").await;
     assert!(stars.contains("once uptime is back at") && stars.contains("Uptime is 91%; Trusted needs 95% or more"), "{stars}");
+    // The live feed: only this user's browser, only our host; nothing runs here.
+    assert_eq!(r_body(&app, &cookie, "/live").await, r#"{"running":false}"#);
+    assert_eq!(req(&app, "GET", "/live", HOST, None, &[]).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(req(&app, "GET", "/live", "evil.example:7999", Some(&cookie), &[]).await.status, StatusCode::FORBIDDEN);
     // The fonts come from the agent itself, without a session (the setup page uses them), but only on our host.
     let font = |path: &str, host: &str| {
         let r = Request::builder().uri(path).header("host", host).body(Body::empty()).unwrap();

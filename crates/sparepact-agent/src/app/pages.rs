@@ -257,6 +257,8 @@ pub async fn home(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
     let locs = cfg.can_donate.then(|| Locations::open(&state.donation_locations()));
     let job = ctx.job.lock().unwrap().clone();
     let running = job.as_ref().filter(|j| j.finished.is_none());
+    // A backup going on right now, automatic or from the app.
+    let live = autobackup::running().filter(|_| cfg.can_backup && !left);
 
     // Problems, most serious first (design/content.md "Home: what wins the
     // verdict"); the first is the headline, the rest are cards.
@@ -346,6 +348,9 @@ pub async fn home(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
     let lead = bad.first().filter(|p| p.verdict == p.title);
     let (kind, headline, sub) = if let Some(p) = bad.first() {
         ("bad", p.verdict.clone(), lead.map(|p| p.meta.clone()).unwrap_or_default())
+    } else if let Some(r) = &live {
+        let place = if r.of > 1 { format!("Folder {} of {} · started {}", r.nth, r.of, ago(t, r.started)) } else { format!("Started {}", ago(t, r.started)) };
+        ("live", format!("Backing up {}", folder_name(&r.folder)), place)
     } else if let Some(j) = running {
         let v = if j.title == "Back up now" { "Backing up now".to_string() } else { format!("{}: running", j.title) };
         ("live", v, format!(r#"Started {}. <a href="/job">See progress</a>"#, ago(t, j.started)))
@@ -387,12 +392,17 @@ pub async fn home(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
 
     // Left: problems, then what needs attention, then the folders.
     let mut stack: String = bad.iter().skip(usize::from(lead.is_some())).map(|p| attention("bad", &p.title, &p.meta, &p.act)).collect();
+    if let Some(r) = &live {
+        stack.push_str(&live_card(r));
+    }
     stack.push_str(&warn);
     if backups && !cfg.folders.is_empty() {
         stack.push_str(r#"<section class="sec"><h2>Folders</h2><div class="group">"#);
         for f in &cfg.folders {
             let st = folder(f);
-            let status = if st.last_error.is_some() {
+            let status = if live.as_ref().is_some_and(|r| r.folder == f.path) {
+                st_tag("live", "Backing up")
+            } else if st.last_error.is_some() {
                 format!("{}{}", st_tag("bad", "Couldn't back up"), st.last_try.map_or(String::new(), |l| format!(r#"<span class="muted">· {}</span>"#, ago(t, l))))
             } else if let Some(ok) = st.last_ok {
                 let waiting = if st.waiting.is_some() { " · changes waiting" } else { "" };
@@ -452,8 +462,123 @@ pub async fn home(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
         format!(r#"<div class="card"><div class="card-label">Give and take</div>{bal}<details class="more"><summary>Details</summary><div class="group">{details}</div></details></div>"#)
     };
     write!(h, r#"<div class="cols"><div class="stack">{stack}</div><div>{side}</div></div>"#).unwrap();
+    if live.is_some() {
+        h.push_str(LIVE_JS);
+    }
     page_with(&me, &state, standing.as_ref(), "Home", "/", &h)
 }
+
+/// What a running backup has done so far, for Home and `/live`: about how
+/// far it is (against the folder's last total, never 100% before it ends),
+/// what it has checked, and what it has sent.
+struct LiveNow {
+    pct: Option<u64>,
+    files: u64,
+    bytes: u64,
+    last_bytes: Option<u64>,
+    sent: u64,
+}
+
+fn live_now(r: &autobackup::Running) -> LiveNow {
+    let (files, bytes) = r.progress.get();
+    let pct = r.last_bytes.filter(|&l| l > 0).map(|l| (bytes.saturating_mul(100) / l).min(99));
+    LiveNow { pct, files, bytes, last_bytes: r.last_bytes, sent: r.sent() }
+}
+
+fn checked_text(n: &LiveNow) -> String {
+    match (n.pct, n.last_bytes) {
+        (Some(_), Some(l)) => format!("about, {} of {} checked", size_text(n.bytes.min(l)), size_text(l)),
+        _ => format!("checked, {} files", count(n.files)),
+    }
+}
+
+/// The running backup's card: the one moving bar on the page (the accent).
+fn live_card(r: &autobackup::Running) -> String {
+    let n = live_now(r);
+    let (big, bar) = match n.pct {
+        Some(p) => (format!("{p}%"), format!(r#"<div class="bar live"><i data-live="bar" style="transform:scaleX({:.2})"></i></div>"#, p as f64 / 100.0)),
+        None => (size_text(n.bytes), String::new()),
+    };
+    format!(
+        r#"<div class="card" id="live" data-folder="{}" data-pct="{}"><div class="card-h"><p class="card-t">{}</p>{}</div>{bar}
+<div class="nums"><div><b class="num" data-live="big">{big}</b><span data-live="checked">{}</span></div><div><b class="num" data-live="sent">{}</b><span>sent</span></div><div><b class="num" data-live="mbps">–</b><span>Mbps up</span></div></div></div>"#,
+        esc(&r.folder.display().to_string()),
+        u8::from(n.pct.is_some()),
+        esc(&folder_name(&r.folder)),
+        if r.of > 1 { format!(r#"<span class="muted">{} of {}</span>"#, r.nth, r.of) } else { String::new() },
+        checked_text(&n),
+        size_text(n.sent),
+    )
+}
+
+/// `GET /live`: the running backup as JSON, for the script on Home. Reads
+/// only this process's memory: polling never reaches the coordinator.
+pub async fn live(AxState(_ctx): AxState<Ctx>, _me: Me) -> Response {
+    let body = match autobackup::running() {
+        None => serde_json::json!({ "running": false }),
+        Some(r) => {
+            let n = live_now(&r);
+            serde_json::json!({
+                "running": true,
+                "folder": r.folder.display().to_string(),
+                "nth": r.nth,
+                "of": r.of,
+                "started": r.started,
+                "files": n.files,
+                "bytes": n.bytes,
+                "last_bytes": n.last_bytes,
+                "pct": n.pct,
+                "sent": n.sent,
+                "big": n.pct.map_or_else(|| size_text(n.bytes), |p| format!("{p}%")),
+                "checked": checked_text(&n),
+                "sent_text": size_text(n.sent),
+            })
+        }
+    };
+    axum::response::IntoResponse::into_response(([(axum::http::header::CONTENT_TYPE, "application/json"), (axum::http::header::CACHE_CONTROL, "no-store")], body.to_string()))
+}
+
+/// Updates the running backup's numbers in place every 2 s while the tab is
+/// visible; the upload speed is worked out here over the last 30 s (bytes
+/// arrive a block at a time). When the run ends or moves to the next folder
+/// the page reloads once, so the headline follows.
+const LIVE_JS: &str = r#"<script>
+(() => {
+  const card = document.getElementById('live');
+  if (!card) return;
+  const q = k => card.querySelector('[data-live="' + k + '"]');
+  const seen = [];
+  let timer;
+  const mbps = () => {
+    if (seen.length < 2) return null;
+    const [t0, b0] = seen[0], [t1, b1] = seen[seen.length - 1];
+    if (t1 - t0 < 8000) return null;
+    const v = (b1 - b0) * 8 / ((t1 - t0) / 1000) / 1e6;
+    return v >= 10 ? Math.round(v) : v.toFixed(1);
+  };
+  async function tick() {
+    if (!document.hidden) {
+      try {
+        const d = await (await fetch('/live', { cache: 'no-store' })).json();
+        if (!d.running || d.folder !== card.dataset.folder || (d.pct !== null) !== (card.dataset.pct === '1')) { location.reload(); return; }
+        q('big').textContent = d.big;
+        q('checked').textContent = d.checked;
+        q('sent').textContent = d.sent_text;
+        const bar = q('bar');
+        if (bar && d.pct !== null) bar.style.transform = 'scaleX(' + (d.pct / 100) + ')';
+        const now = Date.now();
+        seen.push([now, d.sent]);
+        while (seen.length > 1 && now - seen[0][0] > 30000) seen.shift();
+        const v = mbps();
+        if (v !== null) q('mbps').textContent = v;
+      } catch (e) {}
+    }
+    timer = setTimeout(tick, 2000);
+  }
+  timer = setTimeout(tick, 2000);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) { clearTimeout(timer); tick(); } });
+})();
+</script>"#;
 
 /// Something wrong, for Home: the headline it gives as the verdict, and its
 /// card (title, explanation and button as HTML).
@@ -2288,6 +2413,24 @@ mod tests {
         st.downloaded_bytes = 10_000_000_000;
         assert!(download_note(&st, None, 0).contains("Download cap reached"));
         assert_eq!(download_note(&sparepact_protocol::Standing::default(), Some(1), 0), "");
+    }
+
+    /// About how far a run is: against the folder's last total, never 100%
+    /// before it ends; a first backup shows what it has checked, no bar.
+    #[test]
+    fn live_progress_numbers() {
+        let r = autobackup::Running::test("/home/me/Photos", 2, 3, Some(10_000_000_000), 1_203, 3_100_000_000, 1_200_000_000);
+        let n = live_now(&r);
+        assert_eq!((n.pct, checked_text(&n)), (Some(31), "about, 3.1\u{a0}GB of 10.0\u{a0}GB checked".to_string()));
+        let card = live_card(&r);
+        assert!(card.contains(r#"data-live="bar""#) && card.contains(">31%<") && card.contains("2 of 3") && card.contains(">Photos<"), "{card}");
+        // Grown past last time's total: still "about 99%" until it ends.
+        let r = autobackup::Running::test("/home/me/Photos", 1, 1, Some(10_000_000_000), 1, 12_000_000_000, 0);
+        assert_eq!(live_now(&r).pct, Some(99));
+        // A first backup: nothing to compare with.
+        let r = autobackup::Running::test("/home/me/Photos", 1, 1, None, 18_311, 2_300_000_000, 0);
+        let card = live_card(&r);
+        assert!(live_now(&r).pct.is_none() && !card.contains(r#"data-live="bar""#) && card.contains("checked, 18,311 files"), "{card}");
     }
 
     #[test]

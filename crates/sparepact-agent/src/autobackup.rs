@@ -258,6 +258,54 @@ pub struct RunResult {
     pub elapsed: Duration,
 }
 
+/// A backup running in this process now, automatic or started from the
+/// app, for the app's live progress. The CLI's `backup` runs in a process
+/// of its own and doesn't show here.
+#[derive(Clone)]
+pub struct Running {
+    pub folder: PathBuf,
+    /// Its place among this device's folders, from 1.
+    pub nth: usize,
+    pub of: usize,
+    pub started: i64,
+    pub progress: Arc<sparepact_backup::BackupProgress>,
+    /// The folder's total at its last good backup: how far this run is.
+    pub last_bytes: Option<u64>,
+    sent: Arc<dyn Fn() -> u64 + Send + Sync>,
+}
+
+impl Running {
+    /// Bytes uploaded by this run so far.
+    pub fn sent(&self) -> u64 {
+        (self.sent)()
+    }
+
+    /// A run with these numbers so far, for tests.
+    #[cfg(test)]
+    pub(crate) fn test(folder: &str, nth: usize, of: usize, last_bytes: Option<u64>, files: u64, bytes: u64, sent: u64) -> Self {
+        let progress = Arc::new(sparepact_backup::BackupProgress::default());
+        progress.files.store(files, std::sync::atomic::Ordering::Relaxed);
+        progress.bytes.store(bytes, std::sync::atomic::Ordering::Relaxed);
+        Running { folder: folder.into(), nth, of, started: 0, progress, last_bytes, sent: Arc::new(move || sent) }
+    }
+}
+
+static RUNNING: Mutex<Option<Running>> = Mutex::new(None);
+
+/// The backup running now, if any.
+pub fn running() -> Option<Running> {
+    RUNNING.lock().unwrap().clone()
+}
+
+/// Clears [`running`] however the run ends (done, failed, or stopped).
+struct RunningGuard;
+
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        *RUNNING.lock().unwrap() = None;
+    }
+}
+
 /// Backs up one folder now (holding the device's backup lock). If another
 /// backup or cleanup holds it, waits for it, calling `waiting` once.
 pub async fn run_folder(state: &State, f: &FolderConfig, waiting: &(dyn Fn() + Sync)) -> Result<RunResult> {
@@ -339,6 +387,9 @@ pub async fn run_or_hold(
     opts.device = Some(state.config.device_id.clone());
     let recovery = (Journal::new(&state.dir), Coordinator::new(&state.config.coordinator, state.device_key()?));
     let rt = tokio::runtime::Handle::current();
+    let nth = state.config.folders.iter().position(|x| x.path == f.path).map_or(1, |i| i + 1);
+    let of = state.config.folders.len().max(nth);
+    let last = Statuses::load(state).folders.get(&folder_key(&f.path)).filter(|s| s.last_ok.is_some()).map(|s| s.bytes);
     let (repo, result) = tokio::task::spawn_blocking(move || {
         let _lock = lock;
         opts.encode.zstd_level = zstd_level();
@@ -357,6 +408,13 @@ pub async fn run_or_hold(
                 Err(e) => warn!(folder = %folder.display(), "checking for small changes: {e:#}"),
             }
         }
+        let progress = Arc::new(sparepact_backup::BackupProgress::default());
+        opts.progress = Some(progress.clone());
+        *RUNNING.lock().unwrap() =
+            Some(Running { folder: folder.clone(), nth, of, started: now(), progress, last_bytes: last, sent: repo.store().bytes_up_reader() });
+        // Held to the end of this closure: past the uploads below, and never
+        // cleared while the work still runs.
+        let _running = RunningGuard;
         let r = backup(&repo, &key, &folder, &opts, now());
         // Blocks may still be uploading (an early return saves no snapshot,
         // so nothing else waited): finish them before reporting.
