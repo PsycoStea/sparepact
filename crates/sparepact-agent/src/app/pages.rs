@@ -2718,17 +2718,24 @@ fn count_folder(ctx: &Ctx, path: &Path) {
 
 /// "3.9 GB · 2,140 files", or "more than …" when the count was cut short.
 fn count_text(c: &super::FolderCount) -> String {
+    if c.files == 0 && c.done && !c.cut {
+        return "empty".into();
+    }
     let files = if c.files == 1 { "1 file".to_string() } else { format!("{} files", count(c.files)) };
     if c.cut { format!("more than {} · {files}", size_text(c.bytes)) } else { format!("{} · {files}", size_text(c.bytes)) }
 }
 
 /// Folders setup suggests: the usual ones that exist, ticked, and
-/// Downloads unticked; plus any picked with Browse.
+/// Downloads unticked; plus any picked with Browse. Never the home folder
+/// itself (some systems name it as Downloads or Desktop), and never one
+/// that overlaps an earlier one (a folder is backed up once).
 fn suggested_folders(extra: &[PathBuf]) -> Vec<(PathBuf, bool)> {
+    let home = dirs::home_dir().and_then(|h| h.canonicalize().ok());
     let mut v: Vec<(PathBuf, bool)> = Vec::new();
     let mut add = |p: Option<PathBuf>, on: bool| {
         if let Some(p) = p.filter(|p| p.is_dir()).and_then(|p| p.canonicalize().ok())
-            && !v.iter().any(|(q, _)| *q == p)
+            && home.as_ref() != Some(&p)
+            && !v.iter().any(|(q, _)| q.starts_with(&p) || p.starts_with(q))
         {
             v.push((p, on));
         }
@@ -2922,7 +2929,11 @@ pub async fn setup_donate(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
         _ => "2:1".to_string(),
     };
     let give = give_per_gb(&ratio);
-    let free = fs4::available_space(&ctx.dir).unwrap_or(0);
+    // SPAREPACT_LAB_FREE_GB: previews the step as if the disk had that much free.
+    let free = std::env::var("SPAREPACT_LAB_FREE_GB")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map_or_else(|| fs4::available_space(&ctx.dir).unwrap_or(0), |g| g * 1_000_000_000);
     let plan = donate_plan(free, folders, give);
     let keep_gb = (free / 1_000_000_000).saturating_sub(plan.max);
     let c = csrf_input(&me);
@@ -2956,7 +2967,7 @@ pub async fn setup_donate(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
         r#"{flash}<h1>Donate space in return</h1>
 <p class="lead">At your level you back up 1&nbsp;GB for every {per}&nbsp;GB you donate. Donated space holds other people's encrypted pieces; nobody here can read them.</p>
 <form class="formcard" method="post" action="/setup/donate">{c}{numbers}{short}
-<div data-donate data-max="{max}" data-free="{free_gb}" data-folders="{folders_gb}" data-give="{give}">
+<div data-donate data-max="{max}" data-free="{free_gb}" data-folders="{folders}" data-give="{give}">
 <div class="field" style="margin-top:var(--s4)"><label>Donate <input class="short" type="number" name="gb" min="0" max="{max}" step="1" value="{start}" data-gb> GB</label> <span class="hint">on this computer's disk, {free_txt} free</span></div>
 <input class="range" type="range" min="0" max="{max}" step="1" value="{start}" aria-label="Donate, in GB" data-gb>
 <div class="ends"><span>0&nbsp;GB</span><span>{max_txt}, keeping {keep_txt} free for you</span></div>
@@ -2966,7 +2977,6 @@ pub async fn setup_donate(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
         max = plan.max,
         start = plan.start,
         free_gb = free / 1_000_000_000,
-        folders_gb = folders as f64 / 1e9,
         free_txt = size_text(free),
         max_txt = gbt(plan.max),
         keep_txt = gbt(keep_gb),
@@ -2979,8 +2989,8 @@ pub async fn setup_donate(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
 const DONATE_JS: &str = r#"<script>
 (() => {
   const box = document.querySelector('[data-donate]');
-  const max = +box.dataset.max, free = +box.dataset.free, folders = +box.dataset.folders, give = +box.dataset.give;
-  const fmt = n => (n < 100 ? n.toFixed(1).replace(/\.0$/, '') : Math.round(n)) + ' GB';
+  const max = +box.dataset.max, free = +box.dataset.free, folders = +box.dataset.folders / 1e9, give = +box.dataset.give;
+  const fmt = n => n < 1 ? Math.max(n > 0 ? 1 : 0, Math.round(n * 1000)) + ' MB' : (n < 100 ? n.toFixed(1).replace(/\.0$/, '') : Math.round(n)) + ' GB';
   const update = v => {
     const gb = Math.max(0, Math.min(max, Math.round(+v || 0)));
     box.querySelectorAll('[data-gb]').forEach(i => { if (i !== document.activeElement || i.type === 'range') if (+i.value !== gb) i.value = gb; });
