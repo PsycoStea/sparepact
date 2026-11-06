@@ -267,7 +267,7 @@ async fn the_log_page_shows_the_end_of_agent_log() {
 /// the form, the answers it sends back, "for all", and cancelling.
 #[tokio::test]
 async fn restore_conflicts_are_asked_on_the_task_page() {
-    use sparepact_agent::app::{Asking, Job};
+    use sparepact_agent::app::{Asking, Job, RestoreJob};
     use sparepact_backup::{Conflict, Keep};
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("state");
@@ -288,22 +288,25 @@ async fn restore_conflicts_are_asked_on_the_task_page() {
     let conflicts = vec![c("docs/a.txt", false), c("docs/file.txt", true), c("docs/b.txt", false)];
     let ask = |ctx: &sparepact_agent::app::Ctx| {
         let (tx, rx) = std::sync::mpsc::channel();
-        *ctx.job.lock().unwrap() = Some(Job { title: "Restore everything to /r".into(), started: 1, ..Default::default() });
+        let restore = RestoreJob { id: "s1".into(), target: "/r".into(), source: "/home/me/docs".into(), created: 1, ..Default::default() };
+        *ctx.job.lock().unwrap() = Some(Job { title: "Restore docs".into(), started: 1, restore: Some(restore), ..Default::default() });
         *ctx.asking.lock().unwrap() = Some(Asking { dest: "/r".into(), conflicts: conflicts.clone(), reply: tx });
         rx
     };
 
     let rx = ask(&ctx);
-    let page = r_body(&app, &cookie, "/job").await;
-    assert!(page.contains("Waiting for your choices") && !page.contains("http-equiv=\"refresh\""), "{page}");
-    assert!(page.contains("3 files of the backup have a name another file already has in /r."), "{page}");
-    assert!(page.contains("2.1 MB, modified 2025-10-09 08:53 UTC (newer)") && page.contains("already there: 900 bytes, modified 2023-11-14 22:13 UTC"), "{page}");
+    // The task page hands a restore to its own page.
+    assert_eq!(req(&app, "GET", "/job", HOST, Some(&cookie), &[]).await.location.as_deref(), Some("/restore/task"));
+    let page = r_body(&app, &cookie, "/restore/task").await;
+    assert!(page.contains("3 files need a choice") && page.contains(r#"In <span class="donepath">/r</span>. Nothing has been written yet"#) && !page.contains("http-equiv=\"refresh\""), "{page}");
+    assert!(page.contains("like “a (2).txt”"), "{page}");
+    assert!(page.contains("<b>From the backup</b>2.1 MB, changed") && page.contains(r#"<span class="newer">newer</span>"#) && page.contains("<b>Already there</b>900 bytes, changed"), "{page}");
     assert!(page.contains("both in the backup, one name on this disk"), "{page}");
     assert_eq!(page.matches(r#"value="b" checked"#).count(), 3, "keep both is ticked: {page}");
-    assert!(page.contains("Replace them all with the backup's"), "{page}");
+    assert!(page.contains("The backup's for all"), "{page}");
     let csrf = csrf_of(&page);
     let r = req(&app, "POST", "/job/choose", HOST, Some(&cookie), &[("csrf", &csrf), ("k0", "t"), ("k1", "o")]).await;
-    assert_eq!(r.location.as_deref(), Some("/job"));
+    assert_eq!(r.location.as_deref(), Some("/restore/task"));
     assert_eq!(rx.recv().unwrap(), Some(vec![Keep::This, Keep::Other, Keep::Both]));
     assert!(ctx.asking.lock().unwrap().is_none());
 
@@ -317,6 +320,50 @@ async fn restore_conflicts_are_asked_on_the_task_page() {
     assert!(req(&app, "POST", "/job/choose", HOST, Some(&cookie), &[("csrf", "x"), ("cancel", "1")]).await.body.contains("out of date"));
     req(&app, "POST", "/job/choose", HOST, Some(&cookie), &[("csrf", &csrf), ("cancel", "1")]).await;
     assert_eq!(rx.recv().unwrap(), None);
+}
+
+/// The restore task's page in each state: running (refreshes), done, cancelled
+/// at the choices, stopped at the download limit, failed, with problems.
+#[tokio::test]
+async fn the_restore_task_page_says_how_it_went() {
+    use sparepact_agent::app::{Job, RestoreJob};
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("state");
+    set_up(&dir, false);
+    let (ctl, _rx) = ServiceCtl::channel();
+    let (app, secret, ctx) = sparepact_agent::app::test_router_ctx(dir.clone(), ctl, PORT).unwrap();
+    let cookie = login(&app, &secret).await;
+    // No restore yet: the list.
+    assert_eq!(req(&app, "GET", "/restore/task", HOST, Some(&cookie), &[]).await.location.as_deref(), Some("/restore"));
+    let base = RestoreJob { id: "s1".into(), item: "2025/Cape Point".into(), target: "/r".into(), source: "/home/me/Photos".into(), created: 1, ..Default::default() };
+    let set = |finished: Option<i64>, ok: Option<bool>, r: RestoreJob, lines: Vec<String>| {
+        *ctx.job.lock().unwrap() = Some(Job { title: "Restore Cape Point".into(), started: 1_000, finished, ok, lines, restore: Some(r) });
+    };
+    let page = || r_body(&app, &cookie, "/restore/task");
+
+    set(None, None, base.clone(), vec![]);
+    let p = page().await;
+    assert!(p.contains("<h1>Restoring Cape Point</h1>") && p.contains("Photos/2025/Cape Point from") && p.contains("http-equiv=\"refresh\""), "{p}");
+    assert!(p.contains(r#"<p class="meta donepath">/r/2025/Cape Point</p>"#), "where it lands: {p}");
+
+    set(Some(1_192), Some(true), RestoreJob { files: 463, bytes: 1_200_000_000, ..base.clone() }, vec!["restored 463 files".into()]);
+    let p = page().await;
+    assert!(p.contains("<h1>Restored Cape Point</h1>") && p.contains(">463</b><span>files</span>") && p.contains("3\u{a0}min 12\u{a0}s") && p.contains("Restore something else"), "{p}");
+    assert!(!p.contains("http-equiv=\"refresh\"") && p.contains(r#"<details class="more"><summary>Details"#), "{p}");
+
+    set(Some(1_010), Some(true), RestoreJob { cancelled: true, ..base.clone() }, vec!["Cancelled before anything was written: nothing was restored.".into()]);
+    assert!(page().await.contains("<h1>Restore cancelled</h1>"));
+
+    set(Some(1_100), Some(false), RestoreJob { over_cap: true, files: 312, bytes: 840_000_000, ..base.clone() }, vec!["FAILED: download cap reached".into()]);
+    let p = page().await;
+    assert!(p.contains("<h1>Restore stopped</h1>") && p.contains("Stopped at the download limit") && p.contains("restored before it stopped") && p.contains(r#"action="/restore/task/again""#), "{p}");
+
+    set(Some(1_100), Some(false), base.clone(), vec!["FAILED: no donor answered".into()]);
+    let p = page().await;
+    assert!(p.contains("<h1>Restore couldn&#39;t finish</h1>") && p.contains(r#"<details class="more" open>"#) && p.contains("FAILED: no donor answered"), "{p}");
+
+    set(Some(1_100), Some(false), RestoreJob { files: 10, bytes: 5_000_000, ..base.clone() }, vec!["a.jpg: content doesn't match backup".into()]);
+    assert!(page().await.contains("<h1>Restored Cape Point, with problems</h1>"));
 }
 
 /// A set-up donate-only device (no master key) whose coordinator can't be reached.

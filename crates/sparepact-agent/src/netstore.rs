@@ -1292,6 +1292,11 @@ impl std::fmt::Display for OverCap {
 
 impl std::error::Error for OverCap {}
 
+/// Whether `e` is the coordinator refusing a fetch over the download cap.
+pub fn over_cap(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.is::<OverCap>())
+}
+
 /// Lab knob `SPAREPACT_LAB_FETCH=whole`: restores fetch whole pieces, as
 /// before ranged reads, to compare.
 fn ranged_fetch() -> bool {

@@ -16,10 +16,10 @@ use axum::{
     response::Response,
 };
 use serde::{Deserialize, de::DeserializeOwned};
-use sparepact_backup::{Conflict, Keep, Kind, Node, SnapshotHeader, TreeReader, restore::utc, restore_choosing, scan};
+use sparepact_backup::{Conflict, Entry, Keep, Kind, Node, SnapshotHeader, TreeReader, restore_choosing, scan};
 use sparepact_protocol::{AccountStatus, DeviceList, LeaveStatus, LinkCode, PendingChange, RecoveryCodeSet, SetRecoveryCode, Standing, change};
 
-use super::{Asking, Ctx, Job, Me, esc, html, level_name, see_other, shell, shell_bare, star_row};
+use super::{Asking, Ctx, Job, Me, RestoreJob, esc, html, level_name, see_other, shell, shell_bare, star_row};
 use crate::{
     account_actions,
     autobackup,
@@ -157,6 +157,8 @@ fn mark(kind: &str) -> String {
         "ok" => r#"<path d="m12.5 20.5 5 5 10-11" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>"#,
         "bad" => r#"<path d="M20 11v11M20 28v.5" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/>"#,
         "live" => r#"<path d="M20 27V13m-6 6 6-6 6 6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>"#,
+        "down" => r#"<path d="M20 13v14m-6-6 6 6 6-6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>"#,
+        "warn" => r#"<path d="M20 11v11M20 28v.5" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/>"#,
         _ => r#"<path d="M20 13v14M13 20h14" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>"#,
     };
     format!(
@@ -820,13 +822,13 @@ pub struct CsrfOnly {
 }
 
 /// Starts a job unless one is running.
-fn start_job(ctx: &Ctx, title: &str, fut: impl std::future::Future<Output = (bool, Vec<String>)> + Send + 'static) -> bool {
+fn start_job(ctx: &Ctx, title: &str, restore: Option<RestoreJob>, fut: impl std::future::Future<Output = (bool, Vec<String>)> + Send + 'static) -> bool {
     {
         let mut job = ctx.job.lock().unwrap();
         if job.as_ref().is_some_and(|j| j.finished.is_none()) {
             return false;
         }
-        *job = Some(Job { title: title.into(), started: now(), ..Default::default() });
+        *job = Some(Job { title: title.into(), started: now(), restore, ..Default::default() });
     }
     let ctx = ctx.clone();
     tokio::spawn(async move {
@@ -848,7 +850,7 @@ pub async fn backup_now(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<CsrfOn
     let Some(state) = load(&ctx) else { return see_other("/setup") };
     let folders = state.config.folders.clone();
     let job = ctx.clone();
-    let started = start_job(&ctx, "Back up now", async move {
+    let started = start_job(&ctx, "Back up now", None, async move {
         let mut ok = true;
         let mut lines = Vec::new();
         // Shown while the task runs; the results replace it.
@@ -888,6 +890,9 @@ pub async fn job(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
     let Some(state) = load(&ctx) else { return see_other("/setup") };
     let t = now();
     let j = ctx.job.lock().unwrap().clone();
+    if j.as_ref().is_some_and(|j| j.restore.is_some()) {
+        return see_other("/restore/task");
+    }
     let mut h = String::new();
     match j {
         None => {
@@ -927,77 +932,66 @@ pub async fn job(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
 const CONFLICT_ROWS: usize = 200;
 
 /// The restore's conflicts with a choice for each (restore-every-os.md,
-/// decision 2). "Keep both" is ticked: nothing is replaced unless chosen.
+/// decision 2), as rows of the backup's file against the other with a
+/// segmented choice. "Keep both" is ticked: nothing is replaced unless chosen.
 fn conflicts_form(me: &Me, a: &Asking) -> String {
-    let n = a.conflicts.len();
-    let mut h = format!(
-        r#"<form method="post" action="/job/choose">{}<p><b>{n} file{} of the backup {} a name another file already has in {}.</b> Nothing has been written yet. Choose what to keep: nothing is replaced unless you choose so.</p>
-<div class="tablewrap"><table><tr><th>File</th><th>From the backup</th><th>The other</th><th>Keep</th></tr>"#,
-        csrf_input(me),
-        if n == 1 { "" } else { "s" },
-        if n == 1 { "has" } else { "have" },
-        esc(&a.dest.display().to_string())
-    );
-    let side = |size_b: u64, t: Option<i64>, other: Option<i64>| {
-        let newer = if t.zip(other).is_some_and(|(t, o)| t > o) { " (newer)" } else { "" };
+    let side = |title: &str, size_b: u64, t: Option<i64>, other: Option<i64>| {
+        let newer = if t.zip(other).is_some_and(|(t, o)| t > o) { r#" <span class="newer">newer</span>"# } else { "" };
         // Finer than `size`: two files being compared can be close.
-        format!("{}, {}{newer}", sparepact_backup::ask::size(size_b), t.map_or("modified at an unknown time".into(), |t| format!("modified {}", utc(t))))
+        let changed = t.map_or("changed at an unknown time".into(), |t| format!("changed {}", local_when(t)));
+        format!("<div><b>{}</b>{}, {changed}{newer}</div>", esc(title), esc(&sparepact_backup::ask::size(size_b)))
     };
+    let mut h = format!(r#"<form method="post" action="/job/choose">{}<div class="card clashes">"#, csrf_input(me));
     for (i, c) in a.conflicts.iter().enumerate().take(CONFLICT_ROWS) {
-        let (this, other) = (side(c.size, Some(c.modified), c.other_modified), side(c.other_size, c.other_modified, Some(c.modified)));
-        let both = esc(&format!("{:?}", c.both_name));
-        let radio = |v: &str, label: String| {
-            format!(r#"<label><input type="radio" name="k{i}" value="{v}"{}> {label}</label><br>"#, if v == "b" { " checked" } else { "" })
+        let radio = |v: &str, label: &str| {
+            format!(r#"<label><input type="radio" name="k{i}" value="{v}"{}>{}</label>"#, if v == "b" { " checked" } else { "" }, esc(label))
         };
-        if c.in_backup {
+        let (title, this, other, choices) = if c.in_backup {
             let (p, o) = c.labels();
-            let (p, o) = (esc(&p), esc(&o));
-            write!(
-                h,
-                r#"<tr><td>{p}<br><span class="muted">and {o}: both in the backup, one name on this disk</span></td><td>{this}</td><td>{o}: {other}</td><td>{}{}{}</td></tr>"#,
-                radio("t", p.clone()),
-                radio("o", o.clone()),
-                radio("b", format!("both ({p} as {both})")),
-            )
-            .unwrap();
+            let choices = [radio("b", "Keep both"), radio("t", &p), radio("o", &o)].concat();
+            (format!("{} <span class=\"muted\">and {}: both in the backup, one name on this disk</span>", esc(&p), esc(&o)), side(&p, c.size, Some(c.modified), c.other_modified), side(&o, c.other_size, c.other_modified, Some(c.modified)), choices)
         } else {
-            write!(
-                h,
-                r#"<tr><td>{p}</td><td>{this}</td><td>already there: {other}</td><td>{}{}{}</td></tr>"#,
-                radio("t", "the backup's (replaces the one there)".into()),
-                radio("o", "the one there".into()),
-                radio("b", format!("both (the backup's as {both})")),
-                p = esc(&c.path),
-            )
-            .unwrap();
-        }
+            let choices = [radio("b", "Keep both"), radio("t", "The backup's"), radio("o", "The one there")].concat();
+            (esc(&c.path), side("From the backup", c.size, Some(c.modified), c.other_modified), side("Already there", c.other_size, c.other_modified, Some(c.modified)), choices)
+        };
+        write!(
+            h,
+            r#"<div class="clash"><div class="item-title">{title}</div><div class="vs">{this}{other}</div><div class="seg" role="radiogroup" aria-label="Keep for {}">{choices}</div></div>"#,
+            esc(&c.path)
+        )
+        .unwrap();
     }
-    h.push_str("</table></div>");
+    let n = a.conflicts.len();
     if n > CONFLICT_ROWS {
         write!(
             h,
-            r#"<p>The other {}: <select name="rest"><option value="b">keep both</option><option value="t">the backup's</option><option value="o">the ones there</option></select></p>"#,
-            n - CONFLICT_ROWS
+            r#"<div class="clash"><label>The other {}: <select name="rest"><option value="b">keep both</option><option value="t">the backup's</option><option value="o">the ones there</option></select></label></div>"#,
+            count((n - CONFLICT_ROWS) as u64)
         )
         .unwrap();
     }
     // The first button is the one Enter presses.
-    h.push_str(r#"<div class="field"><button>Restore with these choices</button><button class="plain" name="cancel" value="1">Cancel the restore</button></div>"#);
+    h.push_str(r#"</div><div class="formacts"><button>Restore with these choices</button><button class="plain" name="cancel" value="1">Cancel the restore</button></div>"#);
     if a.conflicts.iter().filter(|c| !c.in_backup).count() > 1 {
         h.push_str(
-            r#"<p class="meta">Or the same for every file already there:</p><div class="field"><button class="plain" name="all" value="t">Replace them all with the backup's</button><button class="plain" name="all" value="o">Keep all the ones there</button><button class="plain" name="all" value="b">Keep both for all</button></div>"#,
+            r#"<p class="hint" style="margin-top:var(--s4)">Or the same for every file already there:</p><div class="row"><button class="plain" name="all" value="b">Keep both for all</button><button class="plain" name="all" value="t">The backup's for all</button><button class="plain" name="all" value="o">The ones there for all</button></div>"#,
         );
     }
     h.push_str("</form>");
     h
 }
 
+/// Where a task's page is: a restore has its own.
+fn task_page(ctx: &Ctx) -> &'static str {
+    if ctx.job.lock().unwrap().as_ref().is_some_and(|j| j.restore.is_some()) { "/restore/task" } else { "/job" }
+}
+
 pub async fn job_choose(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<HashMap<String, String>>) -> Response {
     checked!(ctx, me, f.get("csrf").cloned().unwrap_or_default());
-    let Some(a) = ctx.asking.lock().unwrap().take() else { return see_other("/job") };
+    let Some(a) = ctx.asking.lock().unwrap().take() else { return see_other(task_page(&ctx)) };
     if f.contains_key("cancel") {
         let _ = a.reply.send(None);
-        return see_other("/job");
+        return see_other(task_page(&ctx));
     }
     let pick = |v: Option<&String>| match v.map(String::as_str) {
         Some("t") => Keep::This,
@@ -1016,7 +1010,7 @@ pub async fn job_choose(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<HashMa
         })
         .collect();
     let _ = a.reply.send(Some(keep));
-    see_other("/job")
+    see_other(task_page(&ctx))
 }
 
 /// Puts a restore's conflicts on the task page and waits for the answers.
@@ -1265,6 +1259,222 @@ async fn with_repo<T: Send + 'static>(
     tokio::task::spawn_blocking(move || f(&repo, &key)).await?
 }
 
+/// A backup as the restore pages list it: its snapshot ID and header.
+type Backup = (String, SnapshotHeader);
+
+/// Rows a folder listing shows; the filter narrows down the rest.
+const ROWS_CAP: usize = 500;
+
+const FOLDER: &str = r#"<path d="M3 6.5h6l2 2h10V19H3z"/>"#;
+const FILE: &str = r#"<path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4"/>"#;
+const UP: &str = r#"<path d="M12 19V5m-6 6 6-6 6 6"/>"#;
+
+/// Every backup's header; one that can't be read is left out.
+fn all_backups(repo: &sparepact_backup::Repo<crate::netstore::NetworkStore, crate::netstore::CoordIndex>, key: &sparepact_core::MasterKey) -> Result<Vec<Backup>> {
+    let mut out = Vec::new();
+    for r in repo.snapshots()? {
+        if let Ok(hd) = repo.load_header(key, &r) {
+            out.push((r.id.clone(), hd));
+        }
+    }
+    Ok(out)
+}
+
+/// The account's device names by ID, fetched at most every 10 minutes;
+/// `None` when the coordinator can't be reached.
+async fn device_names(ctx: &Ctx, state: &State) -> Option<HashMap<String, String>> {
+    let t = now();
+    if let Some((at, names)) = ctx.device_names.lock().unwrap().as_ref()
+        && t - at < 600
+    {
+        return Some(names.clone());
+    }
+    let list = tokio::time::timeout(Duration::from_secs(3), coord_get::<DeviceList>(state, "/v0/devices")).await.ok()?.ok()?;
+    let names: HashMap<_, _> = list.devices.into_iter().map(|d| (d.device_id, d.name)).collect();
+    *ctx.device_names.lock().unwrap() = Some((t, names.clone()));
+    Some(names)
+}
+
+/// The computer a backup came from, as the restore pages name it: its sort
+/// rank (this one, the others, removed ones, unrecorded), name and a note.
+/// Backups made before agents noted the device have none; a recovery
+/// usually removes the devices that made the rest.
+fn device_label(device: Option<&str>, this: &str, this_name: &str, names: Option<&HashMap<String, String>>) -> (u8, String, String) {
+    let short = |id: &str| id.get(..8).unwrap_or(id).to_string();
+    match device {
+        Some(d) if d == this => (0, this_name.to_string(), "this computer".into()),
+        Some(d) => match names.map(|n| n.get(d)) {
+            Some(Some(name)) => (1, name.clone(), String::new()),
+            Some(None) => (2, "A removed device".into(), format!("device {}, no longer on this account", short(d))),
+            None => (2, format!("Device {}", short(d)), String::new()),
+        },
+        None => (3, "Earlier backups".into(), "made before Sparepact noted which computer made them".into()),
+    }
+}
+
+/// One computer's backed-up folders, for the restore list.
+struct DeviceGroup {
+    name: String,
+    sub: String,
+    folders: Vec<FolderRow>,
+}
+
+/// A backed-up folder: the version that opens and how many there are.
+struct FolderRow {
+    id: String,
+    hd: SnapshotHeader,
+    versions: usize,
+}
+
+/// A folder's versions, newest first. Two computers backing up the same
+/// path share one folder history, so the device is part of the match.
+fn versions<'a>(list: &'a [Backup], source: &str, device: Option<&str>) -> Vec<&'a Backup> {
+    let mut v: Vec<_> = list.iter().filter(|(_, h)| h.source == source && h.device.as_deref() == device).collect();
+    v.sort_by(|a, b| b.1.created.cmp(&a.1.created));
+    v
+}
+
+/// The backups grouped by computer, each folder once: it opens at its latest
+/// finished version (the latest checkpoint when none has finished).
+fn device_groups(list: &[Backup], this: &str, this_name: &str, names: Option<&HashMap<String, String>>) -> Vec<DeviceGroup> {
+    let mut groups: Vec<(u8, Option<String>, DeviceGroup)> = Vec::new();
+    for (_, hd) in list {
+        let i = match groups.iter().position(|g| g.1 == hd.device) {
+            Some(i) => i,
+            None => {
+                let (rank, name, sub) = device_label(hd.device.as_deref(), this, this_name, names);
+                groups.push((rank, hd.device.clone(), DeviceGroup { name, sub, folders: Vec::new() }));
+                groups.len() - 1
+            }
+        };
+        let g = &mut groups[i].2;
+        if g.folders.iter().any(|f| f.hd.source == hd.source) {
+            continue;
+        }
+        let vs = versions(list, &hd.source, hd.device.as_deref());
+        let open = vs.iter().find(|b| !b.1.partial).unwrap_or(&vs[0]);
+        g.folders.push(FolderRow { id: open.0.clone(), hd: open.1.clone(), versions: vs.len() });
+    }
+    groups.sort_by(|a, b| (a.0, &a.2.name).cmp(&(b.0, &b.2.name)));
+    groups
+        .into_iter()
+        .map(|(_, _, mut g)| {
+            g.folders.sort_by(|a, b| source_name(&a.hd.source).to_lowercase().cmp(&source_name(&b.hd.source).to_lowercase()).then(a.hd.source.cmp(&b.hd.source)));
+            g
+        })
+        .collect()
+}
+
+/// A backed-up folder's last name, whichever system's path it is.
+fn source_name(source: &str) -> String {
+    let s = source.strip_prefix(r"\\?\").unwrap_or(source);
+    s.rsplit(['/', '\\']).find(|p| !p.is_empty()).unwrap_or(s).to_string()
+}
+
+/// An item's last name.
+fn last_name(item: &str) -> &str {
+    item.rsplit('/').next().unwrap_or(item)
+}
+
+/// What a folder listing shows: folders first, then files, those whose name
+/// contains `filter` (any case), at most `cap`; and how many match.
+fn listing<'a>(entries: &'a [Entry], filter: &str, cap: usize) -> (Vec<&'a Entry>, usize) {
+    let f = filter.trim().to_lowercase();
+    let mut m: Vec<&Entry> = entries.iter().filter(|e| f.is_empty() || e.name.to_lowercase().contains(&f)).collect();
+    // Stable: the backup's own order within each.
+    m.sort_by_key(|e| e.kind != Kind::Dir);
+    let n = m.len();
+    m.truncate(cap);
+    (m, n)
+}
+
+/// Where an item lands: a restore keeps its path inside the backup.
+fn landing(target: &Path, item: &str) -> PathBuf {
+    item.split('/').filter(|p| !p.is_empty()).fold(target.to_path_buf(), |p, part| p.join(part))
+}
+
+/// "A new folder": under "Sparepact restores" in the home folder, named
+/// after the backed-up folder and the backup's time, and numbered when that
+/// one already has files (the same backup restored again), so nothing that
+/// is there is touched.
+fn new_folder(home: &Path, hd: &SnapshotHeader) -> PathBuf {
+    let base: String = source_name(&hd.source).chars().map(|c| if r#"<>:"/\|?*"#.contains(c) || c.is_control() { '_' } else { c }).collect();
+    let name = format!("{base} {}", when(hd.created).replace(':', ""));
+    let dir = home.join("Sparepact restores");
+    let taken = |p: &Path| p.is_file() || std::fs::read_dir(p).is_ok_and(|mut d| d.next().is_some());
+    let mut p = dir.join(&name);
+    let mut n = 2;
+    while taken(&p) {
+        p = dir.join(format!("{name} ({n})"));
+        n += 1;
+    }
+    p
+}
+
+/// "Back where it was": the backed-up folder itself, when it's on this
+/// computer: a backup this device made (or one from before devices were
+/// noted) whose folder is here. Another computer's folder of the same path
+/// isn't where it was.
+fn back_target(hd: &SnapshotHeader, this: &str) -> Option<PathBuf> {
+    let src = PathBuf::from(&hd.source);
+    (hd.device.as_deref().is_none_or(|d| d == this) && src.is_dir()).then_some(src)
+}
+
+/// What a restore takes.
+enum Picked {
+    All,
+    Dir,
+    File(u64),
+    Link(String),
+}
+
+impl Picked {
+    fn text(&self, hd: &SnapshotHeader) -> String {
+        match self {
+            Picked::All => format!("{} {}, {}", count(hd.files), if hd.files == 1 { "file" } else { "files" }, size_text(hd.bytes)),
+            Picked::Dir => "A folder".into(),
+            Picked::File(b) => format!("A file, {}", size_text(*b)),
+            Picked::Link(t) => format!("A link to {t}"),
+        }
+    }
+
+    /// Its size against the download cap: a folder's isn't stored.
+    fn estimate(&self, hd: &SnapshotHeader) -> Option<u64> {
+        match self {
+            Picked::All => Some(hd.bytes),
+            Picked::File(b) => Some(*b),
+            _ => None,
+        }
+    }
+}
+
+/// A restore browse page's address.
+fn browse_url(id: &str, path: &str, sel: Option<&str>, filter: &str, step: &str) -> String {
+    let mut u = format!("/restore/{}?path={}", urlenc(id), urlenc(path));
+    if let Some(s) = sel {
+        write!(u, "&sel={}", urlenc(s)).unwrap();
+    }
+    if !filter.is_empty() {
+        write!(u, "&q={}", urlenc(filter)).unwrap();
+    }
+    if !step.is_empty() {
+        write!(u, "&step={step}").unwrap();
+    }
+    u
+}
+
+/// The download allowance, for the restore pages' panel.
+fn downloads_card(me: &Me) -> String {
+    match me.standing.as_ref().filter(|st| st.download_cap_bytes > 0) {
+        Some(st) => format!(
+            r#"<div class="card"><p class="meta">Downloads: <span class="num">{}</span> of <span class="num">{}</span> used in the last 30 days. Restores count toward it.</p></div>"#,
+            size_text(st.downloaded_bytes),
+            size_text(st.download_cap_bytes)
+        ),
+        None => String::new(),
+    }
+}
+
 pub async fn restore_list(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
     let Some(state) = load(&ctx) else { return see_other("/setup") };
     let mut h = head("Restore", "");
@@ -1272,53 +1482,41 @@ pub async fn restore_list(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
         h.push_str(&note("This device only donates space; it holds no key to restore with."));
         return page(&me, &state, "Restore", "/restore", &h);
     }
-    let list = with_repo(&ctx, &state, |repo, key| {
-        let mut out = Vec::new();
-        for r in repo.snapshots()? {
-            if let Ok(hd) = repo.load_header(key, &r) {
-                out.push((r.id.clone(), hd));
-            }
-        }
-        Ok(out)
-    })
-    .await;
-    match list {
-        Err(e) => h.push_str(&attention("warn", "Can't list backups right now", &esc(&capital(&crate::coord::plain(&e))), "")),
-        Ok(list) if list.is_empty() => h.push_str(&note("No backups yet. They show here after a folder's first backup.")),
-        Ok(mut list) => {
-            list.sort_by(|a, b| a.1.source.cmp(&b.1.source).then(b.1.created.cmp(&a.1.created)));
-            let mut current = String::new();
-            for (id, hd) in &list {
-                if hd.source != current {
-                    if !current.is_empty() {
-                        h.push_str("</div></section>");
-                    }
-                    current = hd.source.clone();
-                    write!(h, r#"<section class="sec"><h2 title="{0}">{1}</h2><div class="group">"#, esc(&current), esc(&folder_name(Path::new(&current)))).unwrap();
+    let this = state.config.device_id.clone();
+    let mut left = String::new();
+    match with_repo(&ctx, &state, all_backups).await {
+        Err(e) => left.push_str(&attention("warn", "Can't list backups right now", &esc(&capital(&crate::coord::plain(&e))), "")),
+        Ok(list) if list.is_empty() => left.push_str(&note("No backups yet. They show here after a folder's first backup.")),
+        Ok(list) => {
+            let others = list.iter().any(|b| b.1.device.as_deref().is_some_and(|d| d != this));
+            let names = if others { device_names(&ctx, &state).await } else { None };
+            for g in device_groups(&list, &this, &state.config.name, names.as_ref()) {
+                let sub = if g.sub.is_empty() { String::new() } else { format!(r#" <span class="muted" style="font-weight:400">· {}</span>"#, esc(&g.sub)) };
+                write!(left, r#"<section class="sec"><h2>{}{sub}</h2><div class="group">"#, esc(&g.name)).unwrap();
+                for f in &g.folders {
+                    let versions = if f.versions > 1 { format!(" · {} versions", f.versions) } else { String::new() };
+                    let partial = if f.hd.partial { r#" · <span class="warn">unfinished</span>"# } else { "" };
+                    write!(
+                        left,
+                        r#"<a class="item" href="/restore/{}">{}<div class="item-main"><div class="item-title">{}</div><div class="item-sub">Latest backup {}{versions}{partial}</div><div class="item-sub path">{}</div></div><div class="item-val num">{}</div></a>"#,
+                        urlenc(&f.id),
+                        super::svg(FOLDER),
+                        esc(&source_name(&f.hd.source)),
+                        local_when(f.hd.created),
+                        esc(&shown_path(Path::new(&f.hd.source))),
+                        size_text(f.hd.bytes)
+                    )
+                    .unwrap();
                 }
-                let partial = if hd.partial { r#" · <span class="warn">partial: an unfinished backup</span>"# } else { "" };
-                write!(
-                    h,
-                    r#"<div class="item"><div class="item-main"><div class="item-title">{}</div><div class="item-sub">{} · {}{partial}</div></div><div class="item-val">{}</div></div>"#,
-                    local_when(hd.created),
-                    files_text(hd.files),
-                    size_text(hd.bytes),
-                    link_button(&format!("/restore/{}", esc(id)), "Browse")
-                )
-                .unwrap();
+                left.push_str("</div></section>");
             }
-            h.push_str("</div></section>");
         }
     }
-    if let Some(st) = me.standing.as_ref().filter(|st| st.download_cap_bytes > 0) {
-        write!(
-            h,
-            r#"<section class="sec"><h2>Downloads</h2><div class="group"><div class="item"><div class="item-main"><div class="item-title">Last 30 days</div><div class="item-sub">Restores count toward a limit of 1.5 times what you store (at least 5 GB)</div></div><div class="item-val num">{} <span class="muted">of {}</span></div></div></div></section>"#,
-            size_text(st.downloaded_bytes),
-            size_text(st.download_cap_bytes)
-        )
-        .unwrap();
-    }
+    let panel = format!(
+        r#"<div class="card"><p class="card-t">Nothing chosen yet</p><p class="meta">Pick a folder. You'll choose one file, one folder or everything in it, then where it goes.</p></div>{}"#,
+        downloads_card(&me)
+    );
+    write!(h, r#"<div class="withpanel"><div>{left}</div><div class="panel">{panel}</div></div>"#).unwrap();
     page(&me, &state, "Restore", "/restore", &h)
 }
 
@@ -1340,8 +1538,18 @@ fn local_when(t: i64) -> String {
 pub struct BrowseSnap {
     #[serde(default)]
     path: String,
+    /// The chosen item; absent: the folder being looked at, "" everything.
+    sel: Option<String>,
+    /// The filter.
     #[serde(default)]
-    item: String,
+    q: String,
+    /// Another version from the Version menu.
+    #[serde(default)]
+    v: String,
+    /// "dest": choosing where the item goes.
+    #[serde(default)]
+    step: String,
+    /// A folder chosen with Browse… for "Somewhere else".
     #[serde(default)]
     pick: String,
 }
@@ -1357,87 +1565,214 @@ fn node_at(reader: &mut TreeReader, h: &SnapshotHeader, path: &str) -> Result<No
     Ok(node)
 }
 
-fn default_dest(h: &SnapshotHeader) -> PathBuf {
-    let base = Path::new(&h.source).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "backup".into());
-    dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("Sparepact restores")
-        .join(format!("{base} {}", when(h.created).replace(':', "")))
-}
-
 pub async fn restore_browse(AxState(ctx): AxState<Ctx>, me: Me, UrlPath(id): UrlPath<String>, Query(q): Query<BrowseSnap>) -> Response {
     let Some(state) = load(&ctx) else { return see_other("/setup") };
-    let path = q.path.trim_matches('/').to_string();
-    let p2 = path.clone();
-    let id2 = id.clone();
+    // The Version menu: the same place in another version.
+    if !q.v.is_empty() && q.v != id {
+        return see_other(&browse_url(&q.v, &q.path, None, "", ""));
+    }
+    let want = q.path.trim_matches('/').to_string();
+    let (id2, want2) = (id.clone(), want.clone());
     let r = with_repo(&ctx, &state, move |repo, key| {
+        let list = all_backups(repo, key)?;
         let hd = repo.load_header(key, &repo.find(&id2)?)?;
-        let node = node_at(&mut TreeReader::new(repo.store(), key), &hd, &p2)?;
-        Ok((hd, node))
+        let mut reader = TreeReader::new(repo.store(), key);
+        // A folder this version doesn't have: its top instead.
+        let (path, node) = match node_at(&mut reader, &hd, &want2) {
+            Ok(n) => (want2, n),
+            Err(_) if !want2.is_empty() => (String::new(), node_at(&mut reader, &hd, "")?),
+            Err(e) => return Err(e),
+        };
+        Ok((list, hd, path, node))
     })
     .await;
-    let (hd, node) = match r {
+    let (list, hd, path, node) = match r {
         Ok(x) => x,
         Err(e) => {
             let h = format!("{}{}", head("Restore", &link_button("/restore", "All backups")), attention("warn", "Can't open that backup", &esc(&capital(&crate::coord::plain(&e))), ""));
             return page(&me, &state, "Restore", "/restore", &h);
         }
     };
-    let item = if q.item.is_empty() { path.clone() } else { q.item.trim_matches('/').to_string() };
-    let shown = if item.is_empty() { "everything".to_string() } else { item.clone() };
-    let dest = if q.pick.is_empty() { default_dest(&hd).display().to_string() } else { q.pick.clone() };
-    let here = format!("/restore/{}?path={}&item={}", urlenc(&id), urlenc(&path), urlenc(&item));
+    let this = state.config.device_id.clone();
+    let names = match hd.device.as_deref() {
+        Some(d) if d != this => device_names(&ctx, &state).await,
+        _ => None,
+    };
+    let (_, device, _) = device_label(hd.device.as_deref(), &this, &state.config.name, names.as_ref());
+    let child = |name: &str| if path.is_empty() { name.to_string() } else { format!("{path}/{name}") };
+
+    // What's chosen: the folder being looked at, unless a row was.
+    let sel = q.sel.as_deref().map_or(path.as_str(), |s| s.trim_matches('/')).to_string();
+    let (item, picked) = if sel.is_empty() {
+        (String::new(), Picked::All)
+    } else if sel == path {
+        (sel, Picked::Dir)
+    } else {
+        match node.entries.iter().find(|e| child(&e.name) == sel) {
+            Some(e) => {
+                let p = match (e.kind, &e.link) {
+                    (Kind::Dir, _) => Picked::Dir,
+                    (Kind::File, Some(l)) => Picked::Link(l.target.clone()),
+                    (Kind::File, None) => Picked::File(e.size),
+                };
+                (sel, p)
+            }
+            None if path.is_empty() => (String::new(), Picked::All),
+            None => (path.clone(), Picked::Dir),
+        }
+    };
+    let name = if item.is_empty() { "Everything in this backup".to_string() } else { last_name(&item).to_string() };
+    let desc = format!("{}, from {}", picked.text(&hd), local_when(hd.created));
+
     let mut h = head("Restore", "");
+    // Restore › the computer › the folder › its subfolders.
+    let top = esc(&source_name(&hd.source));
+    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    let mut crumbs = format!(r#"<a href="/restore">Restore</a> › {} › "#, esc(&device));
+    if parts.is_empty() {
+        write!(crumbs, "<b>{top}</b>").unwrap();
+    } else {
+        write!(crumbs, r#"<a href="{}">{top}</a>"#, esc(&browse_url(&id, "", None, "", ""))).unwrap();
+    }
+    for (i, p) in parts.iter().enumerate() {
+        if i + 1 == parts.len() {
+            write!(crumbs, " › <b>{}</b>", esc(p)).unwrap();
+        } else {
+            write!(crumbs, r#" › <a href="{}">{}</a>"#, esc(&browse_url(&id, &parts[..=i].join("/"), None, "", "")), esc(p)).unwrap();
+        }
+    }
+    write!(h, r#"<p class="crumbs" title="{}">{crumbs}</p>"#, esc(&shown_path(Path::new(&hd.source)))).unwrap();
+
+    // Left: the Version menu, the filter and the folder's rows.
+    let mut left = String::new();
+    if path != want {
+        left.push_str(&note(&format!("This version has no folder {}, so it opens at the top.", esc(&want))));
+    }
+    let mut opts = String::new();
+    for (i, (vid, vh)) in versions(&list, &hd.source, hd.device.as_deref()).into_iter().enumerate() {
+        let label = format!("{}{}{}", local_when(vh.created), if i == 0 { " (latest)" } else { "" }, if vh.partial { " · unfinished" } else { "" });
+        write!(opts, r#"<option value="{}"{}>{}</option>"#, esc(vid), if *vid == id { " selected" } else { "" }, esc(&label)).unwrap();
+    }
     write!(
-        h,
-        r#"<p class="crumbs"><a href="/restore">All backups</a> · <b title="{}">{}</b> · {}{}</p>
-<form class="card" method="post" action="/restore/{}">{}<input type="hidden" name="item" value="{}">
-<p class="card-t">Restore {}</p>
-<div class="field"><input class="wide" type="text" name="dest" value="{}" aria-label="Restore to" required><a href="/browse?then={}">Browse…</a></div>
-<div class="field"><label><input type="checkbox" name="overwrite" value="1"> I'm sure: write into a folder that already has files, or into the original folder</label></div>
-<div class="field"><button>Restore</button></div></form>"#,
-        esc(&hd.source),
-        esc(&folder_name(Path::new(&hd.source))),
-        local_when(hd.created),
-        if hd.partial { r#" · <span class="warn">partial</span>"# } else { "" },
-        esc(&id),
-        csrf_input(&me),
-        esc(&item),
-        esc(&shown),
-        esc(&dest),
-        urlenc(&here),
+        left,
+        r#"<form class="toolbar" method="get" action="/restore/{}"><input type="hidden" name="path" value="{}"><label for="ver">Version</label><select id="ver" name="v" data-autosubmit>{opts}</select><input type="search" name="q" value="{}" placeholder="Filter this folder" aria-label="Filter this folder"><noscript><button class="plain">Show</button></noscript></form>"#,
+        urlenc(&id),
+        esc(&path),
+        esc(&q.q)
     )
     .unwrap();
-    // What the restore costs against the download cap (download-caps.md §4):
-    // known for everything and for one file; a folder's size isn't listed.
-    let estimate = if item.is_empty() {
-        Some(hd.bytes)
-    } else {
-        node.entries.iter().find(|e| e.kind == Kind::File && item == if path.is_empty() { e.name.clone() } else { format!("{path}/{}", e.name) }).map(|e| e.size)
-    };
-    if let Ok(AccountStatus { standing: Some(st), .. }) = coord_get::<AccountStatus>(&state, "/v0/account").await {
-        h.push_str(&download_note(&st, estimate, now()));
-    }
-    let folder_icon = super::svg(r#"<path d="M3 6.5h6l2 2h10V19H3z"/>"#);
-    let shown_path = if path.is_empty() { "Everything".to_string() } else { path.clone() };
-    write!(h, r#"<section class="sec"><h2>{}</h2><div class="group">"#, esc(&shown_path)).unwrap();
+    let (shown, total) = listing(&node.entries, &q.q, ROWS_CAP);
+    left.push_str(r#"<div class="group rows">"#);
     if !path.is_empty() {
         let up = path.rsplit_once('/').map_or(String::new(), |(a, _)| a.to_string());
-        write!(h, r#"<a class="item pick" href="/restore/{}?path={}">{}<span>Up one level</span></a>"#, urlenc(&id), urlenc(&up), super::svg(r#"<path d="M12 19V5m-6 6 6-6 6 6"/>"#)).unwrap();
+        let up_name = if up.is_empty() { source_name(&hd.source) } else { last_name(&up).to_string() };
+        write!(left, r#"<a class="item" href="{}">{}<span>Up to {}</span></a>"#, esc(&browse_url(&id, &up, None, "", "")), super::svg(UP), esc(&up_name)).unwrap();
     }
-    for e in &node.entries {
-        let child = if path.is_empty() { e.name.clone() } else { format!("{path}/{}", e.name) };
-        let pick = format!(r#"<a href="/restore/{}?path={}&item={}">Restore this</a>"#, urlenc(&id), urlenc(&path), urlenc(&child));
-        let (name, sz) = match (e.kind, &e.link) {
-            (Kind::Dir, _) => (format!(r#"<a class="dirlink" href="/restore/{}?path={}">{folder_icon}{}</a>"#, urlenc(&id), urlenc(&child), esc(&e.name)), String::new()),
-            (Kind::File, Some(l)) => (format!("{} → {}", esc(&e.name), esc(&l.target)), "link".into()),
-            (Kind::File, None) => (esc(&e.name), size_text(e.size)),
+    for e in &shown {
+        let c = child(&e.name);
+        let current = if c == item { r#" aria-current="true""# } else { "" };
+        let (icon, size, open) = match e.kind {
+            Kind::Dir => (FOLDER, String::new(), format!(r#"<a class="open" href="{}">Open</a>"#, esc(&browse_url(&id, &c, None, "", "")))),
+            Kind::File => (FILE, if e.link.is_some() { "link".into() } else { size_text(e.size) }, r#"<span class="open"></span>"#.to_string()),
         };
-        write!(h, r#"<div class="item"><div class="item-main item-title">{name}</div><div class="item-size num">{sz}</div><div class="item-val">{pick}</div></div>"#).unwrap();
+        write!(
+            left,
+            r#"<div class="item"><a class="pick" href="{}"{current}>{}<span class="item-title">{}</span></a><span class="item-size num">{size}</span>{open}</div>"#,
+            esc(&browse_url(&id, &path, Some(&c), &q.q, "")),
+            super::svg(icon),
+            esc(&e.name)
+        )
+        .unwrap();
     }
-    h.push_str("</div></section>");
+    let filter = q.q.trim();
+    if total == 0 {
+        let text = if filter.is_empty() { "This folder is empty.".to_string() } else { format!("Nothing here matches “{}”.", esc(filter)) };
+        write!(left, r#"<div class="capnote">{text}</div>"#).unwrap();
+    } else if total > shown.len() {
+        write!(
+            left,
+            r#"<div class="capnote">Showing the first {} of {}{}. Type in Filter to narrow it down, or restore the whole folder.</div>"#,
+            count(shown.len() as u64),
+            count(total as u64),
+            if filter.is_empty() { "" } else { " that match" }
+        )
+        .unwrap();
+    }
+    left.push_str("</div>");
+
+    // Right: what's chosen, then (step "dest") where it goes.
+    let mut panel = String::new();
+    if q.step == "dest" {
+        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+        let here = browse_url(&id, &path, Some(&item), &q.q, "dest");
+        let elsewhere = !q.pick.is_empty();
+        let checked = |b: bool| if b { " checked" } else { "" };
+        write!(
+            panel,
+            r#"<form class="card" method="post" action="/restore/{}">{}<input type="hidden" name="item" value="{}"><p class="card-t">Restore {}</p><p class="meta">{}</p><div class="dest">"#,
+            urlenc(&id),
+            csrf_input(&me),
+            esc(&item),
+            esc(&name),
+            esc(&desc)
+        )
+        .unwrap();
+        write!(
+            panel,
+            r#"<label><input type="radio" name="to" value="new"{}><div><b>A new folder</b><span class="path">{}</span><div class="item-sub">Nothing that's there now is touched.</div></div></label>"#,
+            checked(!elsewhere),
+            esc(&shown_path(&landing(&new_folder(&home, &hd), &item)))
+        )
+        .unwrap();
+        if let Some(b) = back_target(&hd, &this) {
+            write!(
+                panel,
+                r#"<label><input type="radio" name="to" value="back"><div><b>Back where it was</b><span class="path">{}</span><div class="item-sub">Files already there stay. Where a name clashes you choose; keeping both is the default.</div></div></label>"#,
+                esc(&shown_path(&landing(&b, &item)))
+            )
+            .unwrap();
+        }
+        let inside = match item.rsplit_once('/') {
+            Some(_) => format!(" It goes in as {}.", esc(&item)),
+            None => String::new(),
+        };
+        write!(
+            panel,
+            r#"<label><input type="radio" name="to" value="else"{}><div><b>Somewhere else</b><input type="text" name="path" value="{}" placeholder="A folder" aria-label="Folder to restore into"><div class="item-sub"><a href="/browse?then={}">Browse…</a> Where a name clashes you choose.{inside}</div></div></label></div>"#,
+            checked(elsewhere),
+            esc(&q.pick),
+            urlenc(&here)
+        )
+        .unwrap();
+        if let Some(st) = me.standing.as_ref() {
+            panel.push_str(&download_note(st, picked.estimate(&hd), now()));
+        }
+        write!(panel, r#"<div class="formacts"><button>Restore</button>{}</div></form>"#, link_button(&esc(&browse_url(&id, &path, Some(&item), &q.q, "")), "Cancel")).unwrap();
+    } else {
+        write!(
+            panel,
+            r#"<div class="card"><p class="card-label">Selected</p><p class="card-t">{}</p><p class="meta">{}</p><div class="formacts"><a class="button" href="{}">Restore…</a></div></div>"#,
+            esc(&name),
+            esc(&desc),
+            esc(&browse_url(&id, &path, Some(&item), &q.q, "dest"))
+        )
+        .unwrap();
+        if !item.is_empty() {
+            write!(panel, r#"<div class="card"><p class="meta">Or <a href="{}">restore this whole backup</a> ({}).</p></div>"#, esc(&browse_url(&id, &path, Some(""), &q.q, "")), size_text(hd.bytes)).unwrap();
+        }
+        panel.push_str(&downloads_card(&me));
+    }
+    write!(h, r#"<div class="withpanel"><div>{left}</div><div class="panel">{panel}</div></div>{RESTORE_JS}"#).unwrap();
     page(&me, &state, "Restore", "/restore", &h)
 }
+
+/// The Version menu opens its choice; typing a folder for "Somewhere else"
+/// chooses it.
+const RESTORE_JS: &str = r#"<script>{
+for(const s of document.querySelectorAll('select[data-autosubmit]'))s.addEventListener('change',()=>{const q=s.form.querySelector('input[type=search]');if(q)q.value='';s.form.submit()});
+const p=document.querySelector('.dest input[name=path]'),r=document.querySelector('.dest input[value=else]');
+if(p&&r){const on=()=>{r.checked=true};p.addEventListener('focus',on);p.addEventListener('input',on)}
+}</script>"#;
 
 /// "This restore is about 12 GB; 40 GB of downloads left in the last 30 days."
 /// Restores fetch whole blocks (up to 64 MB each) and compressed, so the
@@ -1458,7 +1793,7 @@ fn download_note(st: &sparepact_protocol::Standing, estimate: Option<u64>, t: i6
         text.push_str(" That isn't enough for all of it: the restore stops when the cap is reached.");
     }
     let class = if short || left == 0 { "warn" } else { "" };
-    format!(r#"<div class="card"><p class="meta {class}">{}</p></div>"#, esc(&text))
+    format!(r#"<p class="meta {class}">{}</p>"#, esc(&text))
 }
 
 fn capitalise(s: &str) -> String {
@@ -1471,54 +1806,73 @@ pub struct RestoreForm {
     csrf: String,
     #[serde(default)]
     item: String,
-    dest: String,
-    overwrite: Option<String>,
-}
-
-/// Whether restoring into `dest` needs the explicit "I'm sure": it already
-/// has files, or it's (inside) the folder that was backed up.
-pub fn needs_confirm(dest: &Path, source: &Path) -> bool {
-    let has_files = std::fs::read_dir(dest).is_ok_and(|mut d| d.next().is_some());
-    has_files || dest.starts_with(source) || source.starts_with(dest)
+    /// "new", "back" or "else".
+    #[serde(default)]
+    to: String,
+    /// The folder for "else".
+    #[serde(default)]
+    path: String,
 }
 
 pub async fn restore_start(AxState(ctx): AxState<Ctx>, me: Me, UrlPath(id): UrlPath<String>, Form(f): Form<RestoreForm>) -> Response {
     checked!(ctx, me, f.csrf);
     let Some(state) = load(&ctx) else { return see_other("/setup") };
-    let dest = PathBuf::from(f.dest.trim());
-    // Back to the same item with what was typed, after a refusal.
-    let back = format!(
-        "/restore/{}?path={}&item={}&pick={}",
-        urlenc(&id),
-        urlenc(f.item.rsplit_once('/').map_or("", |(a, _)| a)),
-        urlenc(&f.item),
-        urlenc(f.dest.trim())
-    );
-    if !dest.is_absolute() {
-        ctx.flash(&me, "Give a full folder path to restore to.".into());
-        return see_other(&back);
+    let item = f.item.trim_matches('/').to_string();
+    let typed = f.path.trim();
+    // Back to the same choice with what was typed, after a refusal.
+    let mut back = browse_url(&id, item.rsplit_once('/').map_or("", |(a, _)| a), Some(&item), "", "dest");
+    if !typed.is_empty() {
+        write!(back, "&pick={}", urlenc(typed)).unwrap();
     }
     let id2 = id.clone();
-    let source = match with_repo(&ctx, &state, move |repo, key| Ok(repo.load_header(key, &repo.find(&id2)?)?.source)).await {
-        Ok(s) => PathBuf::from(s),
+    let hd = match with_repo(&ctx, &state, move |repo, key| Ok(repo.load_header(key, &repo.find(&id2)?)?)).await {
+        Ok(h) => h,
         Err(e) => {
             ctx.flash(&me, format!("Can't open that backup: {}", esc(&crate::coord::plain(&e))));
             return see_other(&back);
         }
     };
-    if needs_confirm(&dest, &source) && f.overwrite.is_none() {
-        ctx.flash(&me, format!(
-            "Not restored: {} already has files or is the original folder. Choose an empty folder, or tick \"I'm sure\".",
-            esc(&dest.display().to_string())
-        ));
+    let target = match f.to.as_str() {
+        "back" => match back_target(&hd, &state.config.device_id) {
+            Some(t) => t,
+            None => {
+                ctx.flash(&me, "That folder isn't on this computer; choose another place.".into());
+                return see_other(&back);
+            }
+        },
+        "else" => {
+            let p = PathBuf::from(typed);
+            if !p.is_absolute() {
+                ctx.flash(&me, "Give a full folder path to restore to, or use Browse….".into());
+                return see_other(&back);
+            }
+            p
+        }
+        _ => new_folder(&dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")), &hd),
+    };
+    let r = RestoreJob { id, item, target, source: hd.source, created: hd.created, ..Default::default() };
+    if !start_restore(&ctx, state, r) {
+        ctx.flash(&me, "A task is already running; try again when it's done.".into());
         return see_other(&back);
     }
-    let item = f.item.trim_matches('/').to_string();
-    let title = format!("Restore {} to {}", if item.is_empty() { "everything" } else { &item }, dest.display());
+    see_other("/restore/task")
+}
+
+/// Changes the running restore's record, if it's still the task.
+fn restore_record(ctx: &Ctx, f: impl FnOnce(&mut RestoreJob)) {
+    if let Some(r) = ctx.job.lock().unwrap().as_mut().and_then(|j| j.restore.as_mut()) {
+        f(r);
+    }
+}
+
+/// Starts `r` as the task, unless one is running.
+fn start_restore(ctx: &Ctx, state: State, r: RestoreJob) -> bool {
+    let what = if r.item.is_empty() { source_name(&r.source) } else { last_name(&r.item).to_string() };
+    let (id, item, dest) = (r.id.clone(), r.item.clone(), r.target.clone());
     let ctx2 = ctx.clone();
-    let started = start_job(&ctx, &title, async move {
+    start_job(ctx, &format!("Restore {what}"), Some(r), async move {
         let ctx3 = ctx2.clone();
-        let r = with_repo(&ctx2, &state, move |repo, key| {
+        let res = with_repo(&ctx2, &state, move |repo, key| {
             let hd = repo.load_header(key, &repo.find(&id)?)?;
             let inc = (!item.is_empty()).then_some(item.as_str());
             // Conflicts are found and answered before anything is written.
@@ -1533,23 +1887,159 @@ pub async fn restore_start(AxState(ctx): AxState<Ctx>, me: Me, UrlPath(id): UrlP
             restore_choosing(repo, key, &hd, &dest, inc, &scan, &keep).map(|s| Ok((s, dest, repo.store().stats().speeds)))
         })
         .await;
-        match r {
+        match res {
             Ok(Ok((s, dest, speeds))) => {
-                let mut lines =
-                    vec![format!("restored {} files ({}) and {} folders to {}", s.files, size(s.bytes), s.dirs, dest.display())];
+                restore_record(&ctx2, |r| (r.files, r.bytes) = (s.files, s.bytes));
+                let mut lines = vec![format!("restored {} files ({}) and {} folders to {}", s.files, size(s.bytes), s.dirs, dest.display())];
                 lines.extend(speeds.summary().into_iter().map(|l| format!("speed: {l}")));
                 lines.extend(s.lines());
                 (s.failed.is_empty(), lines)
             }
-            Ok(Err(why)) => (true, vec![why.to_string()]),
-            Err(e) => (false, vec![format!("FAILED: {e:#}")]),
+            Ok(Err(why)) => {
+                restore_record(&ctx2, |r| r.cancelled = true);
+                (true, vec![why.to_string()])
+            }
+            Err(e) => {
+                let cap = crate::netstore::over_cap(&e);
+                restore_record(&ctx2, |r| r.over_cap = cap);
+                (false, vec![format!("FAILED: {}", if cap { crate::coord::plain(&e) } else { format!("{e:#}") })])
+            }
         }
-    });
-    if !started {
-        ctx.flash(&me, "A task is already running; try again when it's done.".into());
-        return see_other(&back);
+    })
+}
+
+/// "48 s", "3 min 12 s", "1 h 4 min".
+fn took(secs: i64) -> String {
+    let s = secs.max(0);
+    match s {
+        0..60 => format!("{s}\u{a0}s"),
+        60..3600 => format!("{}\u{a0}min {}\u{a0}s", s / 60, s % 60),
+        _ => format!("{}\u{a0}h {}\u{a0}min", s / 3600, s % 3600 / 60),
     }
-    see_other("/job")
+}
+
+/// The restore task: its clash choices, then how it's going and how it ended.
+pub async fn restore_task(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
+    let Some(state) = load(&ctx) else { return see_other("/setup") };
+    let t = now();
+    let Some((j, r)) = ctx.job.lock().unwrap().clone().and_then(|j| j.restore.clone().map(|r| (j, r))) else { return see_other("/restore") };
+    let what = if r.item.is_empty() { source_name(&r.source) } else { last_name(&r.item).to_string() };
+    let shown_item = if r.item.is_empty() { source_name(&r.source) } else { format!("{}/{}", source_name(&r.source), r.item) };
+    let from = format!("{shown_item} from {}", local_when(r.created));
+    let lands = shown_path(&landing(&r.target, &r.item));
+    let mut h = String::new();
+
+    let asking = ctx.asking.lock().unwrap().as_ref().map(|a| {
+        let there = a.conflicts.iter().filter(|c| !c.in_backup).count();
+        (a.conflicts.len(), there, a.conflicts.first().map(|c| c.both_name.clone()), shown_path(&a.dest), conflicts_form(&me, a))
+    });
+    if let Some((n, there, both, dest, form)) = asking {
+        let title = match (n, there == n) {
+            (1, true) => "1 file is already there".to_string(),
+            (_, true) => format!("{} files are already there", count(n as u64)),
+            (1, false) => "1 file needs a choice".to_string(),
+            _ => format!("{} files need a choice", count(n as u64)),
+        };
+        let both = both.map_or(String::new(), |b| format!(" Keeping both saves the backup's copy under a new name, like “{}”.", esc(&b)));
+        // No refresh: it would lose the choices being made.
+        write!(
+            h,
+            r#"<div class="hero">{}<div><h1>{}</h1><p class="sub">In <span class="donepath">{}</span>. Nothing has been written yet; choose what to keep.{both}</p></div></div>"#,
+            mark("warn"),
+            esc(&title),
+            esc(&dest)
+        )
+        .unwrap();
+        let panel = format!(
+            r#"<div class="card"><p class="card-label">Restoring</p><p class="card-t">{}</p><p class="meta">{}</p><p class="meta">To <span class="donepath">{}</span>. Files without a clash go in as they are.</p></div>"#,
+            esc(&what),
+            esc(&from),
+            esc(&lands)
+        );
+        write!(h, r#"<div class="withpanel" style="margin-top:var(--s5)"><div>{form}</div><div class="panel">{panel}</div></div>"#).unwrap();
+        return page(&me, &state, "Restore", "/restore", &h);
+    }
+
+    let again = format!(r#"<form method="post" action="/restore/task/again">{}<button>Try again</button></form>"#, csrf_input(&me));
+    let retry = "Trying again restores what's missing; files already restored with the right content are left as they are.";
+    let (kind, title, tag, note, act) = match (j.finished, j.ok) {
+        (None, _) => ("down", format!("Restoring {what}"), st_tag("live", "Restoring"), format!("Running for {}. You can close this page; the restore carries on.", took(t - j.started)), String::new()),
+        _ if r.cancelled => (
+            "none",
+            "Restore cancelled".to_string(),
+            st_tag("muted", "Cancelled"),
+            "Cancelled at the choices, before anything was written: nothing was restored.".to_string(),
+            link_button("/restore", "Back to Restore"),
+        ),
+        _ if r.over_cap => {
+            let when_back = me.standing.as_ref().and_then(|st| crate::standing::download_warning(st, t)).map_or(String::new(), |w| format!(" {}.", capitalise(w.trim_end_matches('.'))));
+            (
+                "bad",
+                "Restore stopped".to_string(),
+                st_tag("warn", "Stopped at the download limit"),
+                format!("Your downloads for the last 30 days reached the limit; what was restored before it stays.{} {retry}", esc(&when_back)),
+                again.clone(),
+            )
+        }
+        (Some(_), Some(true)) => ("ok", format!("Restored {what}"), st_tag("ok", "Done"), format!(r#"In <span class="donepath">{}</span>"#, esc(&lands)), link_button("/restore", "Restore something else")),
+        _ if r.files > 0 => ("bad", format!("Restored {what}, with problems"), st_tag("bad", "Finished with problems"), format!("Some files couldn't be restored or checked; they're listed below. {retry}"), again.clone()),
+        _ => ("bad", "Restore couldn't finish".to_string(), st_tag("bad", "Failed"), retry.to_string(), again.clone()),
+    };
+    write!(h, r#"<div class="hero">{}<div><h1>{}</h1><p class="sub">{}</p></div></div>"#, mark(kind), esc(&title), esc(&from)).unwrap();
+    let mut card = format!(r#"<div class="card state-card"><div class="card-h"><p class="card-t">{tag}</p><span class="muted">started {}</span></div>"#, ago(t, j.started));
+    if j.finished.is_some() && r.files > 0 {
+        let done = j.ok == Some(true);
+        let took_num = match (done, j.finished) {
+            (true, Some(f)) => format!(r#"<div><b class="num">{}</b><span>took</span></div>"#, took(f - j.started)),
+            _ => String::new(),
+        };
+        write!(
+            card,
+            r#"<div class="nums"><div><b class="num">{}</b><span>{}</span></div><div><b class="num">{}</b><span>{}</span></div>{took_num}</div>"#,
+            count(r.files),
+            if r.files == 1 { "file" } else { "files" },
+            size_text(r.bytes),
+            if done { "restored" } else { "restored before it stopped" }
+        )
+        .unwrap();
+    }
+    write!(card, r#"<p class="meta" style="margin-top:var(--s4)">{note}</p>"#).unwrap();
+    if !act.is_empty() {
+        write!(card, r#"<div class="acts">{act}</div>"#).unwrap();
+    }
+    if j.finished.is_some() && !j.lines.is_empty() {
+        let open = if j.ok == Some(true) { "" } else { " open" };
+        write!(card, r#"<details class="more"{open}><summary>Details</summary><ul class="plain lines">"#).unwrap();
+        for l in &j.lines {
+            let class = if l.contains("FAILED") || l.contains("failed") { "bad" } else { "" };
+            write!(card, r#"<li class="{class}">{}</li>"#, esc(&capital(l))).unwrap();
+        }
+        card.push_str("</ul></details>");
+    }
+    card.push_str("</div>");
+    if j.finished.is_none() {
+        card.push_str(r#"<meta http-equiv="refresh" content="3">"#);
+    }
+    let panel = format!(
+        r#"<div class="card"><p class="card-label">What</p><p class="meta">{}</p><p class="card-label" style="margin-top:var(--s4)">Where</p><p class="meta donepath">{}</p></div>"#,
+        esc(&from),
+        esc(&lands)
+    );
+    write!(h, r#"<div class="withpanel" style="margin-top:var(--s5)"><div>{card}</div><div class="panel">{panel}</div></div>"#).unwrap();
+    page(&me, &state, "Restore", "/restore", &h)
+}
+
+/// The same restore again, into the same folder.
+pub async fn restore_again(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<CsrfOnly>) -> Response {
+    checked!(ctx, me, f.csrf);
+    let Some(state) = load(&ctx) else { return see_other("/setup") };
+    let last = ctx.job.lock().unwrap().as_ref().filter(|j| j.finished.is_some()).and_then(|j| j.restore.clone());
+    let Some(r) = last else { return see_other("/restore/task") };
+    let r = RestoreJob { id: r.id, item: r.item, target: r.target, source: r.source, created: r.created, ..Default::default() };
+    if !start_restore(&ctx, state, r) {
+        ctx.flash(&me, "A task is already running; try again when it's done.".into());
+    }
+    see_other("/restore/task")
 }
 
 // -------------------------------------------------------------- donating
@@ -3113,6 +3603,104 @@ mod tests {
         assert_eq!(setup::pending_step(tmp.path()), None);
     }
 
+    fn header(source: &str, device: Option<&str>, created: i64, partial: bool) -> SnapshotHeader {
+        let mut h: SnapshotHeader = serde_json::from_value(serde_json::json!({
+            "format": 1, "id": "x", "created": created, "source": source, "parent": null,
+            "root": {"block": "b", "offset": 0, "len": 0, "hash": "h"},
+            "files": 3, "dirs": 1, "bytes": 3_000_000, "skipped": []
+        }))
+        .unwrap();
+        (h.device, h.partial) = (device.map(str::to_string), partial);
+        h
+    }
+
+    /// The restore list: by computer (this one, the others, removed ones,
+    /// then backups from before devices were noted), each folder once,
+    /// opening at its latest finished version; versions per device.
+    #[test]
+    fn restore_list_groups_by_computer() {
+        let b = |id: &str, src: &str, dev: Option<&str>, t: i64, partial: bool| (id.to_string(), header(src, dev, t, partial));
+        let list = vec![
+            b("old", "/home/me/Docs", None, 10, false),
+            b("d1", "/home/me/Docs", Some("me"), 100, false),
+            b("d2", "/home/me/Docs", Some("me"), 200, false),
+            b("d3", "/home/me/Docs", Some("me"), 300, true),
+            b("p1", "/home/me/Photos", Some("me"), 150, false),
+            b("l1", r"C:\Users\mia\Documents", Some("lap"), 120, false),
+            b("g1", "/srv/data", Some("gone"), 50, false),
+            b("x1", "/home/me/Docs", Some("lap"), 400, false),
+        ];
+        let names: HashMap<String, String> = [("me".into(), "Studio PC".into()), ("lap".into(), "Mia's laptop".into())].into();
+        let g = device_groups(&list, "me", "Studio PC", Some(&names));
+        let heads: Vec<_> = g.iter().map(|g| (g.name.as_str(), g.sub.as_str())).collect();
+        assert_eq!(
+            heads,
+            [
+                ("Studio PC", "this computer"),
+                ("Mia's laptop", ""),
+                ("A removed device", "device gone, no longer on this account"),
+                ("Earlier backups", "made before Sparepact noted which computer made them")
+            ]
+        );
+        let rows: Vec<_> = g[0].folders.iter().map(|f| (source_name(&f.hd.source), f.id.as_str(), f.versions)).collect();
+        assert_eq!(rows, [("Docs".to_string(), "d2", 3), ("Photos".to_string(), "p1", 1)], "the unfinished d3 doesn't open");
+        let lap: Vec<_> = g[1].folders.iter().map(|f| source_name(&f.hd.source)).collect();
+        assert_eq!(lap, ["Docs", "Documents"]);
+        assert_eq!(versions(&list, "/home/me/Docs", Some("lap")).len(), 1, "another computer's history of the same path is its own");
+        assert_eq!(versions(&list, "/home/me/Docs", Some("me")).iter().map(|b| b.0.as_str()).collect::<Vec<_>>(), ["d3", "d2", "d1"]);
+        // The coordinator can't be reached: other devices by their ID.
+        let g = device_groups(&list, "me", "Studio PC", None);
+        assert_eq!(g[1].name, "Device gone");
+        assert_eq!([source_name(r"\\?\C:\Users\mia\"), source_name("/"), source_name("/a/b")], ["mia", "/", "b"]);
+    }
+
+    /// A folder listing: folders first, the filter in any case, the cap and
+    /// how many there were.
+    #[test]
+    fn restore_listing_filter_and_cap() {
+        let e = |name: &str, kind: Kind| -> Entry {
+            let mut e: Entry = serde_json::from_value(serde_json::json!({"name": name, "kind": "file", "mtime_secs": 0, "mtime_nanos": 0})).unwrap();
+            e.kind = kind;
+            e
+        };
+        let entries = vec![e("b.txt", Kind::File), e("Zed", Kind::Dir), e("a.TXT", Kind::File), e("Alpha", Kind::Dir)];
+        let names = |v: &[&Entry]| v.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
+        let (v, n) = listing(&entries, "", 500);
+        assert_eq!((names(&v), n), (vec!["Zed".to_string(), "Alpha".into(), "b.txt".into(), "a.TXT".into()], 4));
+        let (v, n) = listing(&entries, " txt ", 500);
+        assert_eq!((names(&v), n), (vec!["b.txt".to_string(), "a.TXT".into()], 2));
+        let (v, n) = listing(&entries, "", 3);
+        assert_eq!((v.len(), n), (3, 4));
+    }
+
+    /// Where a restore goes: the item keeps its path inside the backup; a
+    /// new folder is never one with files in it; "back where it was" only
+    /// for this computer's folder that is here.
+    #[test]
+    fn restore_destinations() {
+        assert_eq!(landing(Path::new("/r"), "2025/Cape Point"), Path::new("/r/2025/Cape Point"));
+        assert_eq!(landing(Path::new("/r"), ""), Path::new("/r"));
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let hd = header("/home/me/Pho:tos", Some("me"), 1_791_457_879, false);
+        let first = new_folder(home, &hd);
+        assert_eq!(first, home.join("Sparepact restores").join("Pho_tos 2026-10-08 1111"));
+        std::fs::create_dir_all(&first).unwrap();
+        assert_eq!(new_folder(home, &hd), first, "an empty one is still new");
+        std::fs::write(first.join("f"), b"x").unwrap();
+        assert_eq!(new_folder(home, &hd), home.join("Sparepact restores").join("Pho_tos 2026-10-08 1111 (2)"));
+        let src = home.join("Photos");
+        std::fs::create_dir(&src).unwrap();
+        let mine = header(&src.display().to_string(), Some("me"), 0, false);
+        assert_eq!(back_target(&mine, "me"), Some(src.clone()));
+        assert_eq!(back_target(&header(&src.display().to_string(), None, 0, false), "me"), Some(src.clone()), "from before devices were noted");
+        assert_eq!(back_target(&mine, "other"), None, "another computer's folder");
+        assert_eq!(back_target(&header("/no/such/folder", Some("me"), 0, false), "me"), None);
+        assert_eq!(took(48), "48\u{a0}s");
+        assert_eq!(took(192), "3\u{a0}min 12\u{a0}s");
+        assert_eq!(took(3840), "1\u{a0}h 4\u{a0}min");
+    }
+
     #[test]
     fn restore_cost_against_the_download_cap() {
         let mut st = sparepact_protocol::Standing { downloaded_bytes: 2_000_000_000, download_cap_bytes: 10_000_000_000, ..Default::default() };
@@ -3156,7 +3744,7 @@ mod tests {
     }
 
     #[test]
-    fn dates_and_overwrite_guard() {
+    fn dates_and_names() {
         assert_eq!(when(0), "1970-01-01 00:00");
         assert_eq!([size(0), size(5), size(4_800_000), size(2_345_000_000)], ["0 GB", "under 1 MB", "5 MB", "2.35 GB"]);
         assert_eq!(when(1_791_457_879), "2026-10-08 11:11");
@@ -3166,17 +3754,6 @@ mod tests {
         assert_eq!([size_text(999_400_000_000), size_text(1_000_000_000_000), size_text(98_700_000_000_000), size_text(123_400_000_000_000)], [nb("999 GB"), nb("1.0 TB"), nb("98.7 TB"), nb("123 TB")]);
         assert!(files_text(1).ends_with("</span> file") && files_text(12_345).contains(">12,345</span> files"));
         assert_eq!([count(7), count(2_140), count(18_311_042)], ["7", "2,140", "18,311,042"]);
-        let tmp = tempfile::tempdir().unwrap();
-        let empty = tmp.path().join("empty");
-        std::fs::create_dir(&empty).unwrap();
-        let src = tmp.path().join("docs");
-        std::fs::create_dir_all(src.join("x")).unwrap();
-        assert!(!needs_confirm(&empty, &src));
-        assert!(!needs_confirm(&tmp.path().join("new"), &src), "a folder that doesn't exist yet");
-        assert!(needs_confirm(&src, &src), "the original");
-        assert!(needs_confirm(&src.join("x"), &src), "inside the original");
-        std::fs::write(empty.join("f"), b"x").unwrap();
-        assert!(needs_confirm(&empty, &src), "has files");
         assert_eq!(urlenc("a b/ç"), "a%20b%2F%C3%A7");
         assert_eq!(shown_path(Path::new(r"\\?\C:\Users\me")), r"C:\Users\me");
         assert_eq!(shown_path(Path::new(r"\\?\UNC\nas\share")), r"\\nas\share");

@@ -57,6 +57,29 @@ pub struct Job {
     pub ok: Option<bool>,
     /// Plain-words result lines.
     pub lines: Vec<String>,
+    /// Set for a restore: it has its own page.
+    pub restore: Option<RestoreJob>,
+}
+
+/// A restore the page started: what, from which backup, and into where.
+#[derive(Clone, Default)]
+pub struct RestoreJob {
+    /// The snapshot, and the item in it (`/`-separated; "" for everything).
+    pub id: String,
+    pub item: String,
+    /// The folder handed to the restore: the item lands at its relative
+    /// path inside it.
+    pub target: PathBuf,
+    /// The folder that was backed up, and when.
+    pub source: String,
+    pub created: i64,
+    /// Once finished: what was restored.
+    pub files: u64,
+    pub bytes: u64,
+    /// Stopped by the download cap.
+    pub over_cap: bool,
+    /// Cancelled at the clash choices: nothing written.
+    pub cancelled: bool,
 }
 
 /// A restore waiting for the user's answers to its conflicts (found before
@@ -88,6 +111,9 @@ pub struct AppCtx {
     pub kit: Mutex<Option<(String, bool)>>,
     /// Folder sizes counted for setup's folder and donate steps.
     pub sizes: Arc<Mutex<HashMap<PathBuf, FolderCount>>>,
+    /// The account's device names by ID and when they were fetched: the
+    /// restore pages name the computer a backup came from.
+    pub device_names: Mutex<Option<(i64, HashMap<String, String>)>>,
 }
 
 /// A folder being counted: so far, and whether it's finished (or stopped at
@@ -163,6 +189,7 @@ pub async fn start(dir: PathBuf, ctl: ServiceCtl, standing: SharedStanding) -> R
         standing,
         kit: Mutex::new(None),
         sizes: Arc::default(),
+        device_names: Mutex::new(None),
     });
     let app = router(ctx);
     info!(%port, "the app's page is at http://127.0.0.1:{port}/ (open it with `sparepact-agent app`)");
@@ -194,6 +221,7 @@ pub fn test_router_ctx(dir: PathBuf, ctl: ServiceCtl, port: u16) -> Result<(Rout
         standing: SharedStanding::default(),
         kit: Mutex::new(None),
         sizes: Arc::default(),
+        device_names: Mutex::new(None),
     });
     Ok((router(ctx.clone()), secret, ctx))
 }
@@ -215,6 +243,8 @@ fn router(ctx: Ctx) -> Router {
         .route("/folders/every", post(pages::folder_every))
         .route("/browse", get(pages::browse))
         .route("/restore", get(pages::restore_list))
+        .route("/restore/task", get(pages::restore_task))
+        .route("/restore/task/again", post(pages::restore_again))
         .route("/restore/{id}", get(pages::restore_browse).post(pages::restore_start))
         .route("/donating", get(pages::donating))
         .route("/donating/location", post(pages::donating_location))
@@ -561,10 +591,40 @@ label.check{display:flex;gap:var(--s3);align-items:flex-start;margin:0}.check in
 .rail li i{width:22px;height:22px;border-radius:50%;display:grid;place-items:center;font-style:normal;font-size:var(--fs-xs);font-weight:600;background:var(--surface);flex:none}
 .rail li[aria-current=step]{color:var(--text);font-weight:600}.rail li[aria-current=step] i{background:var(--accent);color:var(--on-accent)}
 .rail li.done i{background:var(--text);color:var(--surface)}
+/* restore: the list beside a panel with the choice, then where it goes */
+.withpanel{display:grid;grid-template-columns:minmax(0,1fr) 320px;gap:var(--s5);align-items:start}
+.panel{position:sticky;top:var(--s5)}.panel .card{margin:0}.panel .card + .card{margin-top:var(--s3)}
+.withpanel .sec + .sec{margin-top:var(--s5)}
+.item-sub.path,.dest .path,.donepath{font-family:var(--f-mono);font-size:var(--fs-xs);overflow-wrap:anywhere}
+.toolbar{display:flex;gap:var(--s3);align-items:center;flex-wrap:wrap;margin:0 0 var(--s3)}
+.toolbar label{margin:0;font-size:var(--fs-sm);color:var(--muted)}.toolbar select{font-size:var(--fs-sm)}
+.toolbar input[type=search]{flex:1;min-width:10em}
+.rows .item{position:relative;border-radius:0}.rows .item:hover{background:var(--bg)}
+.rows .item[aria-current=true]{background:var(--bg);box-shadow:inset 3px 0 var(--accent)}
+.rows a.pick{flex:1;min-width:0;display:flex;gap:var(--s3);align-items:center;text-decoration:none}
+.rows a.pick::after{content:"";position:absolute;inset:0}
+.rows a.pick svg,.rows a.item svg{width:16px;height:16px;flex:none;color:var(--muted)}
+.rows .open{position:relative;z-index:1;font-size:var(--fs-sm);min-width:3em;text-align:right}
+.capnote{font-size:var(--fs-sm);color:var(--muted);padding:var(--s2) var(--row-x)}
+.dest{display:grid;gap:var(--s2);margin:var(--s3) 0}
+.dest label{display:flex;gap:var(--s3);align-items:flex-start;margin:0;padding:var(--s3) var(--s4);border-radius:var(--r);background:var(--bg);cursor:pointer}
+.dest label:has(input[type=radio]:checked){box-shadow:inset 0 0 0 1.5px var(--text)}
+.dest input[type=radio]{margin-top:4px}.dest label > div{min-width:0;flex:1}.dest b{display:block;font-weight:600}
+.dest .path{display:block;color:var(--muted)}.dest .item-sub{margin-top:2px}
+.dest input[type=text]{width:100%;margin:var(--s1) 0}
+.seg{display:inline-flex;background:var(--bg);border-radius:var(--r);padding:3px;gap:2px;flex-wrap:wrap}
+.seg label{position:relative;margin:0;padding:5px 10px;border-radius:9px;font-size:var(--fs-sm);cursor:pointer;overflow-wrap:anywhere}
+.seg input{position:absolute;opacity:0;pointer-events:none}
+.seg label:has(input:checked){background:var(--surface);font-weight:600;box-shadow:0 0 0 1px var(--line)}
+.seg label:has(input:focus-visible){outline:2px solid var(--text)}
+.clashes{padding:var(--s2) 0}.clash{padding:var(--s4) var(--row-x);border-top:1px solid var(--line)}.clash:first-child{border-top:0}
+.clash .vs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--s3);margin:var(--s2) 0 var(--s3);font-size:var(--fs-sm);color:var(--muted)}
+.clash .vs b{display:block;color:var(--text);font-weight:500;overflow-wrap:anywhere}.newer{color:var(--text);font-weight:600}
+.state-card .card-h .st{font-size:var(--fs-sm)}.mark-down{color:var(--text)}
 .bare.one{max-width:680px}.bare.two{max-width:960px}
 @media print{.noprint,.rail,.bare > .word{display:none}.railwrap{display:block}}
 
-@media (max-width:900px){.cols{grid-template-columns:minmax(0,1fr)}}
+@media (max-width:900px){.cols,.withpanel{grid-template-columns:minmax(0,1fr)}.panel{position:static;order:-1}}
 @media (max-width:760px){
 .app{grid-template-columns:minmax(0,1fr);grid-template-rows:auto 1fr}
 .side{flex-direction:row;align-items:center;position:static;height:auto;overflow-x:auto;padding:var(--s2) var(--s3)}
@@ -572,6 +632,7 @@ label.check{display:flex;gap:var(--s3);align-items:flex-start;margin:0}.check in
 .side .nav[aria-current=page]::before{left:var(--s2);right:var(--s2);top:auto;bottom:-6px;width:auto;height:2px;border-radius:1px}
 .main{padding:var(--s5) var(--s4) var(--s7)}.mainbar{margin:calc(-1 * var(--s3)) 0 var(--s2)}
 .item-st{width:auto}td,th{padding:5px 4px}
+.clash .vs{grid-template-columns:minmax(0,1fr)}
 .railwrap{grid-template-columns:minmax(0,1fr);gap:var(--s3)}.rail{position:static;display:flex;gap:var(--s3);overflow-x:auto}.rail li span{display:none}.rail li[aria-current=step] span{display:inline}.split2{grid-template-columns:minmax(0,1fr)}
 }
 @media (max-width:480px){.ladder .item{flex-wrap:wrap}.ladder .item-main{flex-basis:100%}.ladder .item-val{max-width:none;text-align:left}.item:has(> .item-val form,> .item-val a.button){flex-wrap:wrap}.item:has(> .item-val form,> .item-val a.button) > .item-main{flex-basis:100%}.item:has(> .item-val form,> .item-val a.button) > .item-val{text-align:left}.stackv{flex-direction:row;align-items:center;gap:var(--s3)}.item.folder{flex-wrap:wrap}.item.folder .item-main{flex-basis:100%}.item.folder .item-size{text-align:left;min-width:0}.item-val{white-space:normal}}
