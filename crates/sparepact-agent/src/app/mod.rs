@@ -441,7 +441,7 @@ h1{font:600 var(--fs-xl)/1.2 var(--f-display);margin:0 0 var(--s4)}h2{font-size:
 .card{background:var(--surface);border-radius:var(--r);padding:var(--s5);margin:var(--s3) 0}
 .stack > .card,.cols .card{margin:0}.stack > * + .card{margin-top:var(--s4)}
 .card-h{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:var(--s3)}
-.card-t{font-weight:600;font-size:var(--fs-lg);margin:0}
+.card-t{font-weight:600;font-size:var(--fs-lg);margin:0;min-width:0;overflow-wrap:anywhere}
 .meta{color:var(--muted);margin:var(--s1) 0 0}.sec > .meta{margin-top:var(--s2)}
 .card-label{font-weight:600;margin-bottom:var(--s3)}
 .bar{height:4px;background:var(--line);border-radius:2px;overflow:hidden}
