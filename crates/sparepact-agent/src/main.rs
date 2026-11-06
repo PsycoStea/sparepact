@@ -340,7 +340,7 @@ struct DeviceArgs {
 impl DeviceArgs {
     fn new_device(&self) -> setup::NewDevice {
         let reg = self.registration();
-        setup::NewDevice { name: reg.name, can_backup: reg.can_backup, donate_bytes: self.offered_bytes() }
+        setup::NewDevice { name: reg.name, can_backup: reg.can_backup, donates: reg.can_donate, donate_bytes: self.offered_bytes() }
     }
 
     fn registration(&self) -> DeviceRegistration {

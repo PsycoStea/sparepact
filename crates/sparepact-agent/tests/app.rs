@@ -72,7 +72,7 @@ async fn login(app: &Router, secret: &str) -> String {
 /// A set-up device whose coordinator can't be reached.
 fn set_up(dir: &Path, can_donate: bool) {
     let created = AccountCreated { account_id: "a".repeat(32), device_id: "d".repeat(64) };
-    let dev = setup::NewDevice { name: "test-pc".into(), can_backup: true, donate_bytes: if can_donate { 1_000_000 } else { 0 } };
+    let dev = setup::NewDevice { name: "test-pc".into(), can_backup: true, donates: can_donate, donate_bytes: if can_donate { 1_000_000 } else { 0 } };
     let mut cfg = setup::config("http://127.0.0.1:9", &created, &dev.registration(), dev.donate_bytes);
     cfg.locations = Vec::new();
     State::create(dir, cfg, &DeviceKey::generate(), Some(&MasterKey::generate())).unwrap();
@@ -102,17 +102,21 @@ async fn only_this_users_browser_gets_in() {
     // Not set up yet: everything leads to setup.
     let r = req(&app, "GET", "/", HOST, Some(&cookie), &[]).await;
     assert_eq!(r.location.as_deref(), Some("/setup"));
+    // Choose first, then only that form.
     let r = req(&app, "GET", "/setup", HOST, Some(&cookie), &[]).await;
-    assert!(r.body.contains("Create account") && r.body.contains("Join") && r.body.contains("Recover"));
+    assert!(r.body.contains(r#"href="/setup?flow=create""#) && r.body.contains(r#"href="/setup?flow=join""#) && r.body.contains(r#"href="/setup?flow=recover""#));
+    let r = req(&app, "GET", "/setup?flow=create", HOST, Some(&cookie), &[]).await;
+    assert!(r.body.contains("Create account") && r.body.contains(r#"aria-current="step""#) && !r.body.contains(r#"action="/setup/join""#));
     // A form without the right token is refused.
     let r = req(&app, "POST", "/setup/create", HOST, Some(&cookie), &[("csrf", "x"), ("coordinator", "http://127.0.0.1:9"), ("name", "n"), ("email", "e@x.y")]).await;
     assert!(r.body.contains("out of date"));
     // A failed setup says why, and stays in setup.
-    let csrf = csrf_of(&r_body(&app, &cookie, "/setup").await);
-    let r = req(&app, "POST", "/setup/create", HOST, Some(&cookie), &[("csrf", &csrf), ("coordinator", "http://127.0.0.1:9"), ("name", "n"), ("email", "e@x.y"), ("backup", "1")]).await;
-    assert_eq!(r.location.as_deref(), Some("/setup"));
-    assert!(r_body(&app, &cookie, "/setup").await.contains("Not set up"));
-    assert!(!setup::is_set_up(&dir));
+    // A failed setup says why, keeps what was typed, and stays in setup.
+    let csrf = csrf_of(&r_body(&app, &cookie, "/setup?flow=create").await);
+    let r = req(&app, "POST", "/setup/create", HOST, Some(&cookie), &[("csrf", &csrf), ("coordinator", "http://127.0.0.1:9"), ("name", "n"), ("email", "e@x.y"), ("invite", "SPKT-1"), ("backup", "1")]).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.body.contains("Not set up") && r.body.contains(r#"value="e@x.y""#) && r.body.contains(r#"value="SPKT-1""#), "{}", r.body);
+    assert!(!setup::is_set_up(&dir) && setup::pending_step(&dir).is_none());
 }
 
 async fn r_body(app: &Router, cookie: &str, path: &str) -> String {
@@ -318,7 +322,7 @@ async fn restore_conflicts_are_asked_on_the_task_page() {
 /// A set-up donate-only device (no master key) whose coordinator can't be reached.
 fn set_up_donor_only(dir: &Path) {
     let created = AccountCreated { account_id: "a".repeat(32), device_id: "d".repeat(64) };
-    let dev = setup::NewDevice { name: "nas".into(), can_backup: false, donate_bytes: 1_000_000 };
+    let dev = setup::NewDevice { name: "nas".into(), can_backup: false, donates: true, donate_bytes: 1_000_000 };
     let mut cfg = setup::config("http://127.0.0.1:9", &created, &dev.registration(), dev.donate_bytes);
     cfg.locations = Vec::new();
     State::create(dir, cfg, &DeviceKey::generate(), None).unwrap();
@@ -477,4 +481,63 @@ async fn the_stars_badge_and_page_show_the_last_check_in() {
     assert_eq!((ok.status(), ok.headers()["content-type"].to_str().unwrap()), (StatusCode::OK, "font/woff2"));
     assert_eq!(font("/fonts/archivo-400.woff2", "evil.example:7999").await.status(), StatusCode::FORBIDDEN);
     assert_eq!(font("/fonts/other.woff2", HOST).await.status(), StatusCode::NOT_FOUND);
+}
+
+/// Setup's steps after the device exists are remembered: every page leads
+/// back to the step, the kit is gated on the tick, and the last step hands
+/// the device over.
+#[tokio::test]
+async fn setup_resumes_at_its_step() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("state");
+    set_up(&dir, true);
+    setup::set_step(&dir, Some((setup::Flow::Create, setup::Step::Kit))).unwrap();
+    let (ctl, mut rx) = ServiceCtl::channel();
+    let (app, secret, ctx) = sparepact_agent::app::test_router_ctx(dir.clone(), ctl, PORT).unwrap();
+    let d2 = dir.clone();
+    tokio::spawn(async move {
+        while let Some(r) = rx.recv().await {
+            if let SvcRequest::Apply(f, reply) = r {
+                let mut st = State::load(&d2).unwrap();
+                let _ = reply.send(f(&mut st));
+            }
+        }
+    });
+    let cookie = login(&app, &secret).await;
+    // Home and the other pages lead to the step.
+    assert_eq!(req(&app, "GET", "/", HOST, Some(&cookie), &[]).await.location.as_deref(), Some("/setup"));
+    assert_eq!(req(&app, "GET", "/setup", HOST, Some(&cookie), &[]).await.location.as_deref(), Some("/setup/kit"));
+    assert_eq!(req(&app, "GET", "/setup/donate", HOST, Some(&cookie), &[]).await.location.as_deref(), Some("/setup/kit"));
+    // After a restart the kit isn't anywhere: offer a new one.
+    let page = r_body(&app, &cookie, "/setup/kit").await;
+    assert!(page.contains("Make a new kit") && page.contains("I saved the kit shown before"), "{page}");
+    *ctx.kit.lock().unwrap() = Some(("SPR1-TEST-CODE".into(), true));
+    let page = r_body(&app, &cookie, "/setup/kit").await;
+    assert!(page.contains("SPR1-TEST-CODE") && page.contains(r#"data-kit="download""#) && page.contains(r#"data-kit="print""#) && page.contains("required data-gate"));
+    // The rail: Account done, the kit now, then folders and donate.
+    assert!(page.contains(r#"<li class="done"><i>"#) && page.contains(r#"aria-current="step"><i>2</i><span>Recovery kit"#) && page.contains("<span>Donate</span>"));
+    let csrf = csrf_of(&page);
+    let r = req(&app, "POST", "/setup/kit", HOST, Some(&cookie), &[("csrf", &csrf)]).await;
+    assert_eq!(r.location.as_deref(), Some("/setup/kit"), "no tick, no step");
+    let r = req(&app, "POST", "/setup/kit", HOST, Some(&cookie), &[("csrf", &csrf), ("saved", "1")]).await;
+    assert_eq!(r.location.as_deref(), Some("/setup/folders"));
+    assert!(ctx.kit.lock().unwrap().is_none(), "the kit is forgotten once saved");
+    // Folders: a picked one is added with the junk skipped.
+    let docs = tmp.path().join("Docs");
+    std::fs::create_dir_all(&docs).unwrap();
+    std::fs::write(docs.join("a.txt"), vec![0u8; 5000]).unwrap();
+    let page = r_body(&app, &cookie, &format!("/setup/folders?pick={}", docs.display())).await;
+    assert!(page.contains("Docs") && page.contains("Another folder"), "{page}");
+    let r = req(&app, "POST", "/setup/folders", HOST, Some(&cookie), &[("csrf", &csrf), ("f0", &docs.display().to_string()), ("junk", "1")]).await;
+    assert_eq!(r.location.as_deref(), Some("/setup/donate"));
+    let st = State::load(&dir).unwrap();
+    assert!(st.config.folders.iter().any(|f| f.path == docs.canonicalize().unwrap() && f.builtin_skips));
+    // Donate: the slider and the number, then out of setup.
+    let page = r_body(&app, &cookie, "/setup/donate").await;
+    assert!(page.contains(r#"type="range""#) && page.contains("Start backing up"), "{page}");
+    let r = req(&app, "POST", "/setup/donate", HOST, Some(&cookie), &[("csrf", &csrf), ("gb", "0.002")]).await;
+    assert_eq!(r.location.as_deref(), Some("/"));
+    assert_eq!(setup::pending_step(&dir), None);
+    assert_eq!(State::load(&dir).unwrap().config.offered_bytes, 2_000_000);
+    assert_eq!(req(&app, "GET", "/", HOST, Some(&cookie), &[]).await.status, StatusCode::OK);
 }

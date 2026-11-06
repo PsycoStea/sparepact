@@ -25,12 +25,97 @@ pub fn is_set_up(dir: &Path) -> bool {
     dir.join("config.json").exists()
 }
 
+/// The app's setup steps after the device exists (kit, folders, donate),
+/// remembered so a reload or a closed tab resumes there. Holds only the
+/// flow and the step's name, never the recovery kit.
+const STEP_FILE: &str = "setup-step";
+
+/// How the device was set up, and the step the app's setup is at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Flow {
+    Create,
+    Join,
+    Recover,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    Kit,
+    Folders,
+    Donate,
+}
+
+impl Flow {
+    pub fn name(self) -> &'static str {
+        match self {
+            Flow::Create => "create",
+            Flow::Join => "join",
+            Flow::Recover => "recover",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Flow> {
+        [Flow::Create, Flow::Join, Flow::Recover].into_iter().find(|f| f.name() == s)
+    }
+
+    /// The steps after the form, in order: a device that doesn't back up
+    /// picks no folders; a recovery offers a restore instead.
+    pub fn steps(self, backs_up: bool) -> Vec<Step> {
+        let mut v = Vec::new();
+        if self != Flow::Join {
+            v.push(Step::Kit);
+        }
+        if backs_up && self != Flow::Recover {
+            v.push(Step::Folders);
+        }
+        v.push(Step::Donate);
+        v
+    }
+}
+
+impl Step {
+    pub fn name(self) -> &'static str {
+        match self {
+            Step::Kit => "kit",
+            Step::Folders => "folders",
+            Step::Donate => "donate",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Step> {
+        [Step::Kit, Step::Folders, Step::Donate].into_iter().find(|f| f.name() == s)
+    }
+}
+
+/// The step the app's setup is at, if it isn't finished.
+pub fn pending_step(dir: &Path) -> Option<(Flow, Step)> {
+    let s = std::fs::read_to_string(dir.join(STEP_FILE)).ok()?;
+    let (f, st) = s.trim().split_once(' ')?;
+    Some((Flow::parse(f)?, Step::parse(st)?))
+}
+
+/// Remembers the step (`None`: setup is finished).
+pub fn set_step(dir: &Path, at: Option<(Flow, Step)>) -> Result<()> {
+    let p = dir.join(STEP_FILE);
+    match at {
+        Some((f, s)) => std::fs::write(&p, format!("{} {}\n", f.name(), s.name()))?,
+        None => match std::fs::remove_file(&p) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        },
+    }
+    Ok(())
+}
+
 /// What a new device does.
 #[derive(Clone, Debug)]
 pub struct NewDevice {
     pub name: String,
     pub can_backup: bool,
-    /// Space to donate (0: none).
+    /// Registered as a donor. The app's setup registers every device as one
+    /// and asks how much later: the flag can't change after registration.
+    pub donates: bool,
+    /// Space to donate (0: none yet).
     pub donate_bytes: u64,
 }
 
@@ -40,12 +125,12 @@ impl NewDevice {
             name: self.name.trim().to_string(),
             platform: std::env::consts::OS.to_string(),
             can_backup: self.can_backup,
-            can_donate: self.donate_bytes > 0,
+            can_donate: self.donates,
         }
     }
 
     fn check(&self) -> Result<()> {
-        if !self.can_backup && self.donate_bytes == 0 {
+        if !self.can_backup && !self.donates {
             bail!("a device must back up, donate, or both");
         }
         if self.name.trim().is_empty() || self.name.len() > 100 {

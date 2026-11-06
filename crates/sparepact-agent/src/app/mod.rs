@@ -82,6 +82,22 @@ pub struct AppCtx {
     /// The account's standing from the service's last check-in (the stars
     /// badge on every page); `None` until the first one.
     pub standing: SharedStanding,
+    /// The recovery kit setup just made (encoded, and whether it holds the
+    /// master key), until the user ticks that it's saved. Memory only: after
+    /// a restart the kit step makes a new one.
+    pub kit: Mutex<Option<(String, bool)>>,
+    /// Folder sizes counted for setup's folder and donate steps.
+    pub sizes: Arc<Mutex<HashMap<PathBuf, FolderCount>>>,
+}
+
+/// A folder being counted: so far, and whether it's finished (or stopped at
+/// the time limit, so the numbers are a floor).
+#[derive(Clone, Copy, Default)]
+pub struct FolderCount {
+    pub bytes: u64,
+    pub files: u64,
+    pub done: bool,
+    pub cut: bool,
 }
 
 pub type Ctx = Arc<AppCtx>;
@@ -143,6 +159,8 @@ pub async fn start(dir: PathBuf, ctl: ServiceCtl, standing: SharedStanding) -> R
         endpoint: tokio::sync::OnceCell::new(),
         asking: Mutex::new(None),
         standing,
+        kit: Mutex::new(None),
+        sizes: Arc::default(),
     });
     let app = router(ctx);
     info!(%port, "the app's page is at http://127.0.0.1:{port}/ (open it with `sparepact-agent app`)");
@@ -172,6 +190,8 @@ pub fn test_router_ctx(dir: PathBuf, ctl: ServiceCtl, port: u16) -> Result<(Rout
         endpoint: tokio::sync::OnceCell::new(),
         asking: Mutex::new(None),
         standing: SharedStanding::default(),
+        kit: Mutex::new(None),
+        sizes: Arc::default(),
     });
     Ok((router(ctx.clone()), secret, ctx))
 }
@@ -216,7 +236,11 @@ fn router(ctx: Ctx) -> Router {
         .route("/setup/create", post(pages::setup_create))
         .route("/setup/join", post(pages::setup_join))
         .route("/setup/recover", post(pages::setup_recover))
-        .route("/setup/done", post(pages::setup_done))
+        .route("/setup/kit", get(pages::setup_kit).post(pages::setup_kit_saved))
+        .route("/setup/kit/new", post(pages::setup_kit_new))
+        .route("/setup/folders", get(pages::setup_folders).post(pages::setup_folders_save))
+        .route("/setup/sizes", get(pages::setup_sizes))
+        .route("/setup/donate", get(pages::setup_donate).post(pages::setup_donate_save))
         .with_state(ctx)
 }
 
@@ -502,6 +526,41 @@ button,a.button{cursor:pointer;font-weight:500;font-size:var(--fs-sm);padding:7p
 a.button{display:inline-block;text-decoration:none}button.plain,a.button.plain{background:var(--surface);color:var(--text);border-color:var(--line)}
 form.inline{display:inline}label{margin-right:10px}
 .row{display:flex;flex-wrap:wrap;gap:var(--s2);align-items:center}
+input[type=checkbox],input[type=radio]{accent-color:var(--text)}button[disabled]{opacity:.45;cursor:not-allowed}button[disabled]:active{transform:none}
+.lead{color:var(--muted);margin:var(--s2) 0 var(--s5);max-width:60ch}
+.choices{display:grid;gap:var(--s3)}
+a.choice{display:flex;gap:var(--s4);align-items:flex-start;background:var(--surface);color:var(--text);border-radius:var(--r);padding:var(--s4) var(--s5);text-decoration:none}
+a.choice:hover{box-shadow:inset 0 0 0 1px var(--line)}
+.choice svg{width:22px;height:22px;flex:none;margin-top:2px;color:var(--muted)}
+.choice b{display:block;font-weight:600;font-size:var(--fs-lg)}.choice span{color:var(--muted);font-size:var(--fs-sm)}
+.formcard{background:var(--surface);border-radius:var(--r);padding:var(--s5)}.formcard .field + .field{margin-top:var(--s3)}
+.formcard label.stack{font-weight:500;font-size:var(--fs-sm)}.formcard label.stack input{font-size:var(--fs-md);font-weight:400}
+.formcard.list{padding:var(--s2) 0}
+.hint{font-size:var(--fs-sm);color:var(--muted);margin:2px 0 0}
+.formacts{display:flex;gap:var(--s2);flex-wrap:wrap;align-items:center;margin-top:var(--s5)}
+.kitbox{background:var(--bg);border-radius:var(--r);padding:var(--s4);margin:0 0 var(--s3)}
+label.check{display:flex;gap:var(--s3);align-items:flex-start;margin:0}.check input{margin-top:4px}
+.pickrow{display:flex;gap:var(--s3);align-items:center;padding:var(--row-y) var(--row-x);margin:0;cursor:pointer}
+.pickrow input{margin:0}.pickrow .item-main{display:flex;flex-direction:column}
+.counting{color:var(--muted);font-size:var(--fs-sm)}.counting::after{content:"\2026"}
+.total{display:flex;justify-content:space-between;gap:var(--s3);padding:var(--s3) var(--row-x) var(--s1);border-top:1px solid var(--line);margin-top:var(--s2);font-weight:500}
+.split2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--s3)}
+.range{-webkit-appearance:none;appearance:none;width:100%;height:24px;margin:var(--s3) 0 0;padding:0;border:0;border-radius:0;background:transparent;cursor:pointer;--p:50%}
+.range::-webkit-slider-runnable-track{height:8px;border-radius:4px;background:linear-gradient(to right,var(--accent) var(--p),var(--line) var(--p))}
+.range::-moz-range-track{height:8px;border-radius:4px;background:linear-gradient(to right,var(--accent) var(--p),var(--line) var(--p))}
+.range::-webkit-slider-thumb{-webkit-appearance:none;width:22px;height:22px;margin-top:-7px;border-radius:50%;background:var(--surface);border:2px solid var(--text);transition:transform var(--dur-press) var(--ease-out)}
+.range::-moz-range-thumb{width:18px;height:18px;border-radius:50%;background:var(--surface);border:2px solid var(--text)}
+.range:active::-webkit-slider-thumb{transform:scale(1.1)}.range:focus-visible{outline:2px solid var(--text);outline-offset:4px}
+.ends{display:flex;justify-content:space-between;gap:var(--s3);font-size:var(--fs-xs);color:var(--muted)}
+.covers{margin:var(--s3) 0 0}
+.railwrap{display:grid;grid-template-columns:200px minmax(0,1fr);gap:var(--s6);align-items:start}
+.rail{list-style:none;margin:var(--s2) 0 0;padding:0;position:sticky;top:var(--s5)}
+.rail li{display:flex;gap:var(--s3);align-items:center;padding:7px 0;font-size:var(--fs-sm);color:var(--muted)}
+.rail li i{width:22px;height:22px;border-radius:50%;display:grid;place-items:center;font-style:normal;font-size:var(--fs-xs);font-weight:600;background:var(--surface);flex:none}
+.rail li[aria-current=step]{color:var(--text);font-weight:600}.rail li[aria-current=step] i{background:var(--accent);color:var(--on-accent)}
+.rail li.done i{background:var(--text);color:var(--surface)}
+.bare.one{max-width:680px}.bare.two{max-width:960px}
+@media print{.noprint,.rail,.bare > .word{display:none}.railwrap{display:block}}
 
 @media (max-width:900px){.cols{grid-template-columns:minmax(0,1fr)}}
 @media (max-width:760px){
@@ -511,6 +570,7 @@ form.inline{display:inline}label{margin-right:10px}
 .side .nav[aria-current=page]::before{left:var(--s2);right:var(--s2);top:auto;bottom:-6px;width:auto;height:2px;border-radius:1px}
 .main{padding:var(--s5) var(--s4) var(--s7)}.mainbar{margin:calc(-1 * var(--s3)) 0 var(--s2)}
 .item-st{width:auto}td,th{padding:5px 4px}
+.railwrap{grid-template-columns:minmax(0,1fr);gap:var(--s3)}.rail{position:static;display:flex;gap:var(--s3);overflow-x:auto}.rail li span{display:none}.rail li[aria-current=step] span{display:inline}.split2{grid-template-columns:minmax(0,1fr)}
 }
 @media (max-width:480px){.ladder .item{flex-wrap:wrap}.ladder .item-main{flex-basis:100%}.ladder .item-val{max-width:none;text-align:left}.item:has(> .item-val form,> .item-val a.button){flex-wrap:wrap}.item:has(> .item-val form,> .item-val a.button) > .item-main{flex-basis:100%}.item:has(> .item-val form,> .item-val a.button) > .item-val{text-align:left}.stackv{flex-direction:row;align-items:center;gap:var(--s3)}.item.folder{flex-wrap:wrap}.item.folder .item-main{flex-basis:100%}.item.folder .item-size{text-align:left;min-width:0}.item-val{white-space:normal}}
 @media (prefers-reduced-motion:reduce){*:not(.bar > i),*::before,*::after{transition:none!important}details.more[open] > :not(summary){animation:sp-fade 150ms ease-out}.hero.arrived{animation:sp-fade 150ms ease-out}@keyframes sp-fade{from{opacity:0}}}
@@ -573,7 +633,12 @@ const HEAD: &str = r#"<!doctype html><html lang="en"><head><meta charset="utf-8"
 
 /// A page without navigation (login problems, setup).
 pub fn shell_bare(title: &str, inner: &str) -> String {
-    format!(r#"{HEAD}<title>{t}</title><style>{CSS}</style></head><body><main class="bare"><span class="word">Sparepact</span>{inner}</main></body></html>"#, t = esc(title))
+    shell_bare_as("bare", title, inner)
+}
+
+/// [`shell_bare`] with the page's classes (setup's widths: `bare one`, `bare two`).
+pub fn shell_bare_as(class: &str, title: &str, inner: &str) -> String {
+    format!(r#"{HEAD}<title>{t}</title><style>{CSS}</style></head><body><main class="{class}"><span class="word">Sparepact</span>{inner}</main></body></html>"#, t = esc(title))
 }
 
 /// A page with navigation, the flash message first. A donate-only device

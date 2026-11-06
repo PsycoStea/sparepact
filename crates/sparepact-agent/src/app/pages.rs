@@ -28,7 +28,7 @@ use crate::{
     limits::{self, Days, Rate},
     locations::{Locations, Reservation},
     recovery::Kit,
-    setup::{self, NewDevice},
+    setup::{self, Flow, NewDevice, Step},
     standing::size,
     state::State,
 };
@@ -83,8 +83,10 @@ fn urlenc(s: &str) -> String {
         .collect()
 }
 
+/// The device, once it's set up and setup's steps are done (until then
+/// every page leads back to setup).
 fn load(ctx: &Ctx) -> Option<State> {
-    setup::is_set_up(&ctx.dir).then(|| State::load(&ctx.dir).ok()).flatten()
+    (setup::is_set_up(&ctx.dir) && setup::pending_step(&ctx.dir).is_none()).then(|| State::load(&ctx.dir).ok()).flatten()
 }
 
 fn coordinator(state: &State) -> Result<Coordinator> {
@@ -2246,47 +2248,71 @@ pub async fn pending_cancel(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<Id
     see_other("/")
 }
 
-fn kit_page(kit: &Kit, intro: &str, done_action: Option<&str>, me_csrf: Option<&str>) -> String {
-    let backs_up = kit.master.is_some();
-    let next = match (done_action, me_csrf) {
-        (Some(action), Some(csrf)) => format!(
-            r#"<form method="post" action="{action}"><input type="hidden" name="csrf" value="{}"><div class="field"><label><input type="checkbox" name="saved" value="1" required> I've saved my recovery kit somewhere safe</label></div><div class="field"><button>Continue</button></div></form>"#,
-            esc(csrf)
-        ),
-        _ => r#"<div class="acts"><a class="button" href="/devices">I've saved it</a></div>"#.into(),
-    };
+/// The recovery kit with Copy, Download and Print (`KIT_JS`).
+fn kit_box(code: &str, backs_up: bool) -> String {
+    let what = if backs_up { "your account and your files" } else { "your account" };
+    let file = format!(
+        "Sparepact recovery kit\r\n\r\n{code}\r\n\r\nIf every computer on the account is lost, this is the only way back to {what}. Sparepact can't reset it or send it to you. Keep it private: anyone who has it can {}.\r\n",
+        if backs_up { "open your backups" } else { "get into your account" }
+    );
     format!(
-        r#"<div class="pagehead"><h1>Your recovery kit</h1><p class="meta">{intro}</p></div><div class="card"><div class="code" id="kit">{}</div><div class="acts"><button type="button" class="plain" aria-live="polite" onclick="navigator.clipboard&&navigator.clipboard.writeText(document.getElementById('kit').textContent).then(()=>{{this.textContent='Copied';setTimeout(()=>{{this.textContent='Copy'}},2000)}})">Copy</button></div></div>
-<div class="card"><p class="card-t warn">Shown only now</p><p class="meta">Save it in a password manager or on paper. {}Anyone who has it can do the same, so keep it private.</p></div>{next}"#,
-        esc(&kit.encode()),
-        if backs_up { "If every device is lost, it gets you back in and decrypts your backups; without it nobody can. " } else { "If every device is lost, it gets you back into your account. " },
+        r#"<div class="kitbox"><div class="code" id="kit">{}</div></div>
+<div class="row noprint"><button type="button" class="plain" data-kit="copy" aria-live="polite">Copy</button><button type="button" class="plain" data-kit="download" data-text="{}">Download as a file</button><button type="button" class="plain" data-kit="print">Print</button></div>
+<p class="hint">Keep it in a password manager, or on paper somewhere safe. Anyone who has it can {}.</p>"#,
+        esc(code),
+        esc(&file),
+        if backs_up { "open your backups" } else { "get into your account" }
     )
+}
+
+/// The kit's buttons, and setup's ticks that a Continue waits for
+/// (`data-gate`: the button's id; without JavaScript the tick is `required`).
+const KIT_JS: &str = r#"<script>
+document.addEventListener('click', e => {
+  const b = e.target.closest('[data-kit]');
+  if (!b) return;
+  const code = document.getElementById('kit').textContent;
+  if (b.dataset.kit === 'copy') {
+    if (navigator.clipboard) navigator.clipboard.writeText(code).then(() => { b.textContent = 'Copied'; setTimeout(() => { b.textContent = 'Copy' }, 2000) });
+  } else if (b.dataset.kit === 'download') {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([b.dataset.text], { type: 'text/plain' }));
+    a.download = 'sparepact-recovery-kit.txt';
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  } else if (b.dataset.kit === 'print') window.print();
+});
+document.querySelectorAll('[data-gate]').forEach(c => {
+  const go = document.getElementById(c.dataset.gate);
+  const set = () => { go.disabled = !c.checked };
+  set(); c.addEventListener('change', set);
+});
+</script>"#;
+
+fn kit_lead(backs_up: bool) -> &'static str {
+    if backs_up {
+        "If every computer on this account is lost, this line is the only way back to your account and your files. Sparepact can't reset it or send it to you."
+    } else {
+        "If every computer on this account is lost, this line is the only way back into your account. Sparepact can't reset it or send it to you."
+    }
 }
 
 pub async fn new_kit(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<CsrfOnly>) -> Response {
     checked!(ctx, me, f.csrf);
     let Some(state) = load(&ctx) else { return see_other("/setup") };
-    let r: Result<(Kit, RecoveryCodeSet)> = async {
-        let master = if state.config.can_backup { Some(state.master_key()?) } else { None };
-        let kit = Kit::new(master);
-        let c = coordinator(&state)?;
-        let set = tokio::time::timeout(
-            COORD_TIMEOUT,
-            c.send::<_, RecoveryCodeSet>("POST", "/v0/recovery-code", Some(&SetRecoveryCode { recovery_code: kit.code_hex() })),
-        )
-        .await
-        .context("the coordinator didn't answer in time")??;
-        Ok((kit, set))
-    }
-    .await;
-    match r {
+    match make_kit(&state).await {
         Ok((kit, set)) => {
             let intro = if set.pending.is_some() {
                 "It replaces your old kit in 24 hours (your other devices can cancel that). Until then the old one still works, so keep both."
             } else {
                 "It's in effect now."
             };
-            page(&me, &state, "Recovery kit", "/devices", &kit_page(&kit, intro, None, None))
+            let h = format!(
+                r#"<div class="pagehead"><h1>Your new recovery kit</h1><p class="meta">{intro}</p></div><p class="lead">{}</p><div class="formcard">{}<div class="formacts noprint"><a class="button" href="/devices">I've saved it</a></div></div>{KIT_JS}"#,
+                kit_lead(kit.master.is_some()),
+                kit_box(&kit.encode(), kit.master.is_some())
+            );
+            page(&me, &state, "Recovery kit", "/devices", &h)
         }
         Err(e) => {
             ctx.flash(&me, format!("No new kit: {}", esc(&crate::coord::plain(&e))));
@@ -2295,40 +2321,155 @@ pub async fn new_kit(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<CsrfOnly>
     }
 }
 
-// ----------------------------------------------------------------- setup
+/// A new kit for this account, sent to the coordinator. The first kit
+/// takes effect at once; a replacement waits 24 hours (`set.pending`).
+async fn make_kit(state: &State) -> Result<(Kit, RecoveryCodeSet)> {
+    let master = if state.config.can_backup { Some(state.master_key()?) } else { None };
+    let kit = Kit::new(master);
+    let c = coordinator(state)?;
+    let set = tokio::time::timeout(
+        COORD_TIMEOUT,
+        c.send::<_, RecoveryCodeSet>("POST", "/v0/recovery-code", Some(&SetRecoveryCode { recovery_code: kit.code_hex() })),
+    )
+    .await
+    .context("the coordinator didn't answer in time")??;
+    Ok((kit, set))
+}
 
-pub async fn setup(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
-    if setup::is_set_up(&ctx.dir) {
-        return see_other("/");
+// ----------------------------------------------------------------- setup
+//
+// Choose, then one form; the device exists once the form is sent. After
+// it, the remembered steps (setup::Step): the kit, the folders, the space
+// to donate. The service's work starts with the device, so the later steps
+// change it like the other pages do (design/DESIGN.md, round 3).
+
+fn step_label(flow: Flow, s: Step) -> &'static str {
+    match (flow, s) {
+        (Flow::Recover, Step::Kit) => "New recovery kit",
+        (_, Step::Kit) => "Recovery kit",
+        (_, Step::Folders) => "Folders",
+        (_, Step::Donate) => "Donate",
     }
-    let c = csrf_input(&me);
-    let coord = setup::DEFAULT_COORDINATOR;
-    let name = esc(&setup::default_name());
-    let device = format!(
-        r#"<div class="field"><label class="stack">This device's name <input class="wide" type="text" name="name" value="{name}" required maxlength="100"></label></div>
-<div class="field"><label><input type="checkbox" name="backup" value="1" checked> Back up folders on this device</label></div>
-<div class="field"><label>Donate <input class="short" type="number" name="donate_gb" step="any" min="0" value="0"> GB of this computer's space</label></div>"#
+}
+
+/// The numbered steps beside setup: the form, then the flow's steps; `at`
+/// counts from the form (0).
+fn rail(flow: Flow, backs_up: bool, at: usize) -> String {
+    let first = match flow {
+        Flow::Join => "This computer",
+        _ => "Account",
+    };
+    let labels: Vec<&str> = std::iter::once(first).chain(flow.steps(backs_up).into_iter().map(|s| step_label(flow, s))).collect();
+    let mut r = String::from(r#"<ol class="rail" aria-label="Setup steps">"#);
+    for (i, l) in labels.iter().enumerate() {
+        let (class, cur, mark) = match i.cmp(&at) {
+            std::cmp::Ordering::Less => (r#" class="done""#, "", "\u{2713}".to_string()),
+            std::cmp::Ordering::Equal => ("", r#" aria-current="step""#, (i + 1).to_string()),
+            std::cmp::Ordering::Greater => ("", "", (i + 1).to_string()),
+        };
+        write!(r, r#"<li{class}{cur}><i>{mark}</i><span>{l}</span></li>"#).unwrap();
+    }
+    r.push_str("</ol>");
+    r
+}
+
+fn setup_page(title: &str, rail: &str, inner: &str) -> Response {
+    html(super::shell_bare_as("bare two", title, &format!(r#"<div class="railwrap">{rail}<div>{inner}</div></div>"#)))
+}
+
+#[derive(Deserialize, Default)]
+pub struct SetupQuery {
+    #[serde(default)]
+    flow: String,
+}
+
+pub async fn setup(AxState(ctx): AxState<Ctx>, me: Me, Query(q): Query<SetupQuery>) -> Response {
+    if setup::is_set_up(&ctx.dir) {
+        return match setup::pending_step(&ctx.dir) {
+            Some((_, s)) => see_other(&format!("/setup/{}", s.name())),
+            None => see_other("/"),
+        };
+    }
+    if let Some(flow) = Flow::parse(&q.flow) {
+        return setup_form(&me, flow, None, me.flash.as_deref());
+    }
+    let choice = |flow: &str, icon: &str, title: &str, sub: &str| {
+        format!(r#"<a class="choice" href="/setup?flow={flow}">{}<div><b>{title}</b><span>{sub}</span></div></a>"#, super::svg(icon))
+    };
+    let flash = me.flash.as_deref().map_or(String::new(), |f| format!(r#"<div class="flash">{f}</div>"#));
+    let inner = format!(
+        r#"{flash}<h1>Set up Sparepact</h1>
+<p class="lead">Sparepact keeps copies of your folders, encrypted, on other people's spare disk space, in return for some of yours. Nobody else can read your files.</p>
+<div class="choices">{}{}{}</div>"#,
+        choice("create", r#"<path d="M12 5v14M5 12h14"/>"#, "New to Sparepact", "Create an account. During the alpha you need an invite code."),
+        choice(
+            "join",
+            r#"<path d="M9 15 15 9"/><path d="M10 6.5 12 4.6a4 4 0 0 1 5.7 5.7L15.8 12"/><path d="M14 17.5 12 19.4a4 4 0 0 1-5.7-5.7L8.2 12"/>"#,
+            "Add this computer to my account",
+            "Use the code from Devices on one of your other computers."
+        ),
+        choice("recover", r#"<circle cx="8" cy="15" r="4"/><path d="m11 12 9-9M17 6l3 3"/>"#, "I lost every device", "Get back in with your recovery kit, then restore your files."),
+    );
+    html(super::shell_bare_as("bare one", "Set up Sparepact", &inner))
+}
+
+/// One of the three forms, with what was typed and why it failed after a
+/// refusal.
+fn setup_form(me: &Me, flow: Flow, f: Option<&SetupForm>, error: Option<&str>) -> Response {
+    let v = |pick: fn(&SetupForm) -> &str| f.map_or(String::new(), |f| esc(pick(f)));
+    let c = csrf_input(me);
+    let name = f.map_or_else(|| esc(&setup::default_name()), |f| esc(&f.name));
+    let backup_on = f.is_none_or(|f| f.backup.is_some());
+    let coord = f.map_or_else(|| setup::DEFAULT_COORDINATOR.to_string(), |f| esc(f.coordinator()));
+    let error = error.map_or(String::new(), |e| format!(r#"<div class="flash">{e}</div>"#));
+    let name_field = format!(
+        r#"<div class="field"><label class="stack">This computer's name <input class="wide" type="text" name="name" value="{name}" required maxlength="100"></label><p class="hint">Shown on Devices, so you can tell your computers apart.</p></div>"#
+    );
+    let backup_field = format!(
+        r#"<div class="field"><label class="check"><input type="checkbox" name="backup" value="1"{}> <span>Back up folders on this computer<br><span class="hint">Untick for a computer that only donates space, like a home server.</span></span></label></div>"#,
+        if backup_on { " checked" } else { "" }
     );
     // Another coordinator (a test or self-hosted one): like `init --coordinator`.
     let advanced = format!(
         r#"<details class="more"><summary>Advanced</summary><div class="field"><label class="stack">Coordinator <input class="wide" type="text" name="coordinator" value="{coord}" required></label></div></details>"#
     );
-    let flash = me.flash.as_deref().map_or(String::new(), |f| format!(r#"<div class="flash">{f}</div>"#));
-    let inner = format!(
-        r#"{flash}<div class="pagehead"><h1>Set up Sparepact</h1><p class="meta">Sparepact backs your folders up, encrypted, onto other people's spare disk space, in return for some of yours.</p></div>
-<section class="sec"><h2>New here: create an account</h2><form class="card" method="post" action="/setup/create">{c}
-<div class="field"><label class="stack">Email <input class="wide" type="text" name="email" required></label></div><div class="field"><label class="stack">Invite code <input class="wide" type="text" name="invite" placeholder="SPKT-…"></label></div>{device}
-{advanced}<div class="field"><button>Create account</button></div></form></section>
-<section class="sec"><h2>Add this computer to your account</h2><form class="card" method="post" action="/setup/join">{c}
-<div class="field"><label class="stack">Code from one of your devices <input class="short" type="text" name="code" inputmode="numeric" required></label></div>
-<div class="field"><label class="stack">Recovery kit (needed to back up) <input class="wide" type="text" name="kit" placeholder="SPR1-…"></label></div>{device}
-{advanced}<div class="field"><button>Join</button></div></form></section>
-<section class="sec"><h2>Lost every device: recover</h2><form class="card" method="post" action="/setup/recover">{c}
-<div class="field"><label class="stack">Recovery kit <input class="wide" type="text" name="kit" placeholder="SPR1-…" required></label></div>
-<div class="field"><label><input type="checkbox" name="keep_devices" value="1"> Keep my other devices (only if they're not lost or stolen)</label></div>{device}
-{advanced}<div class="field"><button>Recover</button></div></form></section>"#
-    );
-    html(shell_bare("Set up Sparepact", &inner))
+    let back = r#"<a class="button plain" href="/setup">Back</a>"#;
+    let (title, body) = match flow {
+        Flow::Create => (
+            "Create your account",
+            format!(
+                r#"<h1>Create your account</h1><form class="formcard" method="post" action="/setup/create">{c}
+<div class="field"><label class="stack">Email <input class="wide" type="email" name="email" value="{}" required autocomplete="email"></label></div>
+<div class="field"><label class="stack">Invite code <input class="wide" type="text" name="invite" value="{}" placeholder="SPKT-…"></label></div>
+{name_field}{backup_field}{advanced}<div class="formacts"><button>Create account</button>{back}</div></form>"#,
+                v(|f| &f.email),
+                v(|f| &f.invite)
+            ),
+        ),
+        Flow::Join => (
+            "Add this computer",
+            format!(
+                r#"<h1>Add this computer</h1><p class="lead">On a computer that's already set up, open Devices and choose "Show a code". The code works for a few minutes.</p><form class="formcard" method="post" action="/setup/join">{c}
+<div class="field"><label class="stack">Code <input class="short" type="text" name="code" value="{}" inputmode="numeric" autocomplete="off" required></label></div>
+<div class="field"><label class="stack">Recovery kit <input class="wide" type="text" name="kit" value="{}" placeholder="SPR1-…" autocomplete="off"></label><p class="hint">Needed to back up from this computer: it carries the key your backups are encrypted with. Not needed for a computer that only donates.</p></div>
+{name_field}{backup_field}{advanced}<div class="formacts"><button>Add this computer</button>{back}</div></form>"#,
+                v(|f| &f.code),
+                v(|f| &f.kit)
+            ),
+        ),
+        Flow::Recover => (
+            "Get back in",
+            format!(
+                r#"<h1>Get back in</h1><p class="lead">Your recovery kit is the line of text you saved when the account was made. With it you get your account and your backups back.</p><form class="formcard" method="post" action="/setup/recover">{c}
+<div class="field"><label class="stack">Recovery kit <input class="wide" type="text" name="kit" value="{}" placeholder="SPR1-…" autocomplete="off" required></label></div>
+<div class="field"><label class="check"><input type="checkbox" name="keep_devices" value="1"{}> <span>Keep my other devices<br><span class="hint">Only if none of them was lost or stolen. Otherwise they're removed from the account.</span></span></label></div>
+{name_field}{backup_field}{advanced}<div class="formacts"><button>Recover</button>{back}</div></form>"#,
+                v(|f| &f.kit),
+                if f.is_some_and(|f| f.keep_devices.is_some()) { " checked" } else { "" }
+            ),
+        ),
+    };
+    setup_page(title, &rail(flow, backup_on, 0), &format!("{error}{body}"))
 }
 
 #[derive(Deserialize)]
@@ -2337,8 +2478,6 @@ pub struct SetupForm {
     coordinator: String,
     name: String,
     backup: Option<String>,
-    #[serde(default)]
-    donate_gb: String,
     #[serde(default)]
     email: String,
     #[serde(default)]
@@ -2351,9 +2490,9 @@ pub struct SetupForm {
 }
 
 impl SetupForm {
+    /// Every device the app sets up is a donor; the donate step says how much.
     fn device(&self) -> NewDevice {
-        let gb: f64 = self.donate_gb.trim().parse().unwrap_or(0.0);
-        NewDevice { name: self.name.clone(), can_backup: self.backup.is_some(), donate_bytes: (gb.max(0.0) * 1e9) as u64 }
+        NewDevice { name: self.name.clone(), can_backup: self.backup.is_some(), donates: true, donate_bytes: 0 }
     }
 
     fn coordinator(&self) -> &str {
@@ -2362,93 +2501,565 @@ impl SetupForm {
     }
 }
 
-fn setup_failed(ctx: &Ctx, me: &Me, e: anyhow::Error) -> Response {
-    ctx.flash(me, format!("Not set up: {}", esc(&crate::coord::plain(&e))));
-    see_other("/setup")
+/// The form sent: remember the first step before the device exists (so it
+/// never shows up without one), start the work, and go there.
+async fn setup_sent(ctx: &Ctx, me: &Me, flow: Flow, f: &SetupForm, r: impl std::future::Future<Output = Result<setup::SetupResult>>) -> Response {
+    let backs_up = f.backup.is_some();
+    let first = flow.steps(backs_up)[0];
+    if let Err(e) = setup::set_step(&ctx.dir, Some((flow, first))) {
+        return setup_form(me, flow, Some(f), Some(&format!("Not set up: {}", esc(&format!("{e:#}")))));
+    }
+    match r.await {
+        Ok(r) => {
+            if let Some(kit) = r.kit {
+                *ctx.kit.lock().unwrap() = Some((kit.encode(), kit.master.is_some()));
+            }
+            ctx.ctl.setup_done().await;
+            see_other(&format!("/setup/{}", first.name()))
+        }
+        Err(e) => {
+            if !setup::is_set_up(&ctx.dir) {
+                let _ = setup::set_step(&ctx.dir, None);
+            }
+            setup_form(me, flow, Some(f), Some(&format!("Not set up: {}", esc(&crate::coord::plain(&e)))))
+        }
+    }
 }
 
 pub async fn setup_create(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<SetupForm>) -> Response {
     checked!(ctx, me, f.csrf);
     if setup::is_set_up(&ctx.dir) {
-        return see_other("/");
+        return see_other("/setup");
     }
     let invite = Some(f.invite.trim().to_string()).filter(|s| !s.is_empty());
-    match setup::create(&ctx.dir, f.coordinator(), &f.email, invite, &f.device()).await {
-        Ok(r) => match r.kit {
-            Some(kit) => html(shell_bare("Your recovery kit", &kit_page(&kit, "Your account is ready.", Some("/setup/done"), Some(&me.csrf)))),
-            None => {
-                ctx.ctl.setup_done().await;
-                see_other("/")
-            }
-        },
-        Err(e) => setup_failed(&ctx, &me, e),
-    }
+    let dev = f.device();
+    let r = setup::create(&ctx.dir, f.coordinator(), &f.email, invite, &dev);
+    setup_sent(&ctx, &me, Flow::Create, &f, r).await
 }
 
 pub async fn setup_join(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<SetupForm>) -> Response {
     checked!(ctx, me, f.csrf);
     if setup::is_set_up(&ctx.dir) {
-        return see_other("/");
+        return see_other("/setup");
     }
     let master = if f.kit.trim().is_empty() {
         None
     } else {
         match Kit::decode(&f.kit) {
             Ok(k) => k.master,
-            Err(e) => return setup_failed(&ctx, &me, e),
+            Err(e) => return setup_form(&me, Flow::Join, Some(&f), Some(&format!("Not set up: {}", esc(&crate::coord::plain(&e))))),
         }
     };
-    match setup::join(&ctx.dir, f.coordinator(), &f.code, master, &f.device()).await {
-        Ok(_) => {
-            ctx.ctl.setup_done().await;
-            ctx.flash(&me, "This device has joined your account.".into());
-            see_other("/")
-        }
-        Err(e) => setup_failed(&ctx, &me, e),
-    }
+    let dev = f.device();
+    let r = setup::join(&ctx.dir, f.coordinator(), &f.code, master, &dev);
+    setup_sent(&ctx, &me, Flow::Join, &f, r).await
 }
 
 pub async fn setup_recover(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<SetupForm>) -> Response {
     checked!(ctx, me, f.csrf);
     if setup::is_set_up(&ctx.dir) {
-        return see_other("/");
+        return see_other("/setup");
     }
-    match setup::recover(&ctx.dir, f.coordinator(), &f.kit, f.keep_devices.is_some(), &f.device()).await {
-        Ok(r) => {
-            let intro = format!(
-                "You're back in{}. Your old recovery kit no longer works; this is the new one.",
-                if r.removed > 0 { format!(" ({} lost device(s) removed)", r.removed) } else { String::new() }
-            );
-            match r.kit {
-                Some(kit) => html(shell_bare("Your recovery kit", &kit_page(&kit, &intro, Some("/setup/done"), Some(&me.csrf)))),
-                None => {
-                    ctx.ctl.setup_done().await;
-                    see_other("/")
-                }
-            }
+    let dev = f.device();
+    let r = setup::recover(&ctx.dir, f.coordinator(), &f.kit, f.keep_devices.is_some(), &dev);
+    let removed = async {
+        let r = r.await?;
+        if r.removed > 0 {
+            ctx.flash(&me, format!("You're back in; {} lost device(s) removed.", r.removed));
         }
-        Err(e) => setup_failed(&ctx, &me, e),
+        Ok(r)
+    };
+    setup_sent(&ctx, &me, Flow::Recover, &f, removed).await
+}
+
+/// The device as setup left it, if setup is at `want`; otherwise where to go.
+fn at_step(ctx: &Ctx, want: Step) -> Result<(Flow, State), Response> {
+    let Some((flow, step)) = setup::pending_step(&ctx.dir).filter(|_| setup::is_set_up(&ctx.dir)) else { return Err(see_other("/setup")) };
+    if step != want {
+        return Err(see_other(&format!("/setup/{}", step.name())));
+    }
+    let state = State::load(&ctx.dir).map_err(|_| see_other("/setup"))?;
+    Ok((flow, state))
+}
+
+fn rail_at(flow: Flow, state: &State, s: Step) -> String {
+    let steps = flow.steps(state.config.can_backup);
+    rail(flow, state.config.can_backup, 1 + steps.iter().position(|x| *x == s).unwrap_or(0))
+}
+
+/// On to the next step, or out of setup after the last one: Home, or
+/// Restore after a recovery.
+fn next_step(ctx: &Ctx, me: &Me, flow: Flow, state: &State, from: Step) -> Response {
+    let steps = flow.steps(state.config.can_backup);
+    let next = steps.iter().position(|s| *s == from).and_then(|i| steps.get(i + 1)).copied();
+    if let Err(e) = setup::set_step(&ctx.dir, next.map(|s| (flow, s))) {
+        ctx.flash(me, format!("Couldn't save the step: {}", esc(&format!("{e:#}"))));
+    }
+    match next {
+        Some(s) => see_other(&format!("/setup/{}", s.name())),
+        None if flow == Flow::Recover && state.config.can_backup => {
+            ctx.flash(me, "You're set up. Pick a folder to restore; its latest backup opens.".into());
+            see_other("/restore")
+        }
+        None => see_other("/"),
     }
 }
 
+pub async fn setup_kit(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
+    let (flow, state) = match at_step(&ctx, Step::Kit) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let c = csrf_input(&me);
+    let flash = me.flash.as_deref().map_or(String::new(), |f| format!(r#"<div class="flash">{f}</div>"#));
+    let kit = ctx.kit.lock().unwrap().clone();
+    let inner = match kit {
+        Some((code, backs_up)) => format!(
+            r#"{flash}<h1>Save your recovery kit</h1><p class="lead">{}</p><div class="formcard">{}
+<form method="post" action="/setup/kit">{c}<div class="field" style="margin-top:var(--s4)"><label class="check"><input type="checkbox" name="saved" value="1" required data-gate="kitnext"> <span>I've saved my recovery kit</span></label></div>
+<div class="formacts noprint"><button id="kitnext">Continue</button></div></form></div>{KIT_JS}"#,
+            kit_lead(backs_up),
+            kit_box(&code, backs_up)
+        ),
+        // Sparepact restarted since the kit was shown: it isn't kept anywhere.
+        None => format!(
+            r#"{flash}<h1>Save your recovery kit</h1><p class="lead">The kit shown before isn't kept anywhere, and Sparepact has restarted since. If you saved it, carry on; if not, make a new one now.</p>
+<form class="formcard" method="post" action="/setup/kit/new">{c}<p class="meta">A new kit replaces the first one after 24 hours; until then both work.</p><div class="formacts"><button>Make a new kit</button></div></form>
+<form class="formcard" method="post" action="/setup/kit" style="margin-top:var(--s3)">{c}<div class="field"><label class="check"><input type="checkbox" name="saved" value="1" required data-gate="kitnext"> <span>I saved the kit shown before</span></label></div><div class="formacts"><button id="kitnext" class="plain">Continue</button></div></form>{KIT_JS}"#
+        ),
+    };
+    setup_page("Your recovery kit", &rail_at(flow, &state, Step::Kit), &inner)
+}
+
+pub async fn setup_kit_new(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<CsrfOnly>) -> Response {
+    checked!(ctx, me, f.csrf);
+    let (_, state) = match at_step(&ctx, Step::Kit) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    match make_kit(&state).await {
+        Ok((kit, set)) => {
+            *ctx.kit.lock().unwrap() = Some((kit.encode(), kit.master.is_some()));
+            if set.pending.is_some() {
+                ctx.flash(&me, "This kit replaces the first one in 24 hours; until then the first one still works.".into());
+            }
+        }
+        Err(e) => ctx.flash(&me, format!("No new kit: {}", esc(&crate::coord::plain(&e)))),
+    }
+    see_other("/setup/kit")
+}
+
 #[derive(Deserialize)]
-pub struct DoneForm {
+pub struct SavedForm {
     csrf: String,
     saved: Option<String>,
 }
 
-pub async fn setup_done(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<DoneForm>) -> Response {
+pub async fn setup_kit_saved(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<SavedForm>) -> Response {
     checked!(ctx, me, f.csrf);
+    let (flow, state) = match at_step(&ctx, Step::Kit) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
     if f.saved.is_none() {
-        return html(shell_bare("Sparepact", "<p>Please save your recovery kit first, then tick the box.</p>"));
+        ctx.flash(&me, "Save your recovery kit first, then tick the box.".into());
+        return see_other("/setup/kit");
     }
-    ctx.ctl.setup_done().await;
-    see_other("/")
+    *ctx.kit.lock().unwrap() = None;
+    next_step(&ctx, &me, flow, &state, Step::Kit)
+}
+
+/// How long one folder is counted before setup settles for "more than".
+const COUNT_LIMIT: Duration = Duration::from_secs(30);
+
+/// Counts `path`'s files and bytes in the background (once), into
+/// `ctx.sizes`. Links aren't followed.
+fn count_folder(ctx: &Ctx, path: &Path) {
+    let sizes = ctx.sizes.clone();
+    {
+        // Counted or counting already: keep that.
+        let mut m = sizes.lock().unwrap();
+        if m.contains_key(path) {
+            return;
+        }
+        m.insert(path.to_path_buf(), super::FolderCount::default());
+    }
+    let root = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let start = std::time::Instant::now();
+        let mut n = super::FolderCount::default();
+        let mut stack = vec![root.clone()];
+        let mut seen = 0u32;
+        while let Some(dir) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+            for e in rd.flatten() {
+                let Ok(md) = e.path().symlink_metadata() else { continue };
+                if md.is_dir() {
+                    stack.push(e.path());
+                } else if md.is_file() {
+                    n.files += 1;
+                    n.bytes += md.len();
+                }
+                seen += 1;
+                if seen.is_multiple_of(2000) {
+                    sizes.lock().unwrap().insert(root.clone(), n);
+                    if start.elapsed() > COUNT_LIMIT {
+                        n.cut = true;
+                        stack.clear();
+                        break;
+                    }
+                }
+            }
+        }
+        n.done = true;
+        sizes.lock().unwrap().insert(root, n);
+    });
+}
+
+/// "3.9 GB · 2,140 files", or "more than …" when the count was cut short.
+fn count_text(c: &super::FolderCount) -> String {
+    let files = if c.files == 1 { "1 file".to_string() } else { format!("{} files", count(c.files)) };
+    if c.cut { format!("more than {} · {files}", size_text(c.bytes)) } else { format!("{} · {files}", size_text(c.bytes)) }
+}
+
+/// Folders setup suggests: the usual ones that exist, ticked, and
+/// Downloads unticked; plus any picked with Browse.
+fn suggested_folders(extra: &[PathBuf]) -> Vec<(PathBuf, bool)> {
+    let mut v: Vec<(PathBuf, bool)> = Vec::new();
+    let mut add = |p: Option<PathBuf>, on: bool| {
+        if let Some(p) = p.filter(|p| p.is_dir()).and_then(|p| p.canonicalize().ok())
+            && !v.iter().any(|(q, _)| *q == p)
+        {
+            v.push((p, on));
+        }
+    };
+    add(dirs::document_dir(), true);
+    add(dirs::picture_dir(), true);
+    add(dirs::desktop_dir(), true);
+    add(dirs::download_dir(), false);
+    for p in extra {
+        add(Some(p.clone()), true);
+    }
+    v
+}
+
+#[derive(Deserialize, Default)]
+pub struct FoldersQuery {
+    /// Folders picked with Browse so far, one per line.
+    #[serde(default)]
+    extra: String,
+    #[serde(default)]
+    pick: String,
+}
+
+pub async fn setup_folders(AxState(ctx): AxState<Ctx>, me: Me, Query(q): Query<FoldersQuery>) -> Response {
+    let (flow, state) = match at_step(&ctx, Step::Folders) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let mut extra: Vec<PathBuf> = q.extra.lines().chain(std::iter::once(q.pick.as_str())).map(str::trim).filter(|s| !s.is_empty()).map(PathBuf::from).collect();
+    extra.dedup();
+    let list = suggested_folders(&extra);
+    let c = csrf_input(&me);
+    let flash = me.flash.as_deref().map_or(String::new(), |f| format!(r#"<div class="flash">{f}</div>"#));
+    let mut rows = String::new();
+    for (i, (p, on)) in list.iter().enumerate() {
+        count_folder(&ctx, p);
+        let now = ctx.sizes.lock().unwrap().get(p).copied().unwrap_or_default();
+        let val = if now.done { format!(r#"<span class="item-sub">{}</span>"#, esc(&count_text(&now))) } else { r#"<span class="counting">counting</span>"#.to_string() };
+        write!(
+            rows,
+            r#"<label class="pickrow"><input type="checkbox" name="f{i}" value="{}"{}><div class="item-main"><span class="item-title">{}</span><span class="item-sub">{}</span></div><div class="item-val" data-size="{}" data-bytes="{}" data-done="{}">{val}</div></label>"#,
+            esc(&p.display().to_string()),
+            if *on { " checked" } else { "" },
+            esc(&folder_name(p)),
+            esc(&p.display().to_string()),
+            esc(&p.display().to_string()),
+            now.bytes,
+            now.done,
+        )
+        .unwrap();
+    }
+    let usual = suggested_folders(&[]);
+    let extra_now: Vec<String> = list.iter().filter(|(p, _)| !usual.iter().any(|(q, _)| q == p)).map(|(p, _)| p.display().to_string()).collect();
+    let then = format!("/setup/folders?extra={}", urlenc(&extra_now.join("\n")));
+    let inner = format!(
+        r#"{flash}<h1>What should this computer back up?</h1>
+<p class="lead">Ticked folders are backed up now, then checked for changes every hour. You can change this any time on Folders.</p>
+<form method="post" action="/setup/folders">{c}<div class="formcard list" data-folders>{rows}
+<a class="item" href="/browse?then={}" style="color:var(--text)">{}<span>Another folder…</span></a>
+<div class="total"><span data-n></span><span class="num" data-total></span></div>
+<div style="padding:0 var(--row-x) var(--s3)"><label class="check"><input type="checkbox" name="junk" value="1" checked> <span class="hint">Leave out junk: caches, temp files, build output</span></label></div></div>
+<div class="formacts"><button>Next</button><button class="plain" name="skip" value="1" formnovalidate>Skip for now</button></div></form>{FOLDERS_JS}"#,
+        urlenc(&then),
+        super::svg(r#"<path d="M12 5v14M5 12h14"/>"#),
+    );
+    setup_page("Folders to back up", &rail_at(flow, &state, Step::Folders), &inner)
+}
+
+/// Fills in the folder sizes as they're counted, and the ticked total.
+const FOLDERS_JS: &str = r#"<script>
+(() => {
+  const box = document.querySelector('[data-folders]');
+  const fmt = b => {
+    const g = b / 1e9;
+    if (b < 1e9) return Math.max(1, Math.round(b / 1e6)) + ' MB';
+    if (g < 100) return g.toFixed(1) + ' GB';
+    if (g < 1000) return Math.round(g) + ' GB';
+    return (g / 1000).toFixed(1) + ' TB';
+  };
+  const total = () => {
+    const on = [...box.querySelectorAll('.pickrow')].filter(r => r.querySelector('input').checked);
+    box.querySelector('[data-n]').textContent = on.length === 1 ? '1 folder' : on.length + ' folders';
+    const t = box.querySelector('[data-total]');
+    if (on.some(r => r.querySelector('[data-size]').dataset.done !== 'true')) t.innerHTML = '<span class="counting">counting</span>';
+    else t.textContent = on.length ? fmt(on.reduce((s, r) => s + +r.querySelector('[data-size]').dataset.bytes, 0)) : '';
+  };
+  box.addEventListener('change', total);
+  total();
+  const poll = async () => {
+    const left = [...box.querySelectorAll('[data-size][data-done="false"]')];
+    if (!left.length) return;
+    try {
+      const d = await (await fetch('/setup/sizes', { cache: 'no-store' })).json();
+      for (const v of left) {
+        const c = d[v.dataset.size];
+        if (c && c.done) { v.dataset.done = 'true'; v.dataset.bytes = c.bytes; v.innerHTML = ''; const s = document.createElement('span'); s.className = 'item-sub'; s.textContent = c.text; v.appendChild(s); }
+      }
+      total();
+    } catch (e) {}
+    setTimeout(poll, 1000);
+  };
+  setTimeout(poll, 1000);
+})();
+</script>"#;
+
+pub async fn setup_sizes(AxState(ctx): AxState<Ctx>, _me: Me) -> Response {
+    let m = ctx.sizes.lock().unwrap().clone();
+    let body: serde_json::Map<String, serde_json::Value> = m
+        .iter()
+        .map(|(p, c)| (p.display().to_string(), serde_json::json!({ "bytes": c.bytes, "done": c.done, "text": count_text(c) })))
+        .collect();
+    axum::response::IntoResponse::into_response((
+        [(axum::http::header::CONTENT_TYPE, "application/json"), (axum::http::header::CACHE_CONTROL, "no-store")],
+        serde_json::Value::Object(body).to_string(),
+    ))
+}
+
+pub async fn setup_folders_save(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<HashMap<String, String>>) -> Response {
+    checked!(ctx, me, f.get("csrf").cloned().unwrap_or_default());
+    let (flow, mut state) = match at_step(&ctx, Step::Folders) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    if !f.contains_key("skip") {
+        let junk = f.contains_key("junk");
+        let mut picked: Vec<(&String, &String)> = f.iter().filter(|(k, _)| k.starts_with('f') && k[1..].parse::<u32>().is_ok()).collect();
+        picked.sort_by_key(|(k, _)| k[1..].parse::<u32>().unwrap_or(0));
+        let mut failed = Vec::new();
+        for (_, p) in picked {
+            if let Err(e) = autobackup::add_folder(&mut state, Path::new(p), Vec::new(), junk) {
+                failed.push(format!("{}: {}", esc(p), esc(&crate::coord::plain(&e))));
+            }
+        }
+        if !failed.is_empty() {
+            ctx.flash(&me, format!("Not added: {}", failed.join("; ")));
+        }
+    }
+    next_step(&ctx, &me, flow, &state, Step::Folders)
+}
+
+/// GB to donate for every GB backed up, from a ratio like "2:1".
+fn give_per_gb(ratio: &str) -> f64 {
+    let (a, b) = ratio.split_once(':').unwrap_or((ratio, "1"));
+    match (a.trim().parse::<f64>(), b.trim().parse::<f64>()) {
+        (Ok(a), Ok(b)) if a > 0.0 && b > 0.0 => a / b,
+        _ => 2.0,
+    }
+}
+
+/// What the donate step offers, in whole GB: the most it allows (keeping a
+/// tenth of the free space, at least 10 GB, for the user), what covers the
+/// folders, and the starting value.
+#[derive(Debug, PartialEq)]
+struct DonatePlan {
+    max: u64,
+    need: u64,
+    start: u64,
+}
+
+fn donate_plan(free: u64, folders: u64, give: f64) -> DonatePlan {
+    let keep = (free / 10).max(10_000_000_000);
+    let max = free.saturating_sub(keep) / 1_000_000_000;
+    let need = (folders as f64 / 1e9 * give).ceil() as u64;
+    let start = if folders == 0 { (max / 2).min(500) } else { need.min(max) };
+    DonatePlan { max, need, start }
+}
+
+pub async fn setup_donate(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
+    let (flow, state) = match at_step(&ctx, Step::Donate) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    // The folders' size, counted in the folders step (or now, briefly).
+    let paths: Vec<PathBuf> = state.config.folders.iter().map(|f| f.path.clone()).collect();
+    for p in &paths {
+        count_folder(&ctx, p);
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let counts = loop {
+        let m = ctx.sizes.lock().unwrap().clone();
+        let c: Vec<super::FolderCount> = paths.iter().map(|p| m.get(p).copied().unwrap_or_default()).collect();
+        if c.iter().all(|c| c.done) || tokio::time::Instant::now() >= deadline {
+            break c;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    let folders: u64 = counts.iter().map(|c| c.bytes).sum();
+    let at_least = counts.iter().any(|c| c.cut || !c.done);
+    let ratio = match coord_get::<AccountStatus>(&state, "/v0/account").await {
+        Ok(AccountStatus { standing: Some(st), .. }) => st.ratio,
+        _ => "2:1".to_string(),
+    };
+    let give = give_per_gb(&ratio);
+    let free = fs4::available_space(&ctx.dir).unwrap_or(0);
+    let plan = donate_plan(free, folders, give);
+    let keep_gb = (free / 1_000_000_000).saturating_sub(plan.max);
+    let c = csrf_input(&me);
+    let flash = me.flash.as_deref().map_or(String::new(), |f| format!(r#"<div class="flash">{f}</div>"#));
+    let gbt = |g: u64| size_text(g * 1_000_000_000);
+    let per = if give.fract() == 0.0 { format!("{give:.0}") } else { format!("{give:.1}") };
+    let numbers = if folders > 0 {
+        format!(
+            r#"<div class="split2"><div class="nums" style="margin:0"><div><b class="num">{}{}</b><span>your folders</span></div></div><div class="nums" style="margin:0"><div><b class="num">{}</b><span>donating that covers them</span></div></div></div>"#,
+            if at_least { "over " } else { "" },
+            size_text(folders),
+            gbt(plan.need)
+        )
+    } else {
+        String::new()
+    };
+    let short = if folders > 0 && plan.need > plan.max {
+        format!(
+            r#"<p class="meta warn" style="margin-top:var(--s4)">This disk has {} free, less than {}.</p><p class="meta">Donating {} here (keeping {} free for you) covers {} of backups. Back up fewer folders for now, or add space on another drive or another computer.</p>"#,
+            size_text(free),
+            gbt(plan.need),
+            gbt(plan.max),
+            gbt(keep_gb),
+            size_text((plan.max as f64 * 1e9 / give) as u64)
+        )
+    } else {
+        String::new()
+    };
+    let last = if folders > 0 { "Start backing up" } else { "Finish" };
+    let inner = format!(
+        r#"{flash}<h1>Donate space in return</h1>
+<p class="lead">At your level you back up 1&nbsp;GB for every {per}&nbsp;GB you donate. Donated space holds other people's encrypted pieces; nobody here can read them.</p>
+<form class="formcard" method="post" action="/setup/donate">{c}{numbers}{short}
+<div data-donate data-max="{max}" data-free="{free_gb}" data-folders="{folders_gb}" data-give="{give}">
+<div class="field" style="margin-top:var(--s4)"><label>Donate <input class="short" type="number" name="gb" min="0" max="{max}" step="1" value="{start}" data-gb> GB</label> <span class="hint">on this computer's disk, {free_txt} free</span></div>
+<input class="range" type="range" min="0" max="{max}" step="1" value="{start}" aria-label="Donate, in GB" data-gb>
+<div class="ends"><span>0&nbsp;GB</span><span>{max_txt}, keeping {keep_txt} free for you</span></div>
+<p class="covers" data-covers></p></div>
+<p class="hint" style="margin-top:var(--s4)">Donating sets the space aside on the disk. You can change it, or add another drive, on Donating.</p>
+<div class="formacts"><button>{last}</button></div></form>{DONATE_JS}"#,
+        max = plan.max,
+        start = plan.start,
+        free_gb = free / 1_000_000_000,
+        folders_gb = folders as f64 / 1e9,
+        free_txt = size_text(free),
+        max_txt = gbt(plan.max),
+        keep_txt = gbt(keep_gb),
+    );
+    setup_page("Donate space", &rail_at(flow, &state, Step::Donate), &inner)
+}
+
+/// Keeps the slider and the number together, and says what the amount
+/// covers.
+const DONATE_JS: &str = r#"<script>
+(() => {
+  const box = document.querySelector('[data-donate]');
+  const max = +box.dataset.max, free = +box.dataset.free, folders = +box.dataset.folders, give = +box.dataset.give;
+  const fmt = n => (n < 100 ? n.toFixed(1).replace(/\.0$/, '') : Math.round(n)) + ' GB';
+  const update = v => {
+    const gb = Math.max(0, Math.min(max, Math.round(+v || 0)));
+    box.querySelectorAll('[data-gb]').forEach(i => { if (i !== document.activeElement || i.type === 'range') if (+i.value !== gb) i.value = gb; });
+    box.querySelector('.range').style.setProperty('--p', (max ? gb / max * 100 : 0) + '%');
+    const covers = gb / give;
+    let line = `Covers <b>${fmt(covers)}</b> of backups · <b>${fmt(Math.max(0, free - gb))}</b> stays free for you`;
+    if (folders > 0) line += covers >= folders ? `<br><span class="ok">Enough for your ${fmt(folders)} of folders</span>` : `<br><span class="warn">Your folders are ${fmt(folders)}: ${fmt(folders - covers)} more than this covers</span>`;
+    box.querySelector('[data-covers]').innerHTML = line;
+  };
+  box.addEventListener('input', e => { if (e.target.matches('[data-gb]')) update(e.target.value); });
+  box.addEventListener('change', e => { if (e.target.type === 'number') { update(e.target.value); e.target.value = Math.max(0, Math.min(max, Math.round(+e.target.value || 0))); } });
+  update(box.querySelector('.range').value);
+})();
+</script>"#;
+
+#[derive(Deserialize)]
+pub struct DonateForm {
+    csrf: String,
+    #[serde(default)]
+    gb: String,
+}
+
+pub async fn setup_donate_save(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<DonateForm>) -> Response {
+    checked!(ctx, me, f.csrf);
+    let (flow, state) = match at_step(&ctx, Step::Donate) {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let gb: f64 = f.gb.trim().parse().unwrap_or(0.0);
+    if !gb.is_finite() || gb < 0.0 {
+        ctx.flash(&me, "Give the space to donate in GB (0 for none for now).".into());
+        return see_other("/setup/donate");
+    }
+    let path = state.pieces_dir();
+    if let Err(e) = ctx.ctl.apply(Box::new(move |st| donate::change(st, LocationChange::Set { path, gb }))).await {
+        ctx.flash(&me, format!("Not saved: {}", esc(&crate::coord::plain(&e))));
+        return see_other("/setup/donate");
+    }
+    next_step(&ctx, &me, flow, &state, Step::Donate)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The donate step's numbers: a tenth of the free space (at least
+    /// 10 GB) stays free; the start covers the folders when it fits.
+    #[test]
+    fn donate_step_numbers() {
+        assert_eq!(give_per_gb("2:1"), 2.0);
+        assert_eq!(give_per_gb("3:2"), 1.5);
+        assert_eq!(give_per_gb("nonsense"), 2.0);
+        // 412 GB free, 29.7 GB of folders at 2:1: keep 41, start at 60.
+        assert_eq!(donate_plan(412_000_000_000, 29_700_000_000, 2.0), DonatePlan { max: 370, need: 60, start: 60 });
+        // Too little space: start at the most it allows.
+        assert_eq!(donate_plan(240_000_000_000, 310_000_000_000, 2.0), DonatePlan { max: 216, need: 620, start: 216 });
+        // Nothing to cover (donate-only, or no folders yet): half of it, at most 500 GB.
+        assert_eq!(donate_plan(412_000_000_000, 0, 2.0).start, 185);
+        assert_eq!(donate_plan(9_000_000_000_000, 0, 2.0).start, 500);
+        // A nearly full disk offers nothing.
+        assert_eq!(donate_plan(8_000_000_000, 1, 2.0), DonatePlan { max: 0, need: 1, start: 0 });
+    }
+
+    #[test]
+    fn setup_steps_per_flow() {
+        assert_eq!(Flow::Create.steps(true), [Step::Kit, Step::Folders, Step::Donate]);
+        assert_eq!(Flow::Create.steps(false), [Step::Kit, Step::Donate]);
+        assert_eq!(Flow::Join.steps(true), [Step::Folders, Step::Donate]);
+        assert_eq!(Flow::Recover.steps(true), [Step::Kit, Step::Donate]);
+        let r = rail(Flow::Join, true, 2);
+        assert!(r.contains("<li class=\"done\"><i>\u{2713}</i><span>This computer") && r.contains(r#"aria-current="step"><i>3</i><span>Donate"#), "{r}");
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(setup::pending_step(tmp.path()), None);
+        setup::set_step(tmp.path(), Some((Flow::Recover, Step::Donate))).unwrap();
+        assert_eq!(setup::pending_step(tmp.path()), Some((Flow::Recover, Step::Donate)));
+        setup::set_step(tmp.path(), None).unwrap();
+        setup::set_step(tmp.path(), None).unwrap();
+        assert_eq!(setup::pending_step(tmp.path()), None);
+    }
 
     #[test]
     fn restore_cost_against_the_download_cap() {
