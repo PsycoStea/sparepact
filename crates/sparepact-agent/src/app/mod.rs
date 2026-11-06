@@ -399,6 +399,7 @@ color-scheme:light}
 @media (prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#101216;--surface:#191c22;--text:#e7e9ed;--muted:#9ba1ac;--line:#2b3038;--accent:#ffaa5a;--ok:#48c78e;--warn:#e5a53a;--bad:#f2735f;--side-bg:#0a0c0f;--side-item:#191c22;--side-text:#e7e9ed;--side-muted:#9ba1ac;color-scheme:dark}}
 :root[data-theme=dark]{--bg:#101216;--surface:#191c22;--text:#e7e9ed;--muted:#9ba1ac;--line:#2b3038;--accent:#ffaa5a;--ok:#48c78e;--warn:#e5a53a;--bad:#f2735f;--side-bg:#0a0c0f;--side-item:#191c22;--side-text:#e7e9ed;--side-muted:#9ba1ac;color-scheme:dark}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:var(--fs-md)/1.45 var(--f-ui);-webkit-font-smoothing:antialiased}
+.skip{position:absolute;left:var(--s3);top:-48px;z-index:10;padding:var(--s2) var(--s3);background:var(--surface);color:var(--text);border-radius:var(--r)}.skip:focus{top:var(--s3)}
 a{color:var(--text)}:focus-visible{outline:2px solid var(--text);outline-offset:2px;border-radius:2px}
 h1{font:600 var(--fs-xl)/1.2 var(--f-display);margin:0 0 var(--s4)}h2{font-size:var(--fs-sm);font-weight:600;color:var(--muted);margin:var(--s5) 0 var(--s2)}
 .muted{color:var(--muted)}.ok{color:var(--ok)}.warn{color:var(--warn)}.bad{color:var(--bad)}.num{font-variant-numeric:tabular-nums}
@@ -416,7 +417,7 @@ h1{font:600 var(--fs-xl)/1.2 var(--f-display);margin:0 0 var(--s4)}h2{font-size:
 .side .nav[aria-current=page]{color:var(--side-text);background:var(--side-item);font-weight:600}
 .side .nav[aria-current=page]::before{content:"";position:absolute;left:calc(-1 * var(--s3));top:7px;bottom:7px;width:3px;border-radius:0 2px 2px 0;background:var(--accent)}
 .side .foot{margin-top:auto}
-.main{padding:var(--s7) var(--s6);min-width:0}
+.main{padding:var(--s7) var(--s6);min-width:0}.main:focus{outline:none}
 .mainbar{display:flex;justify-content:flex-end;margin:calc(-1 * var(--s5)) 0 var(--s4);min-height:32px}
 .wrap{max-width:1000px}
 .starbadge{display:inline-flex;align-items:center;gap:8px;text-decoration:none;font-size:var(--fs-sm);font-weight:500;padding:6px 10px;border-radius:var(--r);white-space:nowrap}
@@ -428,7 +429,7 @@ h1{font:600 var(--fs-xl)/1.2 var(--f-display);margin:0 0 var(--s4)}h2{font-size:
 /* verdict: the headline stays in the text colour, the icon carries ok or bad */
 .hero{display:flex;gap:var(--s4);align-items:flex-start}
 .hero .mark{flex:none;width:28px;height:28px;margin-top:1px}
-.hero h1{margin:0;line-height:1.15}
+.hero > div{min-width:0}.hero h1{margin:0;line-height:1.15;overflow-wrap:anywhere}
 .hero .sub{color:var(--muted);margin:var(--s1) 0 0}
 .hero.arrived{animation:sp-arrive var(--dur-panel) var(--ease-out)}@keyframes sp-arrive{from{opacity:0;transform:translateY(6px)}}
 .acts{display:flex;gap:var(--s2);flex-wrap:wrap;margin-top:var(--s4)}.acts form{margin:0}
@@ -457,7 +458,8 @@ h1{font:600 var(--fs-xl)/1.2 var(--f-display);margin:0 0 var(--s4)}h2{font-size:
 .item-sub{font-size:var(--fs-sm);color:var(--muted);overflow-wrap:anywhere}
 .item-val{text-align:right;white-space:nowrap}
 .item-size{color:var(--muted);font-size:var(--fs-sm);min-width:56px;text-align:right}
-.item-st{width:270px;display:flex;gap:6px;align-items:baseline;white-space:nowrap}.item-st .muted{font-size:var(--fs-sm)}
+.item-st{width:270px;display:flex;gap:6px;align-items:baseline;white-space:nowrap}
+.group.folders{container-type:inline-size}@container (max-width:560px){.item.folder{flex-wrap:wrap;row-gap:var(--s1)}.item.folder .item-main{flex-basis:100%}.item.folder .item-size{text-align:left;min-width:0}.item.folder .item-st{width:auto}}.item-st .muted{font-size:var(--fs-sm)}
 .st{display:inline-flex;align-items:center;gap:6px;font-size:var(--fs-sm);font-weight:500;white-space:nowrap}
 .st .dot{width:7px;height:7px;border-radius:50%;background:currentColor;flex:none}
 details.more summary{cursor:pointer;font-size:var(--fs-sm);font-weight:500;list-style:none;padding:var(--s2) 0}
@@ -472,8 +474,8 @@ ul.plain{margin:var(--s1) 0 0;padding:0;list-style:none}ul.plain li{padding:3px 
 .sec + .sec,.sec + .card,.card + .sec{margin-top:var(--s5)}
 .field{display:flex;flex-wrap:wrap;gap:var(--s2);align-items:center;margin:var(--s2) 0}.field form{margin:0}
 input.wide{width:28em}input.short{width:6em}
-.item details.more{margin-top:var(--s1)}.item.folder-full{align-items:flex-start}.settings{padding:var(--s1) 0 var(--s2)}.settings p{margin:var(--s1) 0}
-.item-val .item-sub{text-align:right;white-space:normal;max-width:260px}
+.item details.more{margin-top:var(--s1)}.item.folder-full,.item:has(> .item-main > details.more){align-items:flex-start}.settings{padding:var(--s1) 0 var(--s2)}.settings p{margin:var(--s1) 0}
+.item-val .item-sub{text-align:right;white-space:normal;max-width:260px}details.more .item-val{white-space:normal;max-width:65%}
 .where{font-weight:500;overflow-wrap:anywhere;margin:0 0 var(--s3)}
 .crumbs{margin:0 0 var(--s4);overflow-wrap:anywhere}
 .stackv{display:flex;flex-direction:column;align-items:flex-end;gap:var(--s2)}.stackv form{margin:0}
@@ -491,7 +493,7 @@ a.item{text-decoration:none;gap:var(--s3)}a.item svg{width:16px;height:16px;flex
 /* forms and the pages not yet redrawn */
 .flash{background:var(--surface);border-radius:var(--r);padding:var(--s3) var(--s4);margin:0 0 var(--s4)}
 .code{font-family:var(--f-mono);font-size:17px;user-select:all;word-break:break-all}
-code{font-family:var(--f-mono)}
+code{font-family:var(--f-mono);overflow-wrap:anywhere}
 pre.log{margin:0;font:12px/1.4 var(--f-mono);white-space:pre-wrap;word-break:break-all;max-height:70vh;overflow:auto}
 table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:var(--s2);border-bottom:1px solid var(--line);vertical-align:top}
 th{font-size:var(--fs-xs);color:var(--muted);font-weight:600}td.num,th.num{text-align:right}
@@ -511,7 +513,7 @@ form.inline{display:inline}label{margin-right:10px}
 .item-st{width:auto}td,th{padding:5px 4px}
 }
 @media (max-width:480px){.ladder .item{flex-wrap:wrap}.ladder .item-main{flex-basis:100%}.ladder .item-val{max-width:none;text-align:left}.item:has(> .item-val form,> .item-val a.button){flex-wrap:wrap}.item:has(> .item-val form,> .item-val a.button) > .item-main{flex-basis:100%}.item:has(> .item-val form,> .item-val a.button) > .item-val{text-align:left}.stackv{flex-direction:row;align-items:center;gap:var(--s3)}.item.folder{flex-wrap:wrap}.item.folder .item-main{flex-basis:100%}.item.folder .item-size{text-align:left;min-width:0}.item-val{white-space:normal}}
-@media (prefers-reduced-motion:reduce){*,*::before,*::after{transition:none!important}details.more[open] > :not(summary){animation:none}.hero.arrived{animation:sp-fade 150ms ease-out}@keyframes sp-fade{from{opacity:0}}}
+@media (prefers-reduced-motion:reduce){*:not(.bar > i),*::before,*::after{transition:none!important}details.more[open] > :not(summary){animation:sp-fade 150ms ease-out}.hero.arrived{animation:sp-fade 150ms ease-out}@keyframes sp-fade{from{opacity:0}}}
 "#;
 
 /// Line icons, drawn in the text colour.
@@ -590,7 +592,7 @@ pub fn shell(title: &str, active: &str, me: &Me, device: &str, backs_up: bool, s
     let badge = standing.map_or(String::new(), |st| star_badge(st, active));
     let flash = me.flash.as_deref().map_or(String::new(), |f| format!(r#"<div class="flash">{f}</div>"#));
     format!(
-        r#"{HEAD}<title>{t} · Sparepact</title><style>{CSS}</style></head><body><div class="app"><nav class="side" aria-label="Sparepact"><a class="word" href="/">Sparepact</a><span class="dev">{d}</span>{nav}<a class="nav foot" href="/log"{log_cur}>Log</a></nav><main class="main"><div class="mainbar">{badge}</div><div class="wrap">{flash}{inner}</div></main></div></body></html>"#,
+        r##"{HEAD}<title>{t} · Sparepact</title><style>{CSS}</style></head><body><a class="skip" href="#main">Skip to content</a><div class="app"><nav class="side" aria-label="Sparepact"><a class="word" href="/">Sparepact</a><span class="dev">{d}</span>{nav}<a class="nav foot" href="/log"{log_cur}>Log</a></nav><main class="main" id="main" tabindex="-1"><div class="mainbar">{badge}</div><div class="wrap">{flash}{inner}</div></main></div></body></html>"##,
         t = esc(title),
         d = esc(device)
     )

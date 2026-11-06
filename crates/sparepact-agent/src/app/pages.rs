@@ -116,8 +116,15 @@ fn size_text(b: u64) -> String {
         1..1_000_000 => "under 1\u{a0}MB".into(),
         1_000_000..1_000_000_000 => format!("{:.0}\u{a0}MB", b as f64 / 1e6),
         _ if g < 100.0 => format!("{g:.1}\u{a0}GB"),
-        _ => format!("{g:.0}\u{a0}GB"),
+        _ if g < 1000.0 => format!("{g:.0}\u{a0}GB"),
+        _ if g < 100_000.0 => format!("{:.1}\u{a0}TB", g / 1000.0),
+        _ => format!("{:.0}\u{a0}TB", g / 1000.0),
     }
+}
+
+/// "1 file", "12,345 files", with the number in tabular figures.
+fn files_text(n: u64) -> String {
+    format!(r#"<span class="num">{}</span> {}"#, count(n), if n == 1 { "file" } else { "files" })
 }
 
 /// A folder as Home names it: its last part.
@@ -410,13 +417,13 @@ pub async fn home(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
     }
     stack.push_str(&warn);
     if backups && !cfg.folders.is_empty() {
-        stack.push_str(r#"<section class="sec"><h2>Folders</h2><div class="group">"#);
+        stack.push_str(r#"<section class="sec"><h2>Folders</h2><div class="group folders">"#);
         for f in &cfg.folders {
             let st = folder(f);
             let status = if live.as_ref().is_some_and(|r| r.folder == f.path) {
                 st_tag("live", "Backing up")
             } else if st.last_error.is_some() {
-                format!("{}{}", st_tag("bad", "Couldn't back up"), st.last_try.map_or(String::new(), |l| format!(r#"<span class="muted">· {}</span>"#, ago(t, l))))
+                format!("{}{}", st_tag("bad", "Couldn't back up"), st.last_try.map_or(String::new(), |l| format!(r#"<span class="muted">{}</span>"#, ago(t, l))))
             } else if let Some(ok) = st.last_ok {
                 let waiting = if st.waiting.is_some() { " · changes waiting" } else { "" };
                 format!(r#"{}<span class="muted">{}{waiting}</span>"#, st_tag("ok", "Backed up"), ago(t, ok))
@@ -1042,10 +1049,12 @@ pub async fn folders(AxState(ctx): AxState<Ctx>, me: Me, Query(q): Query<PickQue
             let p = esc(&f.path.display().to_string());
             let mut sub = p.clone();
             if st.last_ok.is_some() {
-                write!(sub, r#" · <span class="num">{}</span> files · {}"#, count(st.files), size_text(st.bytes)).unwrap();
+                write!(sub, " · {} · {}", files_text(st.files), size_text(st.bytes)).unwrap();
             }
+            let mut error = String::new();
             let (tag, when) = if let Some(e) = &st.last_error {
-                (st_tag("bad", "Couldn't back up"), esc(&capital(e)))
+                error = format!(r#"<div class="item-sub">{}</div>"#, esc(&capital(e)));
+                (st_tag("bad", "Couldn't back up"), st.last_try.map_or(String::new(), |l| ago(t, l)))
             } else if let Some(ok) = st.last_ok {
                 (st_tag("ok", "Backed up"), ago(t, ok))
             } else {
@@ -1055,7 +1064,7 @@ pub async fn folders(AxState(ctx): AxState<Ctx>, me: Me, Query(q): Query<PickQue
             let own = if f.skip.is_empty() { "nothing of your own".to_string() } else { f.skip.iter().map(|s| format!("<code>{}</code>", esc(s))).collect::<Vec<_>>().join(" ") };
             write!(
                 h,
-                r#"<div class="item folder-full"><div class="item-main"><div class="item-title">{name}</div><div class="item-sub">{sub}</div>{waiting}
+                r#"<div class="item folder-full"><div class="item-main"><div class="item-title">{name}</div><div class="item-sub">{sub}</div>{error}{waiting}
 <details class="more"><summary>Skipping and settings</summary><div class="settings">
 <p>Skipped: {own}</p>
 <p class="item-sub">Built-in junk list ({onoff}): {builtin}</p>
@@ -1278,9 +1287,9 @@ pub async fn restore_list(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
                 let partial = if hd.partial { r#" · <span class="warn">partial: an unfinished backup</span>"# } else { "" };
                 write!(
                     h,
-                    r#"<div class="item"><div class="item-main"><div class="item-title">{}</div><div class="item-sub"><span class="num">{}</span> files · {}{partial}</div></div><div class="item-val">{}</div></div>"#,
+                    r#"<div class="item"><div class="item-main"><div class="item-title">{}</div><div class="item-sub">{} · {}{partial}</div></div><div class="item-val">{}</div></div>"#,
                     local_when(hd.created),
-                    count(hd.files),
+                    files_text(hd.files),
                     size_text(hd.bytes),
                     link_button(&format!("/restore/{}", esc(id)), "Browse")
                 )
@@ -2491,6 +2500,8 @@ mod tests {
         // The app's own style (design/content.md): one decimal under 100 GB, none above.
         let nb = |t: &str| t.replace(' ', "\u{a0}");
         assert_eq!([size_text(0), size_text(4_800_000), size_text(41_230_000_000), size_text(120_400_000_000)], [nb("0 GB"), nb("5 MB"), nb("41.2 GB"), nb("120 GB")]);
+        assert_eq!([size_text(999_400_000_000), size_text(1_000_000_000_000), size_text(98_700_000_000_000), size_text(123_400_000_000_000)], [nb("999 GB"), nb("1.0 TB"), nb("98.7 TB"), nb("123 TB")]);
+        assert!(files_text(1).ends_with("</span> file") && files_text(12_345).contains(">12,345</span> files"));
         assert_eq!([count(7), count(2_140), count(18_311_042)], ["7", "2,140", "18,311,042"]);
         let tmp = tempfile::tempdir().unwrap();
         let empty = tmp.path().join("empty");
