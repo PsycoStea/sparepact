@@ -73,9 +73,11 @@ pub struct RestoreJob {
     /// The folder that was backed up, and when.
     pub source: String,
     pub created: i64,
-    /// Once finished: what was restored.
+    /// Once finished: what was restored, and of those files how many were
+    /// already there with the backup's content (left as they were).
     pub files: u64,
     pub bytes: u64,
+    pub unchanged: u64,
     /// Stopped by the download cap.
     pub over_cap: bool,
     /// Cancelled at the clash choices: nothing written.
@@ -600,7 +602,7 @@ label.check{display:flex;gap:var(--s3);align-items:flex-start;margin:0}.check in
 .toolbar label{margin:0;font-size:var(--fs-sm);color:var(--muted)}.toolbar select{font-size:var(--fs-sm)}
 .toolbar input[type=search]{flex:1;min-width:10em}
 .rows .item{position:relative;border-radius:0}.rows .item:hover{background:var(--bg)}
-.rows .item[aria-current=true]{background:var(--bg);box-shadow:inset 3px 0 var(--accent)}
+.rows .item:has(> a.pick[aria-current=true]){background:var(--bg);box-shadow:inset 3px 0 var(--accent)}
 .rows a.pick{flex:1;min-width:0;display:flex;gap:var(--s3);align-items:center;text-decoration:none}
 .rows a.pick::after{content:"";position:absolute;inset:0}
 .rows a.pick svg,.rows a.item svg{width:16px;height:16px;flex:none;color:var(--muted)}

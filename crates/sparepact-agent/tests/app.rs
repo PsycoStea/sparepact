@@ -346,9 +346,10 @@ async fn the_restore_task_page_says_how_it_went() {
     assert!(p.contains("<h1>Restoring Cape Point</h1>") && p.contains("Photos/2025/Cape Point from") && p.contains("http-equiv=\"refresh\""), "{p}");
     assert!(p.contains(r#"<p class="meta donepath">/r/2025/Cape Point</p>"#), "where it lands: {p}");
 
-    set(Some(1_192), Some(true), RestoreJob { files: 463, bytes: 1_200_000_000, ..base.clone() }, vec!["restored 463 files".into()]);
+    set(Some(1_192), Some(true), RestoreJob { files: 463, bytes: 1_200_000_000, unchanged: 3, ..base.clone() }, vec!["restored 463 files".into()]);
     let p = page().await;
-    assert!(p.contains("<h1>Restored Cape Point</h1>") && p.contains(">463</b><span>files</span>") && p.contains("3\u{a0}min 12\u{a0}s") && p.contains("Restore something else"), "{p}");
+    assert!(p.contains("<h1>Restored Cape Point</h1>") && p.contains(">460</b><span>files restored</span>") && p.contains(">3</b><span>already there</span>") && p.contains("3\u{a0}min 12\u{a0}s") && p.contains("Restore something else"), "{p}");
+    assert!(p.contains(r#"In <span class="donepath">/r/2025</span>"#), "the folder it's in: {p}");
     assert!(!p.contains("http-equiv=\"refresh\"") && p.contains(r#"<details class="more"><summary>Details"#), "{p}");
 
     set(Some(1_010), Some(true), RestoreJob { cancelled: true, ..base.clone() }, vec!["Cancelled before anything was written: nothing was restored.".into()]);

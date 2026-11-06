@@ -1330,7 +1330,7 @@ struct FolderRow {
 /// path share one folder history, so the device is part of the match.
 fn versions<'a>(list: &'a [Backup], source: &str, device: Option<&str>) -> Vec<&'a Backup> {
     let mut v: Vec<_> = list.iter().filter(|(_, h)| h.source == source && h.device.as_deref() == device).collect();
-    v.sort_by(|a, b| b.1.created.cmp(&a.1.created));
+    v.sort_by_key(|b| std::cmp::Reverse(b.1.created));
     v
 }
 
@@ -1399,7 +1399,7 @@ fn landing(target: &Path, item: &str) -> PathBuf {
 /// is there is touched.
 fn new_folder(home: &Path, hd: &SnapshotHeader) -> PathBuf {
     let base: String = source_name(&hd.source).chars().map(|c| if r#"<>:"/\|?*"#.contains(c) || c.is_control() { '_' } else { c }).collect();
-    let name = format!("{base} {}", when(hd.created).replace(':', ""));
+    let name = format!("{base} {}", local_stamp(hd.created));
     let dir = home.join("Sparepact restores");
     let taken = |p: &Path| p.is_file() || std::fs::read_dir(p).is_ok_and(|mut d| d.next().is_some());
     let mut p = dir.join(&name);
@@ -1409,6 +1409,37 @@ fn new_folder(home: &Path, hd: &SnapshotHeader) -> PathBuf {
         n += 1;
     }
     p
+}
+
+/// A backup's time for a folder name, in this computer's time zone (the
+/// pages show local times): "2026-11-06 1642".
+fn local_stamp(t: i64) -> String {
+    use chrono::{Local, TimeZone};
+    Local.timestamp_opt(t, 0).single().map_or_else(|| when(t).replace(':', ""), |d| d.format("%Y-%m-%d %H%M").to_string())
+}
+
+/// The Version menu's labels: local times, with seconds where two versions
+/// share a minute.
+fn version_labels(vs: &[&Backup]) -> Vec<String> {
+    let minute: Vec<String> = vs.iter().map(|b| local_when(b.1.created)).collect();
+    vs.iter()
+        .enumerate()
+        .map(|(i, (_, h))| {
+            let mut l = if minute.iter().filter(|m| **m == minute[i]).count() > 1 {
+                use chrono::{Local, TimeZone};
+                Local.timestamp_opt(h.created, 0).single().map_or_else(|| minute[i].clone(), |d| format!("{}:{}", minute[i], d.format("%S")))
+            } else {
+                minute[i].clone()
+            };
+            if i == 0 {
+                l.push_str(" (latest)");
+            }
+            if h.partial {
+                l.push_str(" · unfinished");
+            }
+            l
+        })
+        .collect()
 }
 
 /// "Back where it was": the backed-up folder itself, when it's on this
@@ -1649,8 +1680,8 @@ pub async fn restore_browse(AxState(ctx): AxState<Ctx>, me: Me, UrlPath(id): Url
         left.push_str(&note(&format!("This version has no folder {}, so it opens at the top.", esc(&want))));
     }
     let mut opts = String::new();
-    for (i, (vid, vh)) in versions(&list, &hd.source, hd.device.as_deref()).into_iter().enumerate() {
-        let label = format!("{}{}{}", local_when(vh.created), if i == 0 { " (latest)" } else { "" }, if vh.partial { " · unfinished" } else { "" });
+    let vs = versions(&list, &hd.source, hd.device.as_deref());
+    for ((vid, _), label) in vs.iter().copied().zip(version_labels(&vs)) {
         write!(opts, r#"<option value="{}"{}>{}</option>"#, esc(vid), if *vid == id { " selected" } else { "" }, esc(&label)).unwrap();
     }
     write!(
@@ -1751,7 +1782,7 @@ pub async fn restore_browse(AxState(ctx): AxState<Ctx>, me: Me, UrlPath(id): Url
     } else {
         write!(
             panel,
-            r#"<div class="card"><p class="card-label">Selected</p><p class="card-t">{}</p><p class="meta">{}</p><div class="formacts"><a class="button" href="{}">Restore…</a></div></div>"#,
+            r#"<div class="card"><div class="card-label">Selected</div><p class="card-t">{}</p><p class="meta">{}</p><div class="formacts"><a class="button" href="{}">Restore…</a></div></div>"#,
             esc(&name),
             esc(&desc),
             esc(&browse_url(&id, &path, Some(&item), &q.q, "dest"))
@@ -1760,7 +1791,6 @@ pub async fn restore_browse(AxState(ctx): AxState<Ctx>, me: Me, UrlPath(id): Url
         if !item.is_empty() {
             write!(panel, r#"<div class="card"><p class="meta">Or <a href="{}">restore this whole backup</a> ({}).</p></div>"#, esc(&browse_url(&id, &path, Some(""), &q.q, "")), size_text(hd.bytes)).unwrap();
         }
-        panel.push_str(&downloads_card(&me));
     }
     write!(h, r#"<div class="withpanel"><div>{left}</div><div class="panel">{panel}</div></div>{RESTORE_JS}"#).unwrap();
     page(&me, &state, "Restore", "/restore", &h)
@@ -1825,7 +1855,7 @@ pub async fn restore_start(AxState(ctx): AxState<Ctx>, me: Me, UrlPath(id): UrlP
         write!(back, "&pick={}", urlenc(typed)).unwrap();
     }
     let id2 = id.clone();
-    let hd = match with_repo(&ctx, &state, move |repo, key| Ok(repo.load_header(key, &repo.find(&id2)?)?)).await {
+    let hd = match with_repo(&ctx, &state, move |repo, key| repo.load_header(key, &repo.find(&id2)?)).await {
         Ok(h) => h,
         Err(e) => {
             ctx.flash(&me, format!("Can't open that backup: {}", esc(&crate::coord::plain(&e))));
@@ -1889,8 +1919,15 @@ fn start_restore(ctx: &Ctx, state: State, r: RestoreJob) -> bool {
         .await;
         match res {
             Ok(Ok((s, dest, speeds))) => {
-                restore_record(&ctx2, |r| (r.files, r.bytes) = (s.files, s.bytes));
-                let mut lines = vec![format!("restored {} files ({}) and {} folders to {}", s.files, size(s.bytes), s.dirs, dest.display())];
+                restore_record(&ctx2, |r| (r.files, r.bytes, r.unchanged) = (s.files, s.bytes, s.unchanged));
+                let plural = |n: u64, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+                let mut lines = vec![format!(
+                    "restored {} ({}) and {} to {}",
+                    plural(s.files, "file", "files"),
+                    size(s.bytes),
+                    plural(s.dirs, "folder", "folders"),
+                    dest.display()
+                )];
                 lines.extend(speeds.summary().into_iter().map(|l| format!("speed: {l}")));
                 lines.extend(s.lines());
                 (s.failed.is_empty(), lines)
@@ -1927,6 +1964,9 @@ pub async fn restore_task(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
     let shown_item = if r.item.is_empty() { source_name(&r.source) } else { format!("{}/{}", source_name(&r.source), r.item) };
     let from = format!("{shown_item} from {}", local_when(r.created));
     let lands = shown_path(&landing(&r.target, &r.item));
+    // The folder it's in: a copy kept beside another file has a new name.
+    let held = landing(&r.target, r.item.rsplit_once('/').map_or("", |(a, _)| a));
+    let held = shown_path(if r.item.is_empty() { &r.target } else { &held });
     let mut h = String::new();
 
     let asking = ctx.asking.lock().unwrap().as_ref().map(|a| {
@@ -1951,7 +1991,7 @@ pub async fn restore_task(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
         )
         .unwrap();
         let panel = format!(
-            r#"<div class="card"><p class="card-label">Restoring</p><p class="card-t">{}</p><p class="meta">{}</p><p class="meta">To <span class="donepath">{}</span>. Files without a clash go in as they are.</p></div>"#,
+            r#"<div class="card"><div class="card-label">Restoring</div><p class="card-t">{}</p><p class="meta">{}</p><p class="meta">To <span class="donepath">{}</span>. Files without a clash go in as they are.</p></div>"#,
             esc(&what),
             esc(&from),
             esc(&lands)
@@ -1981,7 +2021,7 @@ pub async fn restore_task(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
                 again.clone(),
             )
         }
-        (Some(_), Some(true)) => ("ok", format!("Restored {what}"), st_tag("ok", "Done"), format!(r#"In <span class="donepath">{}</span>"#, esc(&lands)), link_button("/restore", "Restore something else")),
+        (Some(_), Some(true)) => ("ok", format!("Restored {what}"), st_tag("ok", "Done"), format!(r#"In <span class="donepath">{}</span>"#, esc(&held)), link_button("/restore", "Restore something else")),
         _ if r.files > 0 => ("bad", format!("Restored {what}, with problems"), st_tag("bad", "Finished with problems"), format!("Some files couldn't be restored or checked; they're listed below. {retry}"), again.clone()),
         _ => ("bad", "Restore couldn't finish".to_string(), st_tag("bad", "Failed"), retry.to_string(), again.clone()),
     };
@@ -1993,13 +2033,19 @@ pub async fn restore_task(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
             (true, Some(f)) => format!(r#"<div><b class="num">{}</b><span>took</span></div>"#, took(f - j.started)),
             _ => String::new(),
         };
+        // Files already there with the backup's content were left as they were.
+        let written = r.files.saturating_sub(r.unchanged);
+        let there = match r.unchanged {
+            0 => String::new(),
+            n => format!(r#"<div><b class="num">{}</b><span>already there</span></div>"#, count(n)),
+        };
         write!(
             card,
-            r#"<div class="nums"><div><b class="num">{}</b><span>{}</span></div><div><b class="num">{}</b><span>{}</span></div>{took_num}</div>"#,
-            count(r.files),
-            if r.files == 1 { "file" } else { "files" },
-            size_text(r.bytes),
-            if done { "restored" } else { "restored before it stopped" }
+            r#"<div class="nums"><div><b class="num">{}</b><span>{} {}</span></div>{there}<div><b class="num">{}</b><span>in place</span></div>{took_num}</div>"#,
+            count(written),
+            if written == 1 { "file" } else { "files" },
+            if done { "restored" } else { "restored before it stopped" },
+            size_text(r.bytes)
         )
         .unwrap();
     }
@@ -2021,7 +2067,7 @@ pub async fn restore_task(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
         card.push_str(r#"<meta http-equiv="refresh" content="3">"#);
     }
     let panel = format!(
-        r#"<div class="card"><p class="card-label">What</p><p class="meta">{}</p><p class="card-label" style="margin-top:var(--s4)">Where</p><p class="meta donepath">{}</p></div>"#,
+        r#"<div class="card"><div class="card-label">What</div><p class="meta">{}</p><div class="card-label" style="margin-top:var(--s4)">Where</div><p class="meta donepath">{}</p></div>"#,
         esc(&from),
         esc(&lands)
     );
@@ -3651,6 +3697,10 @@ mod tests {
         // The coordinator can't be reached: other devices by their ID.
         let g = device_groups(&list, "me", "Studio PC", None);
         assert_eq!(g[1].name, "Device gone");
+        // Two versions in one minute get their seconds.
+        let two = [b("a", "/x", None, 1_791_457_879, false), b("b", "/x", None, 1_791_457_861, true), b("c", "/x", None, 1_791_400_000, false)];
+        let l = version_labels(&versions(&two, "/x", None));
+        assert!(l[0].ends_with(":19 (latest)") && l[1].ends_with(":01 · unfinished") && !l[2].contains("(latest)") && l[2].matches(':').count() == 1, "{l:?}");
         assert_eq!([source_name(r"\\?\C:\Users\mia\"), source_name("/"), source_name("/a/b")], ["mia", "/", "b"]);
     }
 
@@ -3684,11 +3734,12 @@ mod tests {
         let home = tmp.path();
         let hd = header("/home/me/Pho:tos", Some("me"), 1_791_457_879, false);
         let first = new_folder(home, &hd);
-        assert_eq!(first, home.join("Sparepact restores").join("Pho_tos 2026-10-08 1111"));
+        let stamp = local_stamp(1_791_457_879);
+        assert_eq!(first, home.join("Sparepact restores").join(format!("Pho_tos {stamp}")));
         std::fs::create_dir_all(&first).unwrap();
         assert_eq!(new_folder(home, &hd), first, "an empty one is still new");
         std::fs::write(first.join("f"), b"x").unwrap();
-        assert_eq!(new_folder(home, &hd), home.join("Sparepact restores").join("Pho_tos 2026-10-08 1111 (2)"));
+        assert_eq!(new_folder(home, &hd), home.join("Sparepact restores").join(format!("Pho_tos {stamp} (2)")));
         let src = home.join("Photos");
         std::fs::create_dir(&src).unwrap();
         let mine = header(&src.display().to_string(), Some("me"), 0, false);
