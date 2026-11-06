@@ -91,13 +91,15 @@ pub struct AppCtx {
 }
 
 /// A folder being counted: so far, and whether it's finished (or stopped at
-/// the time limit, so the numbers are a floor).
-#[derive(Clone, Copy, Default)]
+/// the time limit, so the numbers are a floor). `error`: the folder itself
+/// can't be read (on macOS, Documents, Desktop and Pictures need permission).
+#[derive(Clone, Default)]
 pub struct FolderCount {
     pub bytes: u64,
     pub files: u64,
     pub done: bool,
     pub cut: bool,
+    pub error: Option<String>,
 }
 
 pub type Ctx = Arc<AppCtx>;

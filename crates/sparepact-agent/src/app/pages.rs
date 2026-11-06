@@ -130,6 +130,16 @@ fn files_text(n: u64) -> String {
 }
 
 /// A folder as Home names it: its last part.
+/// A path as shown to people: Windows' long-path form (`\\?\C:\x`, what
+/// `canonicalize` returns there) without its prefix.
+fn shown_path(p: &Path) -> String {
+    let s = p.display().to_string();
+    match s.strip_prefix(r"\\?\UNC\") {
+        Some(share) => format!(r"\\{share}"),
+        None => s.strip_prefix(r"\\?\").map_or(s.clone(), str::to_string),
+    }
+}
+
 fn folder_name(p: &Path) -> String {
     p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned())
 }
@@ -435,7 +445,7 @@ pub async fn home(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
             write!(
                 stack,
                 r#"<div class="item folder"><div class="item-main item-title" title="{}">{}</div><div class="item-size num">{}</div><div class="item-st">{status}</div></div>"#,
-                esc(&f.path.display().to_string()),
+                esc(&shown_path(&f.path)),
                 esc(&folder_name(&f.path)),
                 if st.last_ok.is_some() { size_text(st.bytes) } else { String::new() }
             )
@@ -1049,7 +1059,7 @@ pub async fn folders(AxState(ctx): AxState<Ctx>, me: Me, Query(q): Query<PickQue
         for f in &state.config.folders {
             let st = statuses.folders.get(&autobackup::folder_key(&f.path)).cloned().unwrap_or_default();
             let p = esc(&f.path.display().to_string());
-            let mut sub = p.clone();
+            let mut sub = esc(&shown_path(&f.path));
             if st.last_ok.is_some() {
                 write!(sub, " · {} · {}", files_text(st.files), size_text(st.bytes)).unwrap();
             }
@@ -2572,13 +2582,14 @@ pub async fn setup_recover(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<Set
     setup_sent(&ctx, &me, Flow::Recover, &f, removed).await
 }
 
-/// The device as setup left it, if setup is at `want`; otherwise where to go.
-fn at_step(ctx: &Ctx, want: Step) -> Result<(Flow, State), Response> {
-    let Some((flow, step)) = setup::pending_step(&ctx.dir).filter(|_| setup::is_set_up(&ctx.dir)) else { return Err(see_other("/setup")) };
+/// The device as setup left it, if setup is at `want`; otherwise the page
+/// to go to.
+fn at_step(ctx: &Ctx, want: Step) -> Result<(Flow, State), String> {
+    let Some((flow, step)) = setup::pending_step(&ctx.dir).filter(|_| setup::is_set_up(&ctx.dir)) else { return Err("/setup".into()) };
     if step != want {
-        return Err(see_other(&format!("/setup/{}", step.name())));
+        return Err(format!("/setup/{}", step.name()));
     }
-    let state = State::load(&ctx.dir).map_err(|_| see_other("/setup"))?;
+    let state = State::load(&ctx.dir).map_err(|_| "/setup".to_string())?;
     Ok((flow, state))
 }
 
@@ -2608,7 +2619,7 @@ fn next_step(ctx: &Ctx, me: &Me, flow: Flow, state: &State, from: Step) -> Respo
 pub async fn setup_kit(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
     let (flow, state) = match at_step(&ctx, Step::Kit) {
         Ok(x) => x,
-        Err(r) => return r,
+        Err(to) => return see_other(&to),
     };
     let c = csrf_input(&me);
     let flash = me.flash.as_deref().map_or(String::new(), |f| format!(r#"<div class="flash">{f}</div>"#));
@@ -2635,7 +2646,7 @@ pub async fn setup_kit_new(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<Csr
     checked!(ctx, me, f.csrf);
     let (_, state) = match at_step(&ctx, Step::Kit) {
         Ok(x) => x,
-        Err(r) => return r,
+        Err(to) => return see_other(&to),
     };
     match make_kit(&state).await {
         Ok((kit, set)) => {
@@ -2659,7 +2670,7 @@ pub async fn setup_kit_saved(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<S
     checked!(ctx, me, f.csrf);
     let (flow, state) = match at_step(&ctx, Step::Kit) {
         Ok(x) => x,
-        Err(r) => return r,
+        Err(to) => return see_other(&to),
     };
     if f.saved.is_none() {
         ctx.flash(&me, "Save your recovery kit first, then tick the box.".into());
@@ -2691,7 +2702,18 @@ fn count_folder(ctx: &Ctx, path: &Path) {
         let mut stack = vec![root.clone()];
         let mut seen = 0u32;
         while let Some(dir) = stack.pop() {
-            let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+            if start.elapsed() > COUNT_LIMIT {
+                n.cut = true;
+                break;
+            }
+            let rd = match std::fs::read_dir(&dir) {
+                Ok(rd) => rd,
+                Err(e) if dir == root => {
+                    n.error = Some(e.to_string());
+                    break;
+                }
+                Err(_) => continue,
+            };
             for e in rd.flatten() {
                 let Ok(md) = e.path().symlink_metadata() else { continue };
                 if md.is_dir() {
@@ -2701,13 +2723,8 @@ fn count_folder(ctx: &Ctx, path: &Path) {
                     n.bytes += md.len();
                 }
                 seen += 1;
-                if seen.is_multiple_of(2000) {
-                    sizes.lock().unwrap().insert(root.clone(), n);
-                    if start.elapsed() > COUNT_LIMIT {
-                        n.cut = true;
-                        stack.clear();
-                        break;
-                    }
+                if seen % 2000 == 0 {
+                    sizes.lock().unwrap().insert(root.clone(), n.clone());
                 }
             }
         }
@@ -2718,6 +2735,9 @@ fn count_folder(ctx: &Ctx, path: &Path) {
 
 /// "3.9 GB · 2,140 files", or "more than …" when the count was cut short.
 fn count_text(c: &super::FolderCount) -> String {
+    if let Some(e) = &c.error {
+        return format!("can't read it: {e}");
+    }
     if c.files == 0 && c.done && !c.cut {
         return "empty".into();
     }
@@ -2762,7 +2782,7 @@ pub struct FoldersQuery {
 pub async fn setup_folders(AxState(ctx): AxState<Ctx>, me: Me, Query(q): Query<FoldersQuery>) -> Response {
     let (flow, state) = match at_step(&ctx, Step::Folders) {
         Ok(x) => x,
-        Err(r) => return r,
+        Err(to) => return see_other(&to),
     };
     let mut extra: Vec<PathBuf> = q.extra.lines().chain(std::iter::once(q.pick.as_str())).map(str::trim).filter(|s| !s.is_empty()).map(PathBuf::from).collect();
     extra.dedup();
@@ -2772,15 +2792,21 @@ pub async fn setup_folders(AxState(ctx): AxState<Ctx>, me: Me, Query(q): Query<F
     let mut rows = String::new();
     for (i, (p, on)) in list.iter().enumerate() {
         count_folder(&ctx, p);
-        let now = ctx.sizes.lock().unwrap().get(p).copied().unwrap_or_default();
-        let val = if now.done { format!(r#"<span class="item-sub">{}</span>"#, esc(&count_text(&now))) } else { r#"<span class="counting">counting</span>"#.to_string() };
+        let now = ctx.sizes.lock().unwrap().get(p).cloned().unwrap_or_default();
+        let val = match (now.done, &now.error) {
+            (true, Some(_)) => format!(r#"<span class="item-sub warn">{}</span>"#, esc(&count_text(&now))),
+            (true, None) => format!(r#"<span class="item-sub">{}</span>"#, esc(&count_text(&now))),
+            (false, _) => r#"<span class="counting">counting</span>"#.to_string(),
+        };
+        // A folder this computer won't let Sparepact read isn't ticked.
+        let on = *on && now.error.is_none();
         write!(
             rows,
             r#"<label class="pickrow"><input type="checkbox" name="f{i}" value="{}"{}><div class="item-main"><span class="item-title">{}</span><span class="item-sub">{}</span></div><div class="item-val" data-size="{}" data-bytes="{}" data-done="{}">{val}</div></label>"#,
             esc(&p.display().to_string()),
-            if *on { " checked" } else { "" },
+            if on { " checked" } else { "" },
             esc(&folder_name(p)),
-            esc(&p.display().to_string()),
+            esc(&shown_path(p)),
             esc(&p.display().to_string()),
             now.bytes,
             now.done,
@@ -2831,7 +2857,11 @@ const FOLDERS_JS: &str = r#"<script>
       const d = await (await fetch('/setup/sizes', { cache: 'no-store' })).json();
       for (const v of left) {
         const c = d[v.dataset.size];
-        if (c && c.done) { v.dataset.done = 'true'; v.dataset.bytes = c.bytes; v.innerHTML = ''; const s = document.createElement('span'); s.className = 'item-sub'; s.textContent = c.text; v.appendChild(s); }
+        if (c && c.done) {
+          v.dataset.done = 'true'; v.dataset.bytes = c.bytes; v.innerHTML = '';
+          const s = document.createElement('span'); s.className = c.error ? 'item-sub warn' : 'item-sub'; s.textContent = c.text; v.appendChild(s);
+          if (c.error) v.closest('.pickrow').querySelector('input').checked = false;
+        }
       }
       total();
     } catch (e) {}
@@ -2845,7 +2875,7 @@ pub async fn setup_sizes(AxState(ctx): AxState<Ctx>, _me: Me) -> Response {
     let m = ctx.sizes.lock().unwrap().clone();
     let body: serde_json::Map<String, serde_json::Value> = m
         .iter()
-        .map(|(p, c)| (p.display().to_string(), serde_json::json!({ "bytes": c.bytes, "done": c.done, "text": count_text(c) })))
+        .map(|(p, c)| (p.display().to_string(), serde_json::json!({ "bytes": c.bytes, "done": c.done, "error": c.error.is_some(), "text": count_text(c) })))
         .collect();
     axum::response::IntoResponse::into_response((
         [(axum::http::header::CONTENT_TYPE, "application/json"), (axum::http::header::CACHE_CONTROL, "no-store")],
@@ -2857,7 +2887,7 @@ pub async fn setup_folders_save(AxState(ctx): AxState<Ctx>, me: Me, Form(f): For
     checked!(ctx, me, f.get("csrf").cloned().unwrap_or_default());
     let (flow, mut state) = match at_step(&ctx, Step::Folders) {
         Ok(x) => x,
-        Err(r) => return r,
+        Err(to) => return see_other(&to),
     };
     if !f.contains_key("skip") {
         let junk = f.contains_key("junk");
@@ -2886,8 +2916,10 @@ fn give_per_gb(ratio: &str) -> f64 {
 }
 
 /// What the donate step offers, in whole GB: the most it allows (keeping a
-/// tenth of the free space, at least 10 GB, for the user), what covers the
-/// folders, and the starting value.
+/// tenth of the free space, at least 10 GB, for the user), what covers
+/// `cover` bytes of backups, and the starting value. With nothing to cover
+/// it starts at 0, since donated space is set aside on the disk; a
+/// donate-only device starts at half of what it allows (at most 500 GB).
 #[derive(Debug, PartialEq)]
 struct DonatePlan {
     max: u64,
@@ -2895,18 +2927,21 @@ struct DonatePlan {
     start: u64,
 }
 
-fn donate_plan(free: u64, folders: u64, give: f64) -> DonatePlan {
+fn donate_plan(free: u64, cover: u64, give: f64, donate_only: bool) -> DonatePlan {
     let keep = (free / 10).max(10_000_000_000);
     let max = free.saturating_sub(keep) / 1_000_000_000;
-    let need = (folders as f64 / 1e9 * give).ceil() as u64;
-    let start = if folders == 0 { (max / 2).min(500) } else { need.min(max) };
+    let need = (cover as f64 / 1e9 * give).ceil() as u64;
+    let start = match (cover, donate_only) {
+        (0, true) => (max / 2).min(500),
+        _ => need.min(max),
+    };
     DonatePlan { max, need, start }
 }
 
 pub async fn setup_donate(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
     let (flow, state) = match at_step(&ctx, Step::Donate) {
         Ok(x) => x,
-        Err(r) => return r,
+        Err(to) => return see_other(&to),
     };
     // The folders' size, counted in the folders step (or now, briefly).
     let paths: Vec<PathBuf> = state.config.folders.iter().map(|f| f.path.clone()).collect();
@@ -2916,17 +2951,22 @@ pub async fn setup_donate(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     let counts = loop {
         let m = ctx.sizes.lock().unwrap().clone();
-        let c: Vec<super::FolderCount> = paths.iter().map(|p| m.get(p).copied().unwrap_or_default()).collect();
+        let c: Vec<super::FolderCount> = paths.iter().map(|p| m.get(p).cloned().unwrap_or_default()).collect();
         if c.iter().all(|c| c.done) || tokio::time::Instant::now() >= deadline {
             break c;
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     };
     let folders: u64 = counts.iter().map(|c| c.bytes).sum();
-    let at_least = counts.iter().any(|c| c.cut || !c.done);
-    let ratio = match coord_get::<AccountStatus>(&state, "/v0/account").await {
-        Ok(AccountStatus { standing: Some(st), .. }) => st.ratio,
-        _ => "2:1".to_string(),
+    let (ratio, stored) = match coord_get::<AccountStatus>(&state, "/v0/account").await {
+        Ok(AccountStatus { standing: Some(st), .. }) => (st.ratio, st.used_bytes),
+        _ => ("2:1".to_string(), 0),
+    };
+    // A recovery covers the account's backups (to restore them, and back up
+    // again); otherwise this computer's folders.
+    let (cover, what, at_least) = match flow {
+        Flow::Recover => (stored, "your backups", false),
+        _ => (folders, "your folders", counts.iter().any(|c| c.cut || !c.done)),
     };
     let give = give_per_gb(&ratio);
     // SPAREPACT_LAB_FREE_GB: previews the step as if the disk had that much free.
@@ -2934,23 +2974,23 @@ pub async fn setup_donate(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .map_or_else(|| fs4::available_space(&ctx.dir).unwrap_or(0), |g| g * 1_000_000_000);
-    let plan = donate_plan(free, folders, give);
+    let plan = donate_plan(free, cover, give, !state.config.can_backup);
     let keep_gb = (free / 1_000_000_000).saturating_sub(plan.max);
     let c = csrf_input(&me);
     let flash = me.flash.as_deref().map_or(String::new(), |f| format!(r#"<div class="flash">{f}</div>"#));
     let gbt = |g: u64| size_text(g * 1_000_000_000);
     let per = if give.fract() == 0.0 { format!("{give:.0}") } else { format!("{give:.1}") };
-    let numbers = if folders > 0 {
+    let numbers = if cover > 0 {
         format!(
-            r#"<div class="split2"><div class="nums" style="margin:0"><div><b class="num">{}{}</b><span>your folders</span></div></div><div class="nums" style="margin:0"><div><b class="num">{}</b><span>donating that covers them</span></div></div></div>"#,
+            r#"<div class="split2"><div class="nums" style="margin:0"><div><b class="num">{}{}</b><span>{what}</span></div></div><div class="nums" style="margin:0"><div><b class="num">{}</b><span>donating that covers them</span></div></div></div>"#,
             if at_least { "over " } else { "" },
-            size_text(folders),
+            size_text(cover),
             gbt(plan.need)
         )
     } else {
         String::new()
     };
-    let short = if folders > 0 && plan.need > plan.max {
+    let short = if cover > 0 && plan.need > plan.max {
         format!(
             r#"<p class="meta warn" style="margin-top:var(--s4)">This disk has {} free, less than {}.</p><p class="meta">Donating {} here (keeping {} free for you) covers {} of backups. Back up fewer folders for now, or add space on another drive or another computer.</p>"#,
             size_text(free),
@@ -2967,7 +3007,7 @@ pub async fn setup_donate(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
         r#"{flash}<h1>Donate space in return</h1>
 <p class="lead">At your level you back up 1&nbsp;GB for every {per}&nbsp;GB you donate. Donated space holds other people's encrypted pieces; nobody here can read them.</p>
 <form class="formcard" method="post" action="/setup/donate">{c}{numbers}{short}
-<div data-donate data-max="{max}" data-free="{free_gb}" data-folders="{folders}" data-give="{give}">
+<div data-donate data-max="{max}" data-free="{free_gb}" data-folders="{cover}" data-what="{what}" data-give="{give}">
 <div class="field" style="margin-top:var(--s4)"><label>Donate <input class="short" type="number" name="gb" min="0" max="{max}" step="1" value="{start}" data-gb> GB</label> <span class="hint">on this computer's disk, {free_txt} free</span></div>
 <input class="range" type="range" min="0" max="{max}" step="1" value="{start}" aria-label="Donate, in GB" data-gb>
 <div class="ends"><span>0&nbsp;GB</span><span>{max_txt}, keeping {keep_txt} free for you</span></div>
@@ -2997,7 +3037,7 @@ const DONATE_JS: &str = r#"<script>
     box.querySelector('.range').style.setProperty('--p', (max ? gb / max * 100 : 0) + '%');
     const covers = gb / give;
     let line = `Covers <b>${fmt(covers)}</b> of backups · <b>${fmt(Math.max(0, free - gb))}</b> stays free for you`;
-    if (folders > 0) line += covers >= folders ? `<br><span class="ok">Enough for your ${fmt(folders)} of folders</span>` : `<br><span class="warn">Your folders are ${fmt(folders)}: ${fmt(folders - covers)} more than this covers</span>`;
+    if (folders > 0) line += covers >= folders ? `<br><span class="ok">Enough for ${box.dataset.what} (${fmt(folders)})</span>` : `<br><span class="warn">${box.dataset.what[0].toUpperCase() + box.dataset.what.slice(1)} come to ${fmt(folders)}: ${fmt(folders - covers)} more than this covers</span>`;
     box.querySelector('[data-covers]').innerHTML = line;
   };
   box.addEventListener('input', e => { if (e.target.matches('[data-gb]')) update(e.target.value); });
@@ -3017,7 +3057,7 @@ pub async fn setup_donate_save(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form
     checked!(ctx, me, f.csrf);
     let (flow, state) = match at_step(&ctx, Step::Donate) {
         Ok(x) => x,
-        Err(r) => return r,
+        Err(to) => return see_other(&to),
     };
     let gb: f64 = f.gb.trim().parse().unwrap_or(0.0);
     if !gb.is_finite() || gb < 0.0 {
@@ -3044,14 +3084,16 @@ mod tests {
         assert_eq!(give_per_gb("3:2"), 1.5);
         assert_eq!(give_per_gb("nonsense"), 2.0);
         // 412 GB free, 29.7 GB of folders at 2:1: keep 41, start at 60.
-        assert_eq!(donate_plan(412_000_000_000, 29_700_000_000, 2.0), DonatePlan { max: 370, need: 60, start: 60 });
+        assert_eq!(donate_plan(412_000_000_000, 29_700_000_000, 2.0, false), DonatePlan { max: 370, need: 60, start: 60 });
         // Too little space: start at the most it allows.
-        assert_eq!(donate_plan(240_000_000_000, 310_000_000_000, 2.0), DonatePlan { max: 216, need: 620, start: 216 });
-        // Nothing to cover (donate-only, or no folders yet): half of it, at most 500 GB.
-        assert_eq!(donate_plan(412_000_000_000, 0, 2.0).start, 185);
-        assert_eq!(donate_plan(9_000_000_000_000, 0, 2.0).start, 500);
+        assert_eq!(donate_plan(240_000_000_000, 310_000_000_000, 2.0, false), DonatePlan { max: 216, need: 620, start: 216 });
+        // Nothing to cover: nothing set aside, except on a donate-only
+        // device (half of what it allows, at most 500 GB).
+        assert_eq!(donate_plan(412_000_000_000, 0, 2.0, false).start, 0);
+        assert_eq!(donate_plan(412_000_000_000, 0, 2.0, true).start, 185);
+        assert_eq!(donate_plan(9_000_000_000_000, 0, 2.0, true).start, 500);
         // A nearly full disk offers nothing.
-        assert_eq!(donate_plan(8_000_000_000, 1, 2.0), DonatePlan { max: 0, need: 1, start: 0 });
+        assert_eq!(donate_plan(8_000_000_000, 1, 2.0, false), DonatePlan { max: 0, need: 1, start: 0 });
     }
 
     #[test]
@@ -3136,5 +3178,8 @@ mod tests {
         std::fs::write(empty.join("f"), b"x").unwrap();
         assert!(needs_confirm(&empty, &src), "has files");
         assert_eq!(urlenc("a b/ç"), "a%20b%2F%C3%A7");
+        assert_eq!(shown_path(Path::new(r"\\?\C:\Users\me")), r"C:\Users\me");
+        assert_eq!(shown_path(Path::new(r"\\?\UNC\nas\share")), r"\\nas\share");
+        assert_eq!(shown_path(Path::new("/home/me")), "/home/me");
     }
 }

@@ -528,6 +528,30 @@ async fn setup_resumes_at_its_step() {
     std::fs::write(docs.join("a.txt"), vec![0u8; 5000]).unwrap();
     let page = r_body(&app, &cookie, &format!("/setup/folders?pick={}", docs.display())).await;
     assert!(page.contains("Docs") && page.contains("Another folder"), "{page}");
+    // A folder this computer won't let Sparepact read says so and isn't ticked
+    // (macOS keeps Documents, Desktop and Pictures from agents without permission).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let locked = tmp.path().join("Locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let shown = locked.canonicalize().unwrap().display().to_string();
+        r_body(&app, &cookie, &format!("/setup/folders?pick={}", locked.display())).await;
+        let mut sizes = serde_json::Value::Null;
+        for _ in 0..50 {
+            sizes = serde_json::from_str(&r_body(&app, &cookie, "/setup/sizes").await).unwrap();
+            if sizes[&shown]["done"] == true {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(sizes[&shown]["error"], true, "{sizes}");
+        assert!(sizes[&shown]["text"].as_str().unwrap().starts_with("can't read it"));
+        let page = r_body(&app, &cookie, &format!("/setup/folders?pick={}", locked.display())).await;
+        assert!(page.contains(&format!(r#"value="{shown}">"#)) && !page.contains(&format!(r#"value="{shown}" checked"#)), "{page}");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
     let r = req(&app, "POST", "/setup/folders", HOST, Some(&cookie), &[("csrf", &csrf), ("f0", &docs.display().to_string()), ("junk", "1")]).await;
     assert_eq!(r.location.as_deref(), Some("/setup/donate"));
     let st = State::load(&dir).unwrap();
