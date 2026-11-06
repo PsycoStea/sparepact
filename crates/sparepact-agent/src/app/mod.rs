@@ -430,6 +430,7 @@ h1{font:600 var(--fs-xl)/1.2 var(--f-display);margin:0 0 var(--s4)}h2{font-size:
 .hero .mark{flex:none;width:28px;height:28px;margin-top:1px}
 .hero h1{margin:0;line-height:1.15}
 .hero .sub{color:var(--muted);margin:var(--s1) 0 0}
+.hero.arrived{animation:sp-arrive var(--dur-panel) var(--ease-out)}@keyframes sp-arrive{from{opacity:0;transform:translateY(6px)}}
 .acts{display:flex;gap:var(--s2);flex-wrap:wrap;margin-top:var(--s4)}.acts form{margin:0}
 .mark-live{color:var(--text)}.mark-none{color:var(--muted)}
 
@@ -445,7 +446,7 @@ h1{font:600 var(--fs-xl)/1.2 var(--f-display);margin:0 0 var(--s4)}h2{font-size:
 .bar{height:4px;background:var(--line);border-radius:2px;overflow:hidden}
 .bar i{display:block;height:100%;background:var(--text);transform-origin:left}
 .bar.live i{background:var(--accent)}
-.bar i{transition:transform 1s linear}.st.live{color:var(--text)}
+.bar i{transition:transform 2s linear}.st.live{color:var(--text)}
 .nums{display:flex;gap:var(--s5);margin-top:var(--s3);flex-wrap:wrap}.nums b{display:block;font:600 var(--fs-xl)/1.2 var(--f-display)}.nums span{font-size:var(--fs-sm);color:var(--muted)}
 #live .bar{margin-top:var(--s4);height:6px;border-radius:3px}
 .bal + .bal{margin-top:var(--s4)}.bal .bar{margin-top:var(--s2)}
@@ -461,8 +462,9 @@ h1{font:600 var(--fs-xl)/1.2 var(--f-display);margin:0 0 var(--s4)}h2{font-size:
 .st .dot{width:7px;height:7px;border-radius:50%;background:currentColor;flex:none}
 details.more summary{cursor:pointer;font-size:var(--fs-sm);font-weight:500;list-style:none;padding:var(--s2) 0}
 details.more summary::-webkit-details-marker{display:none}
-details.more summary::before{content:"";display:inline-block;width:6px;height:6px;border-right:1.5px solid currentColor;border-bottom:1.5px solid currentColor;transform:rotate(-45deg);margin:0 9px 1px 1px}
+details.more summary::before{content:"";display:inline-block;width:6px;height:6px;border-right:1.5px solid currentColor;border-bottom:1.5px solid currentColor;transform:rotate(-45deg);margin:0 9px 1px 1px;transition:transform var(--dur-small) var(--ease-out)}
 details.more[open] summary::before{transform:rotate(45deg);margin-bottom:3px}
+details.more[open] > :not(summary){animation:sp-open var(--dur-menu) var(--ease-out)}@keyframes sp-open{from{opacity:0;transform:translateY(-4px)}}
 details.more .group{padding:0;background:transparent}details.more .item{padding-left:0;padding-right:0}
 ul.plain{margin:var(--s1) 0 0;padding:0;list-style:none}ul.plain li{padding:3px 0}
 .card h2{margin:var(--s4) 0 0}
@@ -509,7 +511,7 @@ form.inline{display:inline}label{margin-right:10px}
 .item-st{width:auto}td,th{padding:5px 4px}
 }
 @media (max-width:480px){.ladder .item{flex-wrap:wrap}.ladder .item-main{flex-basis:100%}.ladder .item-val{max-width:none;text-align:left}.item:has(> .item-val form,> .item-val a.button){flex-wrap:wrap}.item:has(> .item-val form,> .item-val a.button) > .item-main{flex-basis:100%}.item:has(> .item-val form,> .item-val a.button) > .item-val{text-align:left}.stackv{flex-direction:row;align-items:center;gap:var(--s3)}.item.folder{flex-wrap:wrap}.item.folder .item-main{flex-basis:100%}.item.folder .item-size{text-align:left;min-width:0}.item-val{white-space:normal}}
-@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{transition:none!important}details.more[open] > :not(summary){animation:none}.hero.arrived{animation:sp-fade 150ms ease-out}@keyframes sp-fade{from{opacity:0}}}
 "#;
 
 /// Line icons, drawn in the text colour.

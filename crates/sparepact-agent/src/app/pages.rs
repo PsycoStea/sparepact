@@ -394,7 +394,9 @@ pub async fn home(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
         acts.push_str(&p.act);
     }
     let mut h = format!(
-        r#"<div class="hero">{}<div><h1>{}</h1>{}{}</div></div>"#,
+        // After a watched backup ends the page reloads; the headline arrives
+        // instead of swapping in place (once: the flag is the live script's).
+        r#"<div class="hero">{}<div><h1>{}</h1>{}{}</div></div><script>try{{if(sessionStorage.getItem('sp.done')){{sessionStorage.removeItem('sp.done');document.currentScript.previousElementSibling.classList.add('arrived')}}}}catch(e){{}}</script>"#,
         mark(kind),
         esc(&headline),
         if sub.is_empty() { String::new() } else { format!(r#"<p class="sub">{sub}</p>"#) },
@@ -577,6 +579,8 @@ const LIVE_JS: &str = r#"<script>
   if (!card) return;
   const q = k => card.querySelector('[data-live="' + k + '"]');
   const seen = [];
+  const b0 = q('bar');
+  let last = b0 ? parseFloat((b0.style.transform.match(/[\d.]+/) || ['0'])[0]) : 0;
   let timer;
   const mbps = () => {
     if (seen.length < 2) return null;
@@ -589,13 +593,20 @@ const LIVE_JS: &str = r#"<script>
     if (!document.hidden) {
       try {
         const d = await (await fetch('/live', { cache: 'no-store' })).json();
-        if (!d.running || d.folder !== card.dataset.folder || (d.pct !== null) !== (card.dataset.pct === '1')) { location.reload(); return; }
+        if (!d.running) { try { sessionStorage.setItem('sp.done', '1'); } catch (e) {} location.reload(); return; }
+        if (d.folder !== card.dataset.folder || (d.pct !== null) !== (card.dataset.pct === '1')) { location.reload(); return; }
         q('big').textContent = d.big;
         q('checked').textContent = d.checked;
         q('sent').textContent = d.sent_text;
         q('sentlabel').textContent = d.sent_label;
         const bar = q('bar');
-        if (bar && d.pct !== null) bar.style.transform = 'scaleX(' + (d.pct / 100) + ')';
+        if (bar && d.pct !== null) {
+          // Moves for the whole poll; a drop (checking done, sending starts) jumps.
+          const s = d.pct / 100;
+          bar.style.transition = s < last ? 'none' : '';
+          bar.style.transform = 'scaleX(' + s + ')';
+          last = s;
+        }
         const now = Date.now();
         seen.push([now, d.sent]);
         while (seen.length > 1 && now - seen[0][0] > 30000) seen.shift();
@@ -2236,7 +2247,7 @@ fn kit_page(kit: &Kit, intro: &str, done_action: Option<&str>, me_csrf: Option<&
         _ => r#"<div class="acts"><a class="button" href="/devices">I've saved it</a></div>"#.into(),
     };
     format!(
-        r#"<div class="pagehead"><h1>Your recovery kit</h1><p class="meta">{intro}</p></div><div class="card"><div class="code" id="kit">{}</div><div class="acts"><button type="button" class="plain" onclick="navigator.clipboard&&navigator.clipboard.writeText(document.getElementById('kit').textContent)">Copy</button></div></div>
+        r#"<div class="pagehead"><h1>Your recovery kit</h1><p class="meta">{intro}</p></div><div class="card"><div class="code" id="kit">{}</div><div class="acts"><button type="button" class="plain" aria-live="polite" onclick="navigator.clipboard&&navigator.clipboard.writeText(document.getElementById('kit').textContent).then(()=>{{this.textContent='Copied';setTimeout(()=>{{this.textContent='Copy'}},2000)}})">Copy</button></div></div>
 <div class="card"><p class="card-t warn">Shown only now</p><p class="meta">Save it in a password manager or on paper. {}Anyone who has it can do the same, so keep it private.</p></div>{next}"#,
         esc(&kit.encode()),
         if backs_up { "If every device is lost, it gets you back in and decrypts your backups; without it nobody can. " } else { "If every device is lost, it gets you back into your account. " },
