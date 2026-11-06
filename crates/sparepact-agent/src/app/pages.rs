@@ -1418,18 +1418,19 @@ fn local_stamp(t: i64) -> String {
     Local.timestamp_opt(t, 0).single().map_or_else(|| when(t).replace(':', ""), |d| d.format("%Y-%m-%d %H%M").to_string())
 }
 
-/// The Version menu's labels: local times, with seconds where two versions
-/// share a minute.
+/// The Version menu's labels: local times as the pages write them, and in
+/// full (date, time and seconds) where two would read the same, such as two
+/// versions in one minute or two on one day of an earlier year.
 fn version_labels(vs: &[&Backup]) -> Vec<String> {
-    let minute: Vec<String> = vs.iter().map(|b| local_when(b.1.created)).collect();
+    let short: Vec<String> = vs.iter().map(|b| local_when(b.1.created)).collect();
     vs.iter()
         .enumerate()
         .map(|(i, (_, h))| {
-            let mut l = if minute.iter().filter(|m| **m == minute[i]).count() > 1 {
+            let mut l = if short.iter().filter(|m| **m == short[i]).count() > 1 {
                 use chrono::{Local, TimeZone};
-                Local.timestamp_opt(h.created, 0).single().map_or_else(|| minute[i].clone(), |d| format!("{}:{}", minute[i], d.format("%S")))
+                Local.timestamp_opt(h.created, 0).single().map_or_else(|| when(h.created), |d| d.format("%-d %b %Y, %H:%M:%S").to_string())
             } else {
-                minute[i].clone()
+                short[i].clone()
             };
             if i == 0 {
                 l.push_str(" (latest)");
@@ -1873,7 +1874,7 @@ pub async fn restore_start(AxState(ctx): AxState<Ctx>, me: Me, UrlPath(id): UrlP
         "else" => {
             let p = PathBuf::from(typed);
             if !p.is_absolute() {
-                ctx.flash(&me, "Give a full folder path to restore to, or use Browse….".into());
+                ctx.flash(&me, "Give a full folder path to restore to, or choose one with Browse….".into());
                 return see_other(&back);
             }
             p
@@ -3700,7 +3701,11 @@ mod tests {
         // Two versions in one minute get their seconds.
         let two = [b("a", "/x", None, 1_791_457_879, false), b("b", "/x", None, 1_791_457_861, true), b("c", "/x", None, 1_791_400_000, false)];
         let l = version_labels(&versions(&two, "/x", None));
-        assert!(l[0].ends_with(":19 (latest)") && l[1].ends_with(":01 · unfinished") && !l[2].contains("(latest)") && l[2].matches(':').count() == 1, "{l:?}");
+        assert!(l[0].ends_with(":19 (latest)") && l[1].ends_with(":01 · unfinished") && l[0].contains("2026, ") && !l[2].contains("(latest)") && l[2].matches(':').count() == 1, "{l:?}");
+        // An earlier year shows dates only: two on one day get their times.
+        let old = [b("a", "/y", None, 1_734_700_000, false), b("b", "/y", None, 1_734_703_600, false)];
+        let l = version_labels(&versions(&old, "/y", None));
+        assert!(l[0] != l[1].replace(" (latest)", "") && l.iter().all(|x| x.contains("2024, ") && x.matches(':').count() == 2), "{l:?}");
         assert_eq!([source_name(r"\\?\C:\Users\mia\"), source_name("/"), source_name("/a/b")], ["mia", "/", "b"]);
     }
 

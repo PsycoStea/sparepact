@@ -1777,6 +1777,17 @@ impl SnapshotIndex for CoordIndex {
 
 #[cfg(test)]
 mod tests {
+    /// A refusal over the download cap is still found under the context
+    /// the restore adds on the way up.
+    #[test]
+    fn over_cap_is_found_under_context() {
+        use anyhow::Context as _;
+        let e: anyhow::Result<()> = Err(anyhow::Error::new(super::OverCap("download cap reached".into())));
+        let e = e.context("fetching block 1f2e").context("restoring Cape Point").unwrap_err();
+        assert!(super::over_cap(&e));
+        assert!(!super::over_cap(&anyhow::anyhow!("no donor answered")));
+    }
+
     use super::*;
 
     const MB: u64 = 1 << 20;
