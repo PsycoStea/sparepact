@@ -344,7 +344,9 @@ async fn the_restore_task_page_says_how_it_went() {
     set(None, None, base.clone(), vec![]);
     let p = page().await;
     assert!(p.contains("<h1>Restoring Cape Point</h1>") && p.contains("Photos/2025/Cape Point from"), "{p}");
-    assert!(p.contains(r#"<p class="meta donepath">/r/2025/Cape Point</p>"#), "where it lands: {p}");
+    // Joined as the OS joins paths: "/r\2025\Cape Point" on Windows.
+    let at = |parts: &[&str]| parts.iter().fold(std::path::PathBuf::from("/r"), |p, x| p.join(x)).display().to_string();
+    assert!(p.contains(&format!(r#"<p class="meta donepath">{}</p>"#, at(&["2025", "Cape Point"]))), "where it lands: {p}");
     // Before any file is written: getting ready, polled rather than refreshed.
     assert!(p.contains(r#"data-phase="ready""#) && p.contains("Getting ready") && p.contains("fetch('/restore/live'") && !p.contains("http-equiv"), "{p}");
     let live = || async { serde_json::from_str::<serde_json::Value>(&r_body(&app, &cookie, "/restore/live").await).unwrap() };
@@ -396,7 +398,7 @@ async fn the_restore_task_page_says_how_it_went() {
     set(Some(1_192), Some(true), RestoreJob { files: 463, bytes: 1_200_000_000, unchanged: 3, ..base.clone() }, vec!["restored 463 files".into()]);
     let p = page().await;
     assert!(p.contains("<h1>Restored Cape Point</h1>") && p.contains(">460</b><span>files restored</span>") && p.contains(">3</b><span>already there</span>") && p.contains("3\u{a0}min 12\u{a0}s") && p.contains("Restore something else"), "{p}");
-    assert!(p.contains(r#"In <span class="donepath">/r/2025</span>"#), "the folder it's in: {p}");
+    assert!(p.contains(&format!(r#"In <span class="donepath">{}</span>"#, at(&["2025"]))), "the folder it's in: {p}");
     assert!(!p.contains("http-equiv=\"refresh\"") && p.contains(r#"<details class="more"><summary>Details"#), "{p}");
 
     set(Some(1_010), Some(true), RestoreJob { cancelled: true, ..base.clone() }, vec!["Cancelled before anything was written: nothing was restored.".into()]);
