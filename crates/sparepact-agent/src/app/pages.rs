@@ -322,6 +322,18 @@ pub async fn home(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
         if let Some(w) = crate::standing::download_warning(st, t) {
             warn.push_str(&attention("warn", "Near the download limit", &esc(&capital(&w)), ""));
         }
+        // A new device's donated space still counting in: not over, and not amber.
+        if let Some((full, ends)) = crate::standing::building(st) {
+            let meta = format!(
+                "Using {}. Your allowance is {} now and grows to up to {} {} as your donated space counts in. {}",
+                size_text(st.used_bytes),
+                size_text(st.allowance_bytes),
+                size_text(full),
+                in_days(ends - t),
+                if st.credit_enforced == Some(false) { "Backups carry on." } else { "New backups above it wait until it has grown." }
+            );
+            warn.push_str(&attention("", "Allowance building up", &esc(&meta), ""));
+        }
         // Over, but the coordinator only shows the allowance: backups carry on.
         if st.over_since.is_some() && st.credit_enforced == Some(false) {
             let meta = format!(
@@ -449,7 +461,8 @@ pub async fn home(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
     let mut bal = String::new();
     if let Some(st) = standing.as_ref().filter(|s| backups && (s.used_bytes > 0 || s.allowance_bytes > 0)) {
         let p = if st.allowance_bytes > 0 { (st.used_bytes as f64 / st.allowance_bytes as f64).min(1.0) } else { 1.0 };
-        write!(bal, r#"<div class="bal"><div class="item-title">Backups</div><div class="item-sub num">{} of {} allowance</div><div class="bar"><i style="transform:scaleX({p:.4})"></i></div></div>"#, size_text(st.used_bytes), size_text(st.allowance_bytes)).unwrap();
+        let building = if crate::standing::building(st).is_some() { ", building up" } else { "" };
+        write!(bal, r#"<div class="bal"><div class="item-title">Backups</div><div class="item-sub num">{} of {} allowance{building}</div><div class="bar"><i style="transform:scaleX({p:.4})"></i></div></div>"#, size_text(st.used_bytes), size_text(st.allowance_bytes)).unwrap();
     }
     if let Some(l) = &locs {
         let p = if l.offered() > 0 { (l.used() as f64 / l.offered() as f64).min(1.0) } else { 0.0 };

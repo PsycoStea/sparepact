@@ -502,6 +502,16 @@ pub struct Standing {
     /// Older coordinators don't send it: enforced, as they always were.
     #[serde(default)]
     pub credit_enforced: Option<bool>,
+    /// While a new device's donated space still ramps up and backups use
+    /// more than `allowance_bytes` but no more than this: the allowance
+    /// once the ramp is done (unknown uptime counted as 100%, so "up to"),
+    /// and when that is (docs/research/allowance-ramp.md). Being above
+    /// today's allowance is then "building up", not over (`over_since`
+    /// stays empty). Older coordinators don't send them.
+    #[serde(default)]
+    pub allowance_full_bytes: Option<u64>,
+    #[serde(default)]
+    pub ramp_ends_at: Option<i64>,
     /// The star table and the penalty periods this coordinator applies
     /// (they are settings), so the app can say how far the next star is.
     /// Older coordinators don't send it.
