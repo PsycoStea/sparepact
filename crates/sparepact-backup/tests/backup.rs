@@ -863,7 +863,11 @@ fn restore_progress_counts_what_the_stats_count() {
     std::os::unix::fs::symlink("big.bin", e.src.join("link")).unwrap();
     let (_, h, _) = backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
     // Small batches: the counts carry across them, and each batch is read back.
-    let p = sparepact_backup::RestoreProgress::default();
+    static MARKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    fn mark() -> u64 {
+        MARKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+    }
+    let p = sparepact_backup::RestoreProgress { mark: Some(mark), ..Default::default() };
     fs::create_dir_all(&e.out).unwrap();
     let rs = restore_batched(&e.repo, &e.key, &h, &e.out, None, Rules::probe(&e.out), 2, Some(&p)).unwrap();
     assert!(rs.failed.is_empty(), "{:?}", rs.failed);
@@ -873,6 +877,11 @@ fn restore_progress_counts_what_the_stats_count() {
     assert_eq!(p.planned(), first);
     assert_eq!(p.checked.load(std::sync::atomic::Ordering::Relaxed), rs.files);
     assert!(p.is_planned() && !p.is_checking());
+    assert_eq!(p.block(), None, "no block left in flight");
+    // The mark is read as each data block starts.
+    let marks = MARKS.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(marks, rs.block_decodes as u64, "{rs:?}");
+    assert_eq!(p.block_mark.load(std::sync::atomic::Ordering::Relaxed), marks);
 
     // Into the same folder again: every file is already there, and counted.
     let again = sparepact_backup::RestoreProgress::default();
