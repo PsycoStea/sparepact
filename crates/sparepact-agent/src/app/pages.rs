@@ -1915,7 +1915,7 @@ fn start_restore(ctx: &Ctx, state: State, r: RestoreJob) -> bool {
                     Err(why) => return Ok(Err(why)),
                 },
             };
-            let progress = std::sync::Arc::new(RestoreProgress::default());
+            let progress = std::sync::Arc::new(RestoreProgress { mark: Some(crate::limits::own_received), ..Default::default() });
             *ctx3.restoring.lock().unwrap() = Some(super::RestoreLive { progress: progress.clone(), received_at: crate::limits::own_received() });
             let _live = RestoringGuard(ctx3.clone());
             restore_choosing_watched(repo, key, &hd, &dest, inc, &scan, &keep, Some(&progress)).map(|s| Ok((s, dest, repo.store().stats().speeds)))
@@ -1961,7 +1961,11 @@ impl Drop for RestoringGuard {
 /// A running restore's numbers, for its task page and `/restore/live`.
 /// The percentage counts bytes written into files against what the walk
 /// planned, so it shows only once the walk is done (at once for restores
-/// of up to ~65,000 files); under 100% until the restore ends.
+/// of up to ~65,000 files); under 100% until the restore ends. A data
+/// block's files are written only once all of it is in (64 MiB), so within
+/// a block the bytes downloaded since it started move it, never past what
+/// the block will write: spares, browsing or a backup's downloads can only
+/// make it wait at the block's end.
 struct RestoreNow {
     pct: Option<u64>,
     files: u64,
@@ -1975,7 +1979,13 @@ struct RestoreNow {
 
 fn restore_now(l: &super::RestoreLive) -> RestoreNow {
     let p = &l.progress;
+    let block = p.block();
     let ((files, bytes), (planned_files, planned_bytes)) = (p.get(), p.planned());
+    let received = crate::limits::own_received();
+    let bytes = match block {
+        Some((base, writes, mark)) => base + writes.min(bytes.saturating_sub(base).max(received.saturating_sub(mark))),
+        None => bytes,
+    };
     let pct = p.is_planned().then(|| match planned_bytes {
         0 => files.saturating_mul(100) / planned_files.max(1),
         b => bytes.saturating_mul(100) / b,
@@ -1988,7 +1998,7 @@ fn restore_now(l: &super::RestoreLive) -> RestoreNow {
         planned_bytes,
         checking: p.is_checking(),
         checked: p.checked.load(std::sync::atomic::Ordering::Relaxed),
-        received: crate::limits::own_received().saturating_sub(l.received_at),
+        received: received.saturating_sub(l.received_at),
     }
 }
 
@@ -1996,7 +2006,7 @@ impl RestoreNow {
     /// The big number and its label: "36%" over "1.2 GB of 3.4 GB".
     fn big(&self) -> (String, String) {
         match self.pct {
-            Some(p) => (format!("{p}%"), format!("{} of {}", size_text(self.bytes), size_text(self.planned_bytes))),
+            Some(p) => (format!("{p}%"), format!("{} of {}", size_like(self.bytes, self.planned_bytes), size_text(self.planned_bytes))),
             None => (size_text(self.bytes), "restored so far".into()),
         }
     }
@@ -2010,6 +2020,15 @@ impl RestoreNow {
 
     fn note(&self) -> &'static str {
         if self.checking { "Checking the restored files against the backup." } else { "" }
+    }
+}
+
+/// `b` as [`size_text`] writes it, but nothing in the unit of `like`:
+/// "0 MB of 60 MB", not "0 GB of 60 MB".
+fn size_like(b: u64, like: u64) -> String {
+    match b {
+        0 => format!("0\u{a0}{}", size_text(like).rsplit('\u{a0}').next().unwrap_or("GB")),
+        _ => size_text(b),
     }
 }
 
@@ -2198,7 +2217,9 @@ pub async fn restore_task(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
         _ => ("bad", "Restore couldn't finish".to_string(), st_tag("bad", "Failed"), retry.to_string(), again.clone()),
     };
     write!(h, r#"<div class="hero">{}<div><h1>{}</h1><p class="sub">{}</p></div></div>"#, mark(kind), esc(&title), esc(&from)).unwrap();
-    let mut card = format!(r#"<div class="card state-card"><div class="card-h"><p class="card-t">{tag}</p><span class="muted">started {}</span></div>"#, ago(t, j.started));
+    // Running: the note says for how long.
+    let started = if j.finished.is_some() { format!(r#"<span class="muted">started {}</span>"#, ago(t, j.started)) } else { String::new() };
+    let mut card = format!(r#"<div class="card state-card"><div class="card-h"><p class="card-t">{tag}</p>{started}</div>"#);
     if j.finished.is_some() && r.files > 0 {
         let done = j.ok == Some(true);
         let took_num = match (done, j.finished) {

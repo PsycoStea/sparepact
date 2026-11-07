@@ -363,9 +363,27 @@ async fn the_restore_task_page_says_how_it_went() {
     progress.planned.store(true, std::sync::atomic::Ordering::Relaxed);
     let p = page().await;
     assert!(p.contains(r#"data-pct="1""#) && p.contains(">36%</b>") && p.contains("1.2\u{a0}GB of 3.4\u{a0}GB") && p.contains(">812</b><span data-live=\"fileslabel\">of 2,140 files"), "{p}");
-    assert!(p.contains("Mbps down"), "{p}");
+    assert!(p.contains("Mbps down") && !p.contains("started "), "running: the note says how long, not a frozen 'started': {p}");
     let d = live().await;
     assert_eq!((d["phase"].as_str(), d["pct"].as_u64(), d["big"].as_str()), (Some("restoring"), Some(36), Some("36%")), "{d}");
+    // A block in flight: downloads move the bar within it, never past what it writes.
+    set_n(&progress.block_base, 1_224_000_000);
+    set_n(&progress.block_mark, sparepact_agent::limits::own_received());
+    progress.block_bytes.store(67_108_864, std::sync::atomic::Ordering::Release);
+    sparepact_agent::limits::count_own_received(30_000_000);
+    assert_eq!(live().await["biglabel"].as_str(), Some("1.3\u{a0}GB of 3.4\u{a0}GB"), "1,224 + 30 MB");
+    sparepact_agent::limits::count_own_received(500_000_000);
+    let d = live().await;
+    assert_eq!((d["pct"].as_u64(), d["big"].as_str()), (Some(37), Some("37%")), "held at the block's end, 1,291 MB: {d}");
+    progress.block_bytes.store(0, std::sync::atomic::Ordering::Release);
+    assert_eq!(live().await["pct"].as_u64(), Some(36), "between blocks: written bytes only");
+    // Nothing written yet: in the total's unit.
+    set_n(&progress.bytes, 0);
+    assert_eq!(live().await["biglabel"].as_str(), Some("0\u{a0}GB of 3.4\u{a0}GB"));
+    set_n(&progress.planned_bytes, 60_000_000);
+    assert_eq!(live().await["biglabel"].as_str(), Some("0\u{a0}MB of 60\u{a0}MB"));
+    set_n(&progress.planned_bytes, 3_400_000_000);
+    set_n(&progress.bytes, 1_224_000_000);
     // Everything written, files being read back: never 100% before the end.
     set_n(&progress.bytes, 3_400_000_000);
     set_n(&progress.checked, 900);
