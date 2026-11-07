@@ -190,6 +190,11 @@ pub struct Waiting {
 pub struct Statuses {
     pub folders: BTreeMap<String, FolderStatus>,
     pub last_prune: Option<i64>,
+    /// Backed-up folders this device could delete (its own it no longer
+    /// backs up, removed devices'), as last counted by a cleanup or the
+    /// restore list: Home points to them when over the allowance.
+    #[serde(default)]
+    pub forgettable: Option<usize>,
 }
 
 impl Statuses {
@@ -453,32 +458,196 @@ pub async fn run_or_hold(
 
 /// Prune now, keeping replaced versions for `keep_days`, then repack
 /// mostly-deleted blocks (research/repack.md). Repack is separate: when it
-/// can't run, prune has still done its work.
+/// can't run, prune has still done its work. Also counts the folders whose
+/// backups this device could delete (`None` when the account's devices
+/// can't be listed).
 pub async fn prune_now(
     state: &State,
     keep_days: i64,
     standing: Option<&sparepact_protocol::Standing>,
-) -> Result<(PruneStats, Result<RepackStats>)> {
+) -> Result<(PruneStats, Result<RepackStats>, Option<usize>)> {
     let lock = state.lock("prune")?;
+    let devices = account_devices(state).await.ok();
     let (repo, ep) = open_repo(state, Lane::Own).await?;
     let key = state.master_key()?;
     let waits = repack_waits_for(state).await;
     let journal = Journal::new(&state.dir);
     let mut opts = repack_options(state, &key);
     opts.headroom = standing.map(repack_headroom);
+    // Owned for the blocking task: the folders as they are now.
+    let st = State::load(&state.dir)?;
     let p = tokio::task::spawn_blocking(move || {
         let _lock = lock;
-        let p = prune(&repo, &key, keep_days * 86_400, now())?;
-        let r = run_repack(&repo, &key, &opts, waits);
-        // The journal forgets the blocks and snapshots prune and repack removed.
-        if let Err(e) = journal.compact() {
-            warn!("couldn't compact the commit journal: {e:#}");
-        }
-        Ok((p, r))
+        let (p, r) = prune_and_repack(&repo, &key, keep_days, &opts, waits, &journal)?;
+        let n = devices.and_then(|d| count_forgettable(&repo, &key, &st, &d).ok());
+        Ok((p, r, n))
     })
     .await?;
     ep.close().await;
     p
+}
+
+/// Prune, then repack; the journal forgets what they removed. Holds no lock
+/// itself: the caller has the backup/prune lock.
+fn prune_and_repack(
+    repo: &Repo<NetworkStore, CoordIndex>,
+    key: &sparepact_core::MasterKey,
+    keep_days: i64,
+    opts: &RepackOptions,
+    waits: Result<Option<String>>,
+    journal: &Journal,
+) -> Result<(PruneStats, Result<RepackStats>)> {
+    let p = prune(repo, key, keep_days * 86_400, now())?;
+    let r = run_repack(repo, key, opts, waits);
+    if let Err(e) = journal.compact() {
+        warn!("couldn't compact the commit journal: {e:#}");
+    }
+    Ok((p, r))
+}
+
+/// Days of replaced versions the cleanup keeps: the account's retention, or
+/// none when over the allowance past the grace period (credit.md decision
+/// 4: only every folder's latest backup is kept).
+pub fn prune_days(st: Option<&sparepact_protocol::Standing>) -> i64 {
+    if trimming(st) { 0 } else { keep_days(st.map_or(1, |s| s.stars)) }
+}
+
+/// Over the allowance past the grace period, with credit enforced. Never
+/// when the coordinator only shows the allowance (it then sends no
+/// grace_ends either; this guards against one that does).
+fn trimming(st: Option<&sparepact_protocol::Standing>) -> bool {
+    st.is_some_and(|s| s.credit_enforced != Some(false) && s.grace_ends.is_some_and(|g| g <= now()) && s.used_bytes > s.allowance_bytes)
+}
+
+/// The account's current devices (a removed one isn't listed).
+pub async fn account_devices(state: &State) -> Result<HashSet<String>> {
+    let coord = Coordinator::new(&state.config.coordinator, state.device_key()?);
+    let list: sparepact_protocol::DeviceList = coord.get("/v0/devices").await.context("listing the account's devices")?;
+    Ok(list.devices.into_iter().map(|d| d.device_id).collect())
+}
+
+/// Why this device won't delete a folder's backups
+/// (research/delete-folder-backups.md). A backup reuses its own device's
+/// latest snapshot of a folder, and an unmarked one of the same path,
+/// without pinning them: deleting one under another device's running backup
+/// would leave its new version pointing at deleted blocks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CantForget {
+    /// This device still backs the folder up.
+    BackedUpHere,
+    /// Another of the account's current devices made it (its ID).
+    OtherDevice(String),
+    /// Made before agents noted the device: any device backing up the path
+    /// may reuse it.
+    Unmarked,
+}
+
+/// Whether this device may delete the backups `device` made of `source`:
+/// only its own folders it no longer backs up, and removed devices'
+/// folders. `devices`: the account's current devices.
+pub fn may_forget(state: &State, source: &str, device: Option<&str>, devices: &HashSet<String>) -> Result<(), CantForget> {
+    match device {
+        None => Err(CantForget::Unmarked),
+        Some(d) if d == state.config.device_id => {
+            if backed_up_here(state, source) { Err(CantForget::BackedUpHere) } else { Ok(()) }
+        }
+        Some(d) if devices.contains(d) => Err(CantForget::OtherDevice(d.to_string())),
+        Some(_) => Ok(()),
+    }
+}
+
+/// A configured folder is `source` as its backups name it (canonical; on
+/// Windows with or without the `\\?\` prefix, as when its drive is away).
+fn backed_up_here(state: &State, source: &str) -> bool {
+    let bare = |p: &str| p.strip_prefix(r"\\?\").unwrap_or(p).to_string();
+    state.config.folders.iter().any(|f| {
+        let p = f.path.canonicalize().unwrap_or_else(|_| f.path.clone());
+        bare(&p.to_string_lossy()) == bare(source) || bare(&f.path.to_string_lossy()) == bare(source)
+    })
+}
+
+/// How many backed-up folders (path and device) this device could delete.
+pub fn forgettable<'a>(state: &State, headers: impl IntoIterator<Item = &'a SnapshotHeader>, devices: &HashSet<String>) -> usize {
+    let mut seen: HashSet<(&str, Option<&str>)> = HashSet::new();
+    for h in headers {
+        if may_forget(state, &h.source, h.device.as_deref(), devices).is_ok() {
+            seen.insert((&h.source, h.device.as_deref()));
+        }
+    }
+    seen.len()
+}
+
+fn count_forgettable(
+    repo: &Repo<NetworkStore, CoordIndex>,
+    key: &sparepact_core::MasterKey,
+    state: &State,
+    devices: &HashSet<String>,
+) -> Result<usize> {
+    let headers: Vec<SnapshotHeader> = repo.snapshots()?.iter().filter_map(|r| repo.load_header(key, r).ok()).collect();
+    Ok(forgettable(state, &headers, devices))
+}
+
+/// What deleting a folder's backups did.
+pub struct Forgot {
+    /// The folder, as its backups name it, and the device that made them.
+    pub source: String,
+    pub device: Option<String>,
+    pub versions: usize,
+    pub prune: PruneStats,
+    pub repack: Result<RepackStats>,
+}
+
+/// Deletes every version of the folder `snapshot` belongs to (its path and
+/// the device that made it), then cleans up at once so the space comes back
+/// (research/delete-folder-backups.md, decisions 1 and 2). Checked again
+/// here, under the backup/prune lock, against the folders configured now and
+/// the account's devices listed now; a device list that can't be fetched
+/// refuses.
+pub async fn forget_folder_now(state: &State, snapshot: &str, standing: Option<&sparepact_protocol::Standing>) -> Result<Forgot> {
+    let devices = account_devices(state).await?;
+    let lock = state.lock("prune").map_err(|_| anyhow::anyhow!("a backup or cleanup is running on this device; try again when it has finished"))?;
+    // The folders as they are now, not as when the page was drawn.
+    let fresh = State::load(&state.dir)?;
+    let (repo, ep) = open_repo(&fresh, Lane::Own).await?;
+    let key = fresh.master_key()?;
+    let waits = repack_waits_for(&fresh).await;
+    let journal = Journal::new(&fresh.dir);
+    let mut opts = repack_options(&fresh, &key);
+    opts.headroom = standing.map(repack_headroom);
+    let keep = prune_days(standing);
+    let id = snapshot.to_string();
+    let r = tokio::task::spawn_blocking(move || {
+        let _lock = lock;
+        let h = repo.load_header(&key, &repo.find(&id)?)?;
+        if let Err(why) = may_forget(&fresh, &h.source, h.device.as_deref(), &devices) {
+            bail!("{}", cant_forget_text(&why, None));
+        }
+        let versions = sparepact_backup::forget_folder(&repo, &key, &h.source, h.device.as_deref())?;
+        let (prune, repack) = prune_and_repack(&repo, &key, keep, &opts, waits, &journal)?;
+        if let Ok(n) = count_forgettable(&repo, &key, &fresh, &devices) {
+            let mut sts = Statuses::load(&fresh);
+            sts.forgettable = Some(n);
+            sts.save(&fresh)?;
+        }
+        Ok(Forgot { source: h.source, device: h.device, versions, prune, repack })
+    })
+    .await?;
+    ep.close().await;
+    r
+}
+
+/// Why not, in plain words; `name`: the other device's name when known.
+pub fn cant_forget_text(why: &CantForget, name: Option<&str>) -> String {
+    match why {
+        CantForget::BackedUpHere => "this computer still backs up this folder; stop backing it up on the Folders page first".into(),
+        CantForget::OtherDevice(id) => {
+            let who = name.map_or_else(|| format!("device {}", id.get(..8).unwrap_or(id)), str::to_string);
+            format!("{who} backs this folder up; delete it from {who}, or remove {who} from the account")
+        }
+        CantForget::Unmarked => {
+            "backups made before Sparepact noted which computer made them can't be deleted yet: another of your computers may still build on them".into()
+        }
+    }
 }
 
 /// Repack after prune, never failing it: a panic is reported like an error,
@@ -804,18 +973,17 @@ async fn tick(dir: &Path, standing: &SharedStanding) -> Result<()> {
     // period (credit.md decision 4): keep no old versions or deleted files,
     // only every folder's latest backup.
     let st = standing.lock().unwrap().clone();
-    // Never when the coordinator only shows the allowance (it then sends no
-    // grace_ends either; this guards against one that does).
-    let trimming = st.as_ref().is_some_and(|s| {
-        s.credit_enforced != Some(false) && s.grace_ends.is_some_and(|g| g <= now()) && s.used_bytes > s.allowance_bytes
-    });
+    let trimming = trimming(st.as_ref());
     if (ran || trimming) && statuses.last_prune.is_none_or(|p| now() - p >= PRUNE_EVERY_SECS) && !manual_waiting(&state) {
-        let days = if trimming { 0 } else { keep_days(st.as_ref().map_or(1, |s| s.stars)) };
+        let days = prune_days(st.as_ref());
         if trimming {
             warn!("over the allowance past the grace period: trimming old versions and deleted files (latest backups are kept)");
         }
         match prune_now(&state, days, st.as_ref()).await {
-            Ok((p, r)) => {
+            Ok((p, r, forgettable)) => {
+                if forgettable.is_some() {
+                    statuses.forgettable = forgettable;
+                }
                 info!(
                     keep_days = days, snapshots_removed = p.snapshots_removed, blocks_removed = p.blocks_removed,
                     blocks_in_use = p.blocks_pinned, "cleanup done"
@@ -1239,5 +1407,52 @@ mod tests {
         assert!(plain(&e).starts_with("new backups are paused"));
         let e = anyhow::anyhow!("another backup or prune is running (123 backup)");
         assert!(plain(&e).contains("try again in a few minutes"));
+    }
+
+    fn header(source: &str, device: Option<&str>) -> SnapshotHeader {
+        let mut h: SnapshotHeader = serde_json::from_value(serde_json::json!({
+            "format": 1, "id": "x", "created": 1, "source": source, "parent": null,
+            "root": {"block": "b", "offset": 0, "len": 0, "hash": "h"},
+            "files": 1, "dirs": 1, "bytes": 1, "skipped": []
+        }))
+        .unwrap();
+        h.device = device.map(str::to_string);
+        h
+    }
+
+    /// Only this device's folders it no longer backs up and removed devices'
+    /// folders may be deleted (research/delete-folder-backups.md): a backup
+    /// reuses its own device's and unmarked snapshots without pinning.
+    #[test]
+    fn only_folders_nothing_can_build_on_may_be_deleted() {
+        let t = tempfile::tempdir().unwrap();
+        let kept = t.path().join("kept");
+        fs::create_dir_all(&kept).unwrap();
+        let mut state = State::create(&t.path().join("state"), crate::state::tests::cfg(), &sparepact_protocol::auth::DeviceKey::generate(), None).unwrap();
+        state.config.folders = vec![FolderConfig { path: kept.clone(), skip: Vec::new(), builtin_skips: true }];
+        let me = state.config.device_id.clone();
+        let kept_src = kept.canonicalize().unwrap().to_string_lossy().into_owned();
+        let devices: HashSet<String> = [me.clone(), "laptop".to_string()].into();
+        let may = |src: &str, dev: Option<&str>| may_forget(&state, src, dev, &devices);
+
+        assert_eq!(may(&kept_src, Some(&me)), Err(CantForget::BackedUpHere));
+        // As a Windows backup names it, and as the config does with its drive away.
+        assert_eq!(may(&format!(r"\\?\{kept_src}"), Some(&me)), Err(CantForget::BackedUpHere));
+        assert_eq!(may("/home/me/Gone", Some(&me)), Ok(()));
+        assert_eq!(may("/home/me/Gone", Some("laptop")), Err(CantForget::OtherDevice("laptop".into())));
+        assert_eq!(may("/home/me/Gone", Some("removed")), Ok(()));
+        assert_eq!(may("/home/me/Gone", None), Err(CantForget::Unmarked));
+
+        let headers = [
+            header("/home/me/Gone", Some(&me)),
+            header("/home/me/Gone", Some(&me)),
+            header(&kept_src, Some(&me)),
+            header("/home/me/Gone", Some("laptop")),
+            header("/home/me/Gone", Some("removed")),
+            header("/home/me/Old", None),
+        ];
+        // Folders, not versions: this device's Gone and the removed device's.
+        assert_eq!(forgettable(&state, &headers, &devices), 2);
+        assert!(cant_forget_text(&CantForget::OtherDevice("laptop-1234567".into()), Some("Old laptop")).starts_with("Old laptop backs this folder up"));
     }
 }

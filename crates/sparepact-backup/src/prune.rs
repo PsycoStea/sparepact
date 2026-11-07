@@ -97,6 +97,30 @@ pub fn prune<S: BlockStore, I: SnapshotIndex>(
     Ok(stats)
 }
 
+/// Deletes every snapshot of one backed-up folder: those whose header names
+/// `source` and `device` (the restore pages' match: two computers backing up
+/// one path keep separate histories). A header that can't be read is never
+/// touched. Frees nothing by itself: the next [`prune`] deletes the blocks no
+/// remaining snapshot needs (research/delete-folder-backups.md). Whether the
+/// folder may be deleted at all is the caller's to check: a backup reuses
+/// its own device's latest snapshot without pinning it.
+pub fn forget_folder<S: BlockStore, I: SnapshotIndex>(
+    repo: &Repo<S, I>,
+    key: &MasterKey,
+    source: &str,
+    device: Option<&str>,
+) -> Result<usize> {
+    let mut n = 0;
+    for s in repo.snapshots()? {
+        let Ok(h) = repo.load_header(key, &s) else { continue };
+        if h.source == source && h.device.as_deref() == device {
+            repo.delete_snapshot(&s)?;
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
 /// Adds every tree and data block reachable from `root` to `live`. A folder
 /// already visited (identical content, e.g. via another snapshot) isn't
 /// descended into again.

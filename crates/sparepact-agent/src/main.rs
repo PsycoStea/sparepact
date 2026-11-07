@@ -121,8 +121,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: FolderCmd,
     },
-    /// List this account's snapshots.
-    Snapshots,
+    /// List this account's snapshots, or delete a folder's backups.
+    Snapshots {
+        #[command(subcommand)]
+        cmd: Option<SnapshotsCmd>,
+    },
     /// List the files in a snapshot.
     Ls { snapshot: String },
     /// Restore a snapshot (or one file/folder of it) and verify every file.
@@ -238,6 +241,19 @@ enum Cmd {
 }
 
 #[derive(Subcommand)]
+enum SnapshotsCmd {
+    /// Delete every version of the folder this snapshot belongs to (that
+    /// path, from the computer that made it), then clean up so the space
+    /// comes back. Only folders this device no longer backs up, and removed
+    /// devices' folders. They can't be restored after this.
+    DeleteFolder {
+        snapshot: String,
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum FolderCmd {
     /// Back this folder up automatically. Junk (OS files, caches, temp
     /// files, build output) is left out unless --no-builtin-skips.
@@ -251,7 +267,8 @@ enum FolderCmd {
         no_builtin_skips: bool,
     },
     /// Stop backing this folder up. Its older versions expire as usual; its
-    /// latest backup stays restorable and keeps counting toward the allowance.
+    /// latest backup stays restorable and keeps counting toward the allowance
+    /// until deleted (`snapshots delete-folder`).
     Remove { path: PathBuf },
     /// The folders, their skip lists and backup status.
     List,
@@ -625,7 +642,7 @@ async fn real_main() -> Result<()> {
                 FolderCmd::Remove { path } => {
                     autobackup::remove_folder(&mut state, &path)?;
                     println!(
-                        "removed {}; its older versions expire as usual, its latest backup stays restorable (and counts toward the allowance)",
+                        "removed {}; its older versions expire as usual, its latest backup stays restorable (and counts toward the allowance) until you delete it: `sparepact-agent snapshots` lists its ID, `snapshots delete-folder <id>` deletes it",
                         path.display()
                     );
                 }
@@ -655,16 +672,23 @@ async fn real_main() -> Result<()> {
                 }
             }
         }
-        Cmd::Snapshots => {
+        Cmd::Snapshots { cmd: None } => {
             let state = State::load(&dir)?;
             let net = Net::open(&state, Lane::Free).await?;
             let key = state.master_key()?;
+            let me = state.config.device_id.clone();
             let lines = tokio::task::spawn_blocking(move || -> Result<Vec<String>> {
                 let mut out = Vec::new();
                 for s in net.repo.snapshots()? {
                     let h = net.repo.load_header(&key, &s).ok();
+                    let from = match h.as_ref().map(|h| h.device.as_deref()) {
+                        Some(Some(d)) if d == me => "  [this device]".to_string(),
+                        Some(Some(d)) => format!("  [device {}]", d.get(..8).unwrap_or(d)),
+                        Some(None) => "  [device not recorded]".to_string(),
+                        None => String::new(),
+                    };
                     out.push(format!(
-                        "{}  {}  {}{}",
+                        "{}  {}  {}{from}{}",
                         s.id,
                         s.created,
                         h.as_ref().map_or(format!("folder {}", &s.source_tag[..8]), |h| h.source.clone()),
@@ -676,6 +700,67 @@ async fn real_main() -> Result<()> {
             .await??;
             for l in lines {
                 println!("{l}");
+            }
+        }
+        Cmd::Snapshots { cmd: Some(SnapshotsCmd::DeleteFolder { snapshot, yes }) } => {
+            use sparepact_agent::autobackup::{account_devices, cant_forget_text, forget_folder_now, may_forget};
+            let state = State::load(&dir)?;
+            let devices = account_devices(&state).await?;
+            let net = Net::open(&state, Lane::Free).await?;
+            let key = state.master_key()?;
+            let id = snapshot.clone();
+            let (h, made) = tokio::task::spawn_blocking(move || -> Result<_> {
+                let h = net.repo.load_header(&key, &net.repo.find(&id)?)?;
+                let mut made = Vec::new();
+                for r in net.repo.snapshots()? {
+                    if let Ok(o) = net.repo.load_header(&key, &r)
+                        && o.source == h.source
+                        && o.device == h.device
+                    {
+                        made.push(o.created);
+                    }
+                }
+                made.sort();
+                Ok((h, made))
+            })
+            .await??;
+            if let Err(why) = may_forget(&state, &h.source, h.device.as_deref(), &devices) {
+                bail!("{}", cant_forget_text(&why, None));
+            }
+            let from = match h.device.as_deref() {
+                Some(d) if d == state.config.device_id => "this device".to_string(),
+                Some(d) => format!("removed device {}", d.get(..8).unwrap_or(d)),
+                None => "an unrecorded device".to_string(),
+            };
+            let day = |t: i64| chrono::DateTime::from_timestamp(t, 0).map_or(t.to_string(), |d| d.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string());
+            println!(
+                "{} version(s) of {} from {from}, made {} to {}; they can't be restored after this",
+                made.len(),
+                h.source,
+                day(made.first().copied().unwrap_or(h.created)),
+                day(made.last().copied().unwrap_or(h.created))
+            );
+            if !yes {
+                println!("To go ahead: sparepact-agent snapshots delete-folder {snapshot} --yes");
+                return Ok(());
+            }
+            let standing = match coordinator(&state)?.get::<AccountStatus>("/v0/account").await {
+                Ok(a) => a.standing,
+                Err(_) => None,
+            };
+            let f = forget_folder_now(&state, &snapshot, standing.as_ref()).await?;
+            let p = &f.prune;
+            println!("deleted {} version(s) of {}", f.versions, f.source);
+            println!(
+                "cleanup: blocks removed {}, kept {}, too new to remove {} (freed by tomorrow's cleanup){}",
+                p.blocks_removed,
+                p.blocks_kept,
+                p.blocks_too_new,
+                if p.blocks_pinned > 0 { format!(", in use by a backup {}", p.blocks_pinned) } else { String::new() }
+            );
+            match &f.repack {
+                Ok(s) => println!("{}", sparepact_agent::autobackup::repack_line(s)),
+                Err(e) => println!("repack failed (nothing lost): {e:#}"),
             }
         }
         Cmd::Ls { snapshot } => {

@@ -3,7 +3,7 @@
 //! commands, so the app and the CLI can't disagree.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt::Write as _,
     path::{Path, PathBuf},
     time::Duration,
@@ -297,12 +297,13 @@ pub async fn home(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
             bad.push(Problem::new(title, "A storage check failed with only one star left. Backups resume when the strike wears off; restores and donating carry on.", &link_button("/stars", "Details")));
         } else if let Some(g) = st.grace_ends {
             let title = "Over the backup allowance";
+            let forget = forget_pointer(&statuses);
             let meta = if g > t {
                 format!("New backups are paused. Old versions and deleted files are trimmed {} unless you donate more or free some up.", in_days(g - t))
             } else {
                 "Old versions and deleted files are being trimmed; every folder's latest backup is kept.".into()
             };
-            bad.push(Problem { verdict: "New backups are paused".into(), ..Problem::new(title, &esc(&meta), &link_button("/donating", "Donate more")) });
+            bad.push(Problem { verdict: "New backups are paused".into(), ..Problem::new(title, &format!("{}{forget}", esc(&meta)), &link_button("/donating", "Donate more")) });
         }
     }
     let failed: Vec<_> = cfg.folders.iter().filter(|f| folder(f).last_error.is_some()).collect();
@@ -352,9 +353,10 @@ pub async fn home(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
         // Over, but the coordinator only shows the allowance: backups carry on.
         if st.over_since.is_some() && st.credit_enforced == Some(false) {
             let meta = format!(
-                "Using {} of {}. Backups carry on for now and nothing is trimmed; donate more space to stay within it.",
+                "Using {} of {}. Backups carry on for now and nothing is trimmed; donate more space to stay within it.{}",
                 size_text(st.used_bytes),
-                size_text(st.allowance_bytes)
+                size_text(st.allowance_bytes),
+                forget_pointer(&statuses)
             );
             warn.push_str(&attention("warn", "Over the backup allowance", &meta, &link_button("/donating", "Donate more")));
         }
@@ -1090,7 +1092,7 @@ pub async fn folders(AxState(ctx): AxState<Ctx>, me: Me, Query(q): Query<PickQue
 <p class="item-sub">Built-in junk list ({onoff}): {builtin}</p>
 <form class="field" method="post" action="/folders/skip">{c}<input type="hidden" name="path" value="{p}"><input type="text" name="pattern" placeholder="e.g. *.iso or Videos/Raw" required><button class="plain" name="op" value="add">Skip this</button><button class="plain" name="op" value="remove">Stop skipping</button></form>
 <div class="field"><form method="post" action="/folders/skip">{c}<input type="hidden" name="path" value="{p}"><input type="hidden" name="pattern" value=""><button class="plain" name="op" value="{toggle}">{toggle_label}</button></form>
-<form method="post" action="/folders/remove" onsubmit="return confirm('Stop backing up this folder? Its older versions expire as usual; its latest backup stays restorable and keeps counting toward your allowance.')">{c}<input type="hidden" name="path" value="{p}"><button class="plain">Stop backing up</button></form></div>
+<form method="post" action="/folders/remove" onsubmit="return confirm('Stop backing up this folder? Its older versions expire as usual; its latest backup stays restorable and keeps counting toward your allowance until you delete it on the Restore page.')">{c}<input type="hidden" name="path" value="{p}"><button class="plain">Stop backing up</button></form></div>
 </div></details></div><div class="item-val">{tag}<div class="item-sub">{when}</div></div></div>"#,
                 name = esc(&folder_name(&f.path)),
                 onoff = if f.builtin_skips { "on" } else { "off" },
@@ -1150,7 +1152,7 @@ pub async fn folder_remove(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<Pat
     let Some(mut state) = load(&ctx) else { return see_other("/setup") };
     let msg = match autobackup::remove_folder(&mut state, Path::new(&f.path)) {
         Ok(()) => format!(
-            "Stopped backing up {}. Its older versions expire as usual; its latest backup stays restorable and keeps counting toward your allowance.",
+            "Stopped backing up {}. Its older versions expire as usual; its latest backup stays restorable and keeps counting toward your allowance until you delete it on the Restore page.",
             esc(&f.path)
         ),
         Err(e) => format!("Not removed: {}", esc(&crate::coord::plain(&e))),
@@ -1536,6 +1538,16 @@ pub async fn restore_list(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
         Ok(list) => {
             let others = list.iter().any(|b| b.1.device.as_deref().is_some_and(|d| d != this));
             let names = if others { device_names(&ctx, &state).await } else { None };
+            // Home's pointer when over the allowance: counted afresh here.
+            if !others || names.is_some() {
+                let devices: HashSet<String> = names.as_ref().map(|n| n.keys().cloned().collect()).unwrap_or_default();
+                let n = autobackup::forgettable(&state, list.iter().map(|b| &b.1), &devices);
+                let mut sts = autobackup::Statuses::load(&state);
+                if sts.forgettable != Some(n) {
+                    sts.forgettable = Some(n);
+                    let _ = sts.save(&state);
+                }
+            }
             for g in device_groups(&list, &this, &state.config.name, names.as_ref()) {
                 let sub = if g.sub.is_empty() { String::new() } else { format!(r#" <span class="muted" style="font-weight:400">· {}</span>"#, esc(&g.sub)) };
                 write!(left, r#"<section class="sec"><h2>{}{sub}</h2><div class="group">"#, esc(&g.name)).unwrap();
@@ -1806,6 +1818,7 @@ pub async fn restore_browse(AxState(ctx): AxState<Ctx>, me: Me, UrlPath(id): Url
         if !item.is_empty() {
             write!(panel, r#"<div class="card"><p class="meta">Or <a href="{}">restore this whole backup</a> ({}).</p></div>"#, esc(&browse_url(&id, &path, Some(""), &q.q, "")), size_text(hd.bytes)).unwrap();
         }
+        panel.push_str(&forget_card(&state, &id, &hd, vs.len(), names.as_ref()));
     }
     write!(h, r#"<div class="withpanel"><div>{left}</div><div class="panel">{panel}</div></div>{RESTORE_JS}"#).unwrap();
     page(&me, &state, "Restore", "/restore", &h)
@@ -1818,6 +1831,134 @@ for(const s of document.querySelectorAll('select[data-autosubmit]'))s.addEventLi
 const p=document.querySelector('.dest input[name=path]'),r=document.querySelector('.dest input[value=else]');
 if(p&&r){const on=()=>{r.checked=true};p.addEventListener('focus',on);p.addEventListener('input',on)}
 }</script>"#;
+
+/// The over-allowance cards' pointer (research/delete-folder-backups.md,
+/// decision 4), when the last count found folders this device could delete.
+fn forget_pointer(statuses: &autobackup::Statuses) -> &'static str {
+    if statuses.forgettable.unwrap_or(0) > 0 {
+        r#" Backups of folders you no longer back up count too: <a href="/restore">delete them on the Restore page</a>."#
+    } else {
+        ""
+    }
+}
+
+/// Whether this device may delete a folder's backups; `None` when it can't
+/// tell (another device's folder and the account's devices unknown).
+fn forget_check(state: &State, hd: &SnapshotHeader, names: Option<&HashMap<String, String>>) -> Option<Result<(), autobackup::CantForget>> {
+    let devices: HashSet<String> = match hd.device.as_deref() {
+        Some(d) if d != state.config.device_id => names?.keys().cloned().collect(),
+        _ => HashSet::new(),
+    };
+    Some(autobackup::may_forget(state, &hd.source, hd.device.as_deref(), &devices))
+}
+
+/// The browse panel's last card (research/delete-folder-backups.md): the way
+/// to delete a folder nothing backs up any more, or why not. Nothing for a
+/// folder this computer backs up, the usual case.
+fn forget_card(state: &State, id: &str, hd: &SnapshotHeader, versions: usize, names: Option<&HashMap<String, String>>) -> String {
+    let n = if versions == 1 { "Its backup still counts".to_string() } else { format!("Its {versions} versions still count") };
+    match forget_check(state, hd, names) {
+        Some(Ok(())) => {
+            let why = if hd.device.as_deref() == Some(state.config.device_id.as_str()) {
+                "This computer no longer backs up this folder."
+            } else {
+                "The computer that made these backups has been removed."
+            };
+            format!(
+                r#"<div class="card"><p class="meta">{why} {n} toward your allowance.</p><div class="formacts">{}</div></div>"#,
+                link_button(&format!("/restore/{}/delete", urlenc(id)), "Delete these backups…")
+            )
+        }
+        Some(Err(autobackup::CantForget::BackedUpHere)) | None => String::new(),
+        Some(Err(why)) => {
+            let name = hd.device.as_deref().and_then(|d| names.and_then(|m| m.get(d))).map(String::as_str);
+            note(&esc(&capital(&format!("{}.", autobackup::cant_forget_text(&why, name)))))
+        }
+    }
+}
+
+/// The confirm page for deleting a folder's backups: what goes, from which
+/// computer, made when (decision 3: one page, "Delete for good").
+pub async fn restore_delete_page(AxState(ctx): AxState<Ctx>, me: Me, UrlPath(id): UrlPath<String>) -> Response {
+    let Some(state) = load(&ctx) else { return see_other("/setup") };
+    let id2 = id.clone();
+    let r = with_repo(&ctx, &state, move |repo, key| {
+        let list = all_backups(repo, key)?;
+        let hd = repo.load_header(key, &repo.find(&id2)?)?;
+        Ok((list, hd))
+    })
+    .await;
+    let back = link_button(&esc(&browse_url(&id, "", None, "", "")), "Back");
+    let (list, hd) = match r {
+        Ok(x) => x,
+        Err(e) => {
+            let h = format!("{}{}", head("Delete backups", &link_button("/restore", "All backups")), attention("warn", "Can't open that backup", &esc(&capital(&crate::coord::plain(&e))), ""));
+            return page(&me, &state, "Delete backups", "/restore", &h);
+        }
+    };
+    let this = state.config.device_id.clone();
+    let names = match hd.device.as_deref() {
+        Some(d) if d != this => device_names(&ctx, &state).await,
+        _ => None,
+    };
+    let mut h = head("Delete backups", "");
+    let name = source_name(&hd.source);
+    match forget_check(&state, &hd, names.as_ref()) {
+        None => h.push_str(&attention("warn", "Can't check your devices right now", "Deleting needs the account's device list from the server. Try again in a minute.", &back)),
+        Some(Err(why)) => {
+            let who = hd.device.as_deref().and_then(|d| names.as_ref().and_then(|m| m.get(d))).map(String::as_str);
+            h.push_str(&attention("warn", "These backups can't be deleted here", &esc(&capital(&format!("{}.", autobackup::cant_forget_text(&why, who)))), &back));
+        }
+        Some(Ok(())) => {
+            let (_, device, _) = device_label(hd.device.as_deref(), &this, &state.config.name, names.as_ref());
+            let vs = versions(&list, &hd.source, hd.device.as_deref());
+            let (first, last) = (vs.last().map_or(hd.created, |b| b.1.created), vs.first().map_or(hd.created, |b| b.1.created));
+            let what = if vs.len() == 1 { "the backup".to_string() } else { format!("all {} versions", vs.len()) };
+            let made = if vs.len() == 1 { format!("It was made {}.", local_when(first)) } else { format!("They were made between {} and {}.", local_when(first), local_when(last)) };
+            write!(
+                h,
+                r#"<form class="card" method="post" action="/restore/{}/delete">{}<p class="card-t">Delete {what} of {} from {}?</p><p class="meta">{made} After this they can't be restored, from any of your computers. Their space is freed straight after; anything backed up in the last day is freed by the next day's cleanup.</p><p class="meta path">{}</p><div class="formacts"><button class="plain">Delete for good</button><a href="{}">Cancel</a></div></form>"#,
+                urlenc(&id),
+                csrf_input(&me),
+                esc(&name),
+                esc(&device),
+                esc(&shown_path(Path::new(&hd.source))),
+                esc(&browse_url(&id, "", None, "", ""))
+            )
+            .unwrap();
+        }
+    }
+    page(&me, &state, "Delete backups", "/restore", &h)
+}
+
+/// Deletes the folder's backups as a task, then cleans up (decision 2).
+pub async fn restore_delete(AxState(ctx): AxState<Ctx>, me: Me, UrlPath(id): UrlPath<String>, Form(f): Form<CsrfOnly>) -> Response {
+    checked!(ctx, me, f.csrf);
+    let Some(state) = load(&ctx) else { return see_other("/setup") };
+    let standing = me.standing.clone();
+    let started = start_job(&ctx, "Delete a folder's backups", None, async move {
+        match autobackup::forget_folder_now(&state, &id, standing.as_ref()).await {
+            Ok(f) => {
+                let p = &f.prune;
+                let versions = if f.versions == 1 { "1 version".to_string() } else { format!("{} versions", f.versions) };
+                let mut lines = vec![format!("Deleted {versions} of {} ({})", source_name(&f.source), shown_path(Path::new(&f.source)))];
+                lines.push(format!("Cleanup: {} blocks freed", count(p.blocks_removed as u64)));
+                if p.blocks_too_new > 0 {
+                    lines.push(format!("{} blocks from the last day are freed by the next day's cleanup", count(p.blocks_too_new as u64)));
+                }
+                if let Err(e) = &f.repack {
+                    lines.push(format!("Repack failed (nothing lost; it tries again tomorrow): {}", autobackup::plain(e)));
+                }
+                (true, lines)
+            }
+            Err(e) => (false, vec![format!("FAILED: {}", autobackup::plain(&e))]),
+        }
+    });
+    if !started {
+        ctx.flash(&me, "A task is already running.".into());
+    }
+    see_other("/job")
+}
 
 /// "This restore is about 12 GB; 40 GB of downloads left in the last 30 days."
 /// Restores fetch whole blocks (up to 64 MB each) and compressed, so the
@@ -3868,6 +4009,37 @@ mod tests {
         .unwrap();
         (h.device, h.partial) = (device.map(str::to_string), partial);
         h
+    }
+
+    /// The browse panel's delete card: offered for this computer's removed
+    /// folder and a removed device's, the reason for another current
+    /// computer's and for unmarked backups, nothing for a folder backed up
+    /// here or when the devices can't be listed.
+    #[test]
+    fn the_delete_card_shows_only_where_deleting_is_safe() {
+        let t = tempfile::tempdir().unwrap();
+        let kept = t.path().join("kept");
+        std::fs::create_dir_all(&kept).unwrap();
+        let mut state = State::create(&t.path().join("state"), crate::state::tests::cfg(), &sparepact_protocol::auth::DeviceKey::generate(), None).unwrap();
+        state.config.folders = vec![autobackup::FolderConfig { path: kept.clone(), skip: Vec::new(), builtin_skips: true }];
+        let me = state.config.device_id.clone();
+        let names: HashMap<String, String> = [(me.clone(), "This one".to_string()), ("lap".to_string(), "Old laptop".to_string())].into();
+        let card = |src: &str, dev: Option<&str>, names: Option<&HashMap<String, String>>| forget_card(&state, "s1", &header(src, dev, 1, false), 3, names);
+
+        let own = card("/home/me/Gone", Some(&me), None);
+        assert!(own.contains("This computer no longer backs up this folder. Its 3 versions still count") && own.contains(r#"href="/restore/s1/delete""#), "{own}");
+        let removed = card("/home/me/Gone", Some("gone-device"), Some(&names));
+        assert!(removed.contains("has been removed") && removed.contains("Delete these backups…"), "{removed}");
+        let other = card("/home/me/Gone", Some("lap"), Some(&names));
+        assert!(other.contains("Old laptop backs this folder up; delete it from Old laptop") && !other.contains("/delete"), "{other}");
+        assert!(card("/home/me/Old", None, Some(&names)).contains("can&#39;t be deleted yet"));
+        assert_eq!(card(&kept.canonicalize().unwrap().to_string_lossy(), Some(&me), None), "");
+        assert_eq!(card("/home/me/Gone", Some("lap"), None), "", "devices unknown: nothing offered");
+        // Home's over-allowance pointer follows the last count.
+        let sts = |n| autobackup::Statuses { forgettable: n, ..Default::default() };
+        assert!(forget_pointer(&sts(Some(2))).contains(r#"<a href="/restore">delete them on the Restore page</a>"#));
+        assert_eq!(forget_pointer(&sts(Some(0))), "");
+        assert_eq!(forget_pointer(&sts(None)), "");
     }
 
     /// The restore list: by computer (this one, the others, removed ones,

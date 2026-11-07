@@ -2516,3 +2516,45 @@ fn prune_keeps_a_pinned_block_until_the_pin_ends() {
     let s = prune(&e.repo, &e.key, 0, t0() + 2 * DAY).unwrap();
     assert!(s.blocks_removed > 0 && s.blocks_pinned == 0, "{s:?}");
 }
+
+/// Deleting a folder's backups (research/delete-folder-backups.md) takes
+/// only that computer's history of the path: another computer's backups of
+/// the same path stay, and so does every block a remaining snapshot needs.
+/// The blocks only the deleted folder used go at the next prune.
+#[test]
+fn forgetting_a_folder_deletes_only_that_computers_history() {
+    let e = env();
+    let t0 = t0();
+    let (desk_a, _, _) = backup(&e.repo, &e.key, &e.src, &on("desk"), t0).unwrap();
+    // Content only the old computer's backup of the path holds.
+    write(&e.src, "only-old.bin", &random(250_000, 1005));
+    backup(&e.repo, &e.key, &e.src, &on("old"), t0 + 1).unwrap();
+    write(&e.src, "only-old.bin", &random(250_000, 1007));
+    backup(&e.repo, &e.key, &e.src, &on("old"), t0 + 2).unwrap();
+    // Another folder sharing a file with the deleted history.
+    let b = e._tmp.path().join("b");
+    write(&b, "big-copy.bin", &random(300_000, 1));
+    let (desk_b, _, _) = backup(&e.repo, &e.key, &b, &on("desk"), t0 + 3).unwrap();
+    let source = e.src.canonicalize().unwrap().to_string_lossy().into_owned();
+    let blocks_before = e.repo.store().list_blocks().unwrap().len();
+
+    assert_eq!(sparepact_backup::forget_folder(&e.repo, &e.key, &source, Some("old")).unwrap(), 2);
+    assert_eq!(e.repo.snapshots().unwrap().len(), 2, "desk's two backups stay");
+    assert!(e.repo.find(&desk_a.id).is_ok() && e.repo.find(&desk_b.id).is_ok());
+    // Nothing of that history is left to delete again.
+    assert_eq!(sparepact_backup::forget_folder(&e.repo, &e.key, &source, Some("old")).unwrap(), 0);
+
+    let p = prune(&e.repo, &e.key, DEFAULT_RETENTION_SECS, t0 + 2 * DAY).unwrap();
+    // Two versions of a 250 kB file in 64 kB blocks: at least 6 data blocks.
+    assert!(p.blocks_removed >= 6, "only-old.bin's blocks are freed, removed {}", p.blocks_removed);
+    assert_eq!(e.repo.store().list_blocks().unwrap().len(), blocks_before - p.blocks_removed);
+    for (snap, src) in [(&desk_a, e.src.clone()), (&desk_b, b.clone())] {
+        let to = e._tmp.path().join(format!("out-{}", snap.id));
+        let h = e.repo.load_header(&e.key, snap).unwrap();
+        let rs = restore(&e.repo, &e.key, &h, &to, None).unwrap();
+        assert!(rs.failed.is_empty(), "{:?}", rs.failed);
+        let mut want = tree(&src);
+        want.remove("only-old.bin");
+        assert_eq!(want, tree(&to));
+    }
+}

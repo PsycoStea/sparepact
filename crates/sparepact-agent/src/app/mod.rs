@@ -260,6 +260,7 @@ fn router(ctx: Ctx) -> Router {
         .route("/restore/live", get(pages::restore_live))
         .route("/restore/task/again", post(pages::restore_again))
         .route("/restore/{id}", get(pages::restore_browse).post(pages::restore_start))
+        .route("/restore/{id}/delete", get(pages::restore_delete_page).post(pages::restore_delete))
         .route("/donating", get(pages::donating))
         .route("/donating/location", post(pages::donating_location))
         .route("/donating/repair-duty", post(pages::donating_repair_duty))
