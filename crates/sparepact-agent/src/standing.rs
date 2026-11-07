@@ -18,6 +18,15 @@ pub fn size(b: u64) -> String {
     }
 }
 
+/// While a new device's donated space still ramps up: backups above today's
+/// allowance but within what it grows to are building up, not over
+/// (docs/research/allowance-ramp.md). The full allowance and when the ramp
+/// ends.
+pub fn building(st: &Standing) -> Option<(u64, i64)> {
+    let (full, ends) = (st.allowance_full_bytes?, st.ramp_ends_at?);
+    (st.over_since.is_none() && st.used_bytes > st.allowance_bytes && st.used_bytes <= full).then_some((full, ends))
+}
+
 fn short(id: &str) -> &str {
     id.get(..8).unwrap_or(id)
 }
@@ -46,6 +55,14 @@ pub fn describe(st: &Standing, this_device: &str, now: i64) -> Vec<String> {
         out.push(line);
     } else if !st.donating {
         out.push("Backups: no allowance yet: donate space (or ask the admin) to back up".into());
+    }
+    if let Some((full, ends)) = building(st) {
+        out.push(format!(
+            "allowance building up: up to {} in {} as donated space counts in; {}",
+            size(full),
+            days(ends - now),
+            if st.credit_enforced == Some(false) { "backups carry on" } else { "new backups above it wait until it has grown" }
+        ));
     }
     if st.over_since.is_some() && st.credit_enforced == Some(false) {
         out.push("over the allowance, not enforced yet: backups carry on and nothing is trimmed; donate more space to stay within it".into());
@@ -175,6 +192,31 @@ mod tests {
         assert!(lines.iter().any(|l| l.starts_with("over the allowance, not enforced yet")) && !lines.iter().any(|l| l.contains("paused")), "{lines:?}");
         let lines = describe(&Standing { donating: false, ..Default::default() }, "me", 0);
         assert!(lines.iter().any(|l| l.contains("no allowance yet")));
+    }
+
+    #[test]
+    fn a_new_allowance_is_building_up_not_over() {
+        let st = Standing {
+            donating: true,
+            ratio: "2:1".into(),
+            used_bytes: 4_000_000_000,
+            allowance_bytes: 700_000_000,
+            allowance_full_bytes: Some(4_750_000_000),
+            ramp_ends_at: Some(12 * 86_400),
+            credit_enforced: Some(false),
+            ..Default::default()
+        };
+        assert_eq!(building(&st), Some((4_750_000_000, 12 * 86_400)));
+        let lines = describe(&st, "me", 0);
+        assert!(lines.iter().any(|l| l == "allowance building up: up to 4.75 GB in 12 days as donated space counts in; backups carry on"), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.contains("over the allowance")), "{lines:?}");
+        let enforced = Standing { credit_enforced: Some(true), ..st.clone() };
+        assert!(describe(&enforced, "me", 0).iter().any(|l| l.ends_with("new backups above it wait until it has grown")));
+        // Within today's allowance, over the full figure, or no ramp sent: not building.
+        assert_eq!(building(&Standing { used_bytes: 600_000_000, ..st.clone() }), None);
+        assert_eq!(building(&Standing { used_bytes: 5_000_000_000, over_since: Some(0), ..st.clone() }), None);
+        assert_eq!(building(&Standing { used_bytes: 5_000_000_000, ..st.clone() }), None);
+        assert_eq!(building(&Standing { ramp_ends_at: None, ..st.clone() }), None);
     }
 
     #[test]

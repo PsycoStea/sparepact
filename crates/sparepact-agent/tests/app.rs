@@ -538,6 +538,25 @@ async fn the_stars_badge_and_page_show_the_last_check_in() {
     let home = r_body(&app, &cookie, "/").await;
     assert!(home.contains("New backups are paused") && !home.contains(r#"action="/backup-now""#), "{home}");
     ctx.standing.lock().unwrap().as_mut().unwrap().frozen = false;
+    // A new account's allowance still building up: a plain card, no amber, no "over".
+    {
+        let mut g = ctx.standing.lock().unwrap();
+        let st = g.as_mut().unwrap();
+        (st.used_bytes, st.allowance_bytes, st.credit_enforced) = (4_000_000_000, 700_000_000, Some(false));
+        (st.allowance_full_bytes, st.ramp_ends_at) = (Some(4_750_000_000), Some(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64 + 12 * 86_400 + 60));
+    }
+    let home = r_body(&app, &cookie, "/").await;
+    assert!(home.contains(r#"<p class="card-t ">Allowance building up</p>"#) && home.contains("grows to up to 4.8\u{a0}GB in 12 days") && home.contains("Backups carry on."), "{home}");
+    assert!(!home.contains("Over the backup allowance") && home.contains("allowance, building up"), "{home}");
+    // Over the full figure: the coordinator sets over_since, the amber card is back.
+    ctx.standing.lock().unwrap().as_mut().unwrap().over_since = Some(1);
+    let home = r_body(&app, &cookie, "/").await;
+    assert!(home.contains("Over the backup allowance") && !home.contains("Allowance building up"), "{home}");
+    {
+        let mut g = ctx.standing.lock().unwrap();
+        let st = g.as_mut().unwrap();
+        (st.used_bytes, st.allowance_bytes, st.over_since, st.allowance_full_bytes, st.ramp_ends_at) = (0, 0, None, None, None);
+    }
     let stars = r_body(&app, &cookie, "/stars").await;
     assert!(stars.contains("Up to 4 backup devices") && stars.contains("Deleted files kept 30 days") && stars.contains("for every 2"), "{stars}");
     // With the coordinator's star table: the next star, how far it is, all levels and its periods.
