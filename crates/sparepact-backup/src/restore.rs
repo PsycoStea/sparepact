@@ -25,6 +25,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Seek as _, SeekFrom, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -50,6 +51,50 @@ const BATCH_FILES: usize = 65_536;
 /// Written into the restore folder when a restore renamed, skipped or chose
 /// anything (numbered if one is there already).
 pub const NOTES_NAME: &str = "Sparepact restore notes.txt";
+
+/// How far a running restore is, for another thread to read (the app's live
+/// progress). Only read, never steering the run. At the end `files` and
+/// `bytes` are [`RestoreStats::files`] and [`RestoreStats::bytes`].
+#[derive(Debug, Default)]
+pub struct RestoreProgress {
+    /// Files written in full, or found already there with the backup's
+    /// content, and their bytes; `bytes` also moves within a file.
+    pub files: AtomicU64,
+    pub bytes: AtomicU64,
+    /// What the restore will write, as far as its walk has gone.
+    pub planned_files: AtomicU64,
+    pub planned_bytes: AtomicU64,
+    /// The walk is done: the planned numbers are the totals.
+    pub planned: AtomicBool,
+    /// Written files being read back against the backup's hashes (once per
+    /// batch of about [`BATCH_FILES`]), and how many have been so far.
+    pub checking: AtomicBool,
+    pub checked: AtomicU64,
+}
+
+impl RestoreProgress {
+    /// (files, bytes) done so far.
+    pub fn get(&self) -> (u64, u64) {
+        (self.files.load(Ordering::Relaxed), self.bytes.load(Ordering::Relaxed))
+    }
+
+    /// (files, bytes) planned so far.
+    pub fn planned(&self) -> (u64, u64) {
+        (self.planned_files.load(Ordering::Relaxed), self.planned_bytes.load(Ordering::Relaxed))
+    }
+
+    pub fn is_planned(&self) -> bool {
+        self.planned.load(Ordering::Relaxed)
+    }
+
+    pub fn is_checking(&self) -> bool {
+        self.checking.load(Ordering::Relaxed)
+    }
+
+    fn add(n: &AtomicU64, by: u64) {
+        n.fetch_add(by, Ordering::Relaxed);
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct RestoreStats {
@@ -200,12 +245,13 @@ pub fn restore_with<S: BlockStore, I: SnapshotIndex>(
     include: Option<&str>,
     rules: Rules,
 ) -> Result<RestoreStats> {
-    restore_batched(repo, key, header, target, include, rules, BATCH_FILES)
+    restore_batched(repo, key, header, target, include, rules, BATCH_FILES, None)
 }
 
 /// [`restore_with`] with batches of about `batch_files` files instead of
 /// [`BATCH_FILES`], so tests can cross batch boundaries with few files.
 #[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
 pub fn restore_batched<S: BlockStore, I: SnapshotIndex>(
     repo: &Repo<S, I>,
     key: &MasterKey,
@@ -214,9 +260,10 @@ pub fn restore_batched<S: BlockStore, I: SnapshotIndex>(
     include: Option<&str>,
     rules: Rules,
     batch_files: usize,
+    progress: Option<&RestoreProgress>,
 ) -> Result<RestoreStats> {
     let mode = Mode::Restore { answers: HashMap::new(), known: None };
-    run(repo, key, header, target, include, rules, mode, batch_files).map(|(s, _)| s)
+    run(repo, key, header, target, include, rules, mode, batch_files, progress).map(|(s, _)| s)
 }
 
 /// Finds the conflicts restoring into `target` would meet, writing nothing
@@ -252,7 +299,7 @@ pub fn scan_with<S: BlockStore, I: SnapshotIndex>(
         // Nothing there, and no two names of the backup can be one name.
         return Ok(Scan { conflicts: Vec::new(), rules, same: HashMap::new() });
     }
-    let (_, check) = run(repo, key, header, target, include, rules, Mode::Check(Check::default()), BATCH_FILES)?;
+    let (_, check) = run(repo, key, header, target, include, rules, Mode::Check(Check::default()), BATCH_FILES, None)?;
     let check = check.expect("a check returns what it found");
     Ok(Scan { conflicts: check.conflicts, rules, same: check.same })
 }
@@ -270,9 +317,24 @@ pub fn restore_choosing<S: BlockStore, I: SnapshotIndex>(
     scan: &Scan,
     keep: &[Keep],
 ) -> Result<RestoreStats> {
+    restore_choosing_watched(repo, key, header, target, include, scan, keep, None)
+}
+
+/// [`restore_choosing`], counting into `progress` as it goes.
+#[allow(clippy::too_many_arguments)]
+pub fn restore_choosing_watched<S: BlockStore, I: SnapshotIndex>(
+    repo: &Repo<S, I>,
+    key: &MasterKey,
+    header: &SnapshotHeader,
+    target: &Path,
+    include: Option<&str>,
+    scan: &Scan,
+    keep: &[Keep],
+    progress: Option<&RestoreProgress>,
+) -> Result<RestoreStats> {
     let answers = scan.conflicts.iter().zip(keep).map(|(c, k)| (c.path.clone(), (*k, c.clone()))).collect();
     let mode = Mode::Restore { answers, known: Some(scan.same.clone()) };
-    run(repo, key, header, target, include, scan.rules, mode, BATCH_FILES).map(|(s, _)| s)
+    run(repo, key, header, target, include, scan.rules, mode, BATCH_FILES, progress).map(|(s, _)| s)
 }
 
 #[derive(Default)]
@@ -302,9 +364,12 @@ fn run<S: BlockStore, I: SnapshotIndex>(
     rules: Rules,
     mode: Mode,
     batch_files: usize,
+    progress: Option<&RestoreProgress>,
 ) -> Result<(RestoreStats, Option<Check>)> {
     let store: &dyn BlockStore = repo.store();
     let mut reader = TreeReader::new(store, key);
+    // A check writes nothing: only a restore counts.
+    let progress = progress.filter(|_| matches!(mode, Mode::Restore { .. }));
     let mut r = Restorer {
         store,
         key,
@@ -316,6 +381,8 @@ fn run<S: BlockStore, I: SnapshotIndex>(
         dir_meta: Vec::new(),
         replacing: HashSet::new(),
         batch_files: batch_files.max(1),
+        progress,
+        left: Vec::new(),
     };
     if !r.checking() {
         fs::create_dir_all(target)?;
@@ -361,6 +428,9 @@ fn run<S: BlockStore, I: SnapshotIndex>(
         let Mode::Check(check) = std::mem::replace(&mut r.mode, Mode::Check(Check::default())) else { unreachable!() };
         return Ok((r.stats, Some(check)));
     }
+    if let Some(p) = r.progress {
+        p.planned.store(true, Ordering::Relaxed);
+    }
     r.flush()?;
     let s = &r.stats;
     if !(s.renamed.is_empty() && s.choices.is_empty() && s.failed.is_empty() && s.warnings.is_empty()) {
@@ -403,6 +473,9 @@ struct Restorer<'s> {
     replacing: HashSet<PathBuf>,
     /// Files per batch (about): [`BATCH_FILES`] outside tests.
     batch_files: usize,
+    progress: Option<&'s RestoreProgress>,
+    /// Bytes still to write of each file in `batch`.
+    left: Vec<u64>,
 }
 
 impl Restorer<'_> {
@@ -564,6 +637,13 @@ impl Restorer<'_> {
         self.stats.verified += 1;
         self.stats.unchanged += 1;
         self.stats.bytes += e.size;
+        if let Some(p) = self.progress {
+            for n in [&p.planned_files, &p.files, &p.checked] {
+                RestoreProgress::add(n, 1);
+            }
+            RestoreProgress::add(&p.planned_bytes, e.size);
+            RestoreProgress::add(&p.bytes, e.size);
+        }
     }
 
     /// The name in `dir` of a file of the folder that holds the backup file
@@ -669,6 +749,15 @@ impl Restorer<'_> {
             });
             file_offset += x.len;
         }
+        if let Some(p) = self.progress {
+            RestoreProgress::add(&p.planned_files, 1);
+            RestoreProgress::add(&p.planned_bytes, e.size);
+            // Nothing to write: done already.
+            if file_offset == 0 {
+                RestoreProgress::add(&p.files, 1);
+            }
+        }
+        self.left.push(file_offset);
         self.batch.push(Pending { path, entry: e, replace });
         Ok(())
     }
@@ -680,24 +769,45 @@ impl Restorer<'_> {
             let id = parse_block_id(&block)?;
             match seek_of(&jobs) {
                 Some(from) => {
-                    let mut d = Dispatcher { jobs, files: &self.batch, pos: from.p, first: 0, open: HashMap::new() };
+                    let mut d = Dispatcher {
+                        jobs,
+                        files: &self.batch,
+                        pos: from.p,
+                        first: 0,
+                        open: HashMap::new(),
+                        left: &mut self.left,
+                        progress: self.progress,
+                    };
                     self.store.get_block_from(self.key, &id, from, needed, &mut d)?;
                     d.finish(&block)?;
                 }
                 None => {
-                    let mut d = Dispatcher { jobs, files: &self.batch, pos: 0, first: 0, open: HashMap::new() };
+                    let mut d = Dispatcher {
+                        jobs,
+                        files: &self.batch,
+                        pos: 0,
+                        first: 0,
+                        open: HashMap::new(),
+                        left: &mut self.left,
+                        progress: self.progress,
+                    };
                     self.store.get_block_upto(self.key, &id, needed, &mut d)?;
                     d.finish(&block)?;
                 }
             }
             self.stats.block_decodes += 1;
         }
+        self.left.clear();
+        let _checking = self.progress.map(Checking::new);
         for Pending { path, entry: e, replace } in std::mem::take(&mut self.batch) {
             if let Err(err) = set_metadata(&path, &e) {
                 self.stats.warnings.push(format!("{}: couldn't restore its modified time/permissions: {err}", path.display()));
             }
             self.stats.files += 1;
             self.stats.bytes += e.size;
+            if let Some(p) = self.progress {
+                RestoreProgress::add(&p.checked, 1);
+            }
             let problem = match hash_file(&path) {
                 Ok(h) if h.to_hex().as_str() == e.hash => None,
                 Ok(_) => Some("content doesn't match backup".to_string()),
@@ -1097,6 +1207,23 @@ impl Job {
     }
 }
 
+/// Marks a batch's read-back for the live progress while it lasts, however
+/// the batch ends.
+struct Checking<'a>(&'a RestoreProgress);
+
+impl<'a> Checking<'a> {
+    fn new(p: &'a RestoreProgress) -> Self {
+        p.checking.store(true, Ordering::Relaxed);
+        Checking(p)
+    }
+}
+
+impl Drop for Checking<'_> {
+    fn drop(&mut self) {
+        self.0.checking.store(false, Ordering::Relaxed);
+    }
+}
+
 /// Receives a block's plaintext in order and writes each byte range to the
 /// file(s) it belongs to. Ranges no file in the batch needs are skipped.
 struct Dispatcher<'a> {
@@ -1105,6 +1232,9 @@ struct Dispatcher<'a> {
     pos: u64,
     first: usize,
     open: HashMap<usize, File>,
+    /// Bytes still to write of each file in `files`, for `progress`.
+    left: &'a mut [u64],
+    progress: Option<&'a RestoreProgress>,
 }
 
 impl Dispatcher<'_> {
@@ -1141,6 +1271,16 @@ impl Write for Dispatcher<'_> {
                 };
                 file.seek(SeekFrom::Start(job.file_offset + (s - job.offset)))?;
                 file.write_all(&buf[(s - start) as usize..(e - start) as usize])?;
+                if let Some(p) = self.progress {
+                    RestoreProgress::add(&p.bytes, e - s);
+                    let left = &mut self.left[job.file];
+                    if *left > 0 {
+                        *left = left.saturating_sub(e - s);
+                        if *left == 0 {
+                            RestoreProgress::add(&p.files, 1);
+                        }
+                    }
+                }
                 // Done with this range: close the file now. A buffer can hold
                 // thousands of small packed files, and macOS allows a process
                 // 256 open files by default. A file with another range here

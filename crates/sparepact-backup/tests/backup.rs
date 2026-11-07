@@ -755,7 +755,7 @@ fn many_files_restore_in_batches() {
     let (_, h, _) = backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
     // Small batches, so the restore crosses batch boundaries.
     fs::create_dir_all(&e.out).unwrap();
-    let rs = restore_batched(&e.repo, &e.key, &h, &e.out, None, Rules::probe(&e.out), 2048).unwrap();
+    let rs = restore_batched(&e.repo, &e.key, &h, &e.out, None, Rules::probe(&e.out), 2048, None).unwrap();
     assert!(rs.failed.is_empty());
     assert_eq!(rs.verified, 5_106);
     assert_eq!(tree(&e.src), tree(&e.out));
@@ -791,7 +791,7 @@ fn a_full_restore_rebuilds_each_block_once_after_incremental_backups() {
     // this guards against.
     let again = e.out.join("../out-small");
     fs::create_dir_all(&again).unwrap();
-    let rs = restore_batched(&e.repo, &e.key, &h, &again, None, Rules::probe(&again), 512).unwrap();
+    let rs = restore_batched(&e.repo, &e.key, &h, &again, None, Rules::probe(&again), 512, None).unwrap();
     assert!(rs.block_decodes > blocks.len(), "{} decodes for {} blocks", rs.block_decodes, blocks.len());
 }
 
@@ -852,6 +852,39 @@ fn progress_counts_what_the_stats_count() {
     assert_eq!((s.unchanged, s.packed_files), (s.files, 0), "{s:?}");
     assert_eq!(again.get(), first);
     assert!(again.is_checked(), "an unchanged run is checked too");
+}
+
+#[test]
+fn restore_progress_counts_what_the_stats_count() {
+    let e = env();
+    write(&e.src, "big.bin", &random(3 * opts().block_len as usize, 3));
+    write(&e.src, "empty.txt", b"");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("big.bin", e.src.join("link")).unwrap();
+    let (_, h, _) = backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
+    // Small batches: the counts carry across them, and each batch is read back.
+    let p = sparepact_backup::RestoreProgress::default();
+    fs::create_dir_all(&e.out).unwrap();
+    let rs = restore_batched(&e.repo, &e.key, &h, &e.out, None, Rules::probe(&e.out), 2, Some(&p)).unwrap();
+    assert!(rs.failed.is_empty(), "{:?}", rs.failed);
+    let first = (rs.files, rs.bytes);
+    assert!(first.1 >= 3 * opts().block_len, "{rs:?}");
+    assert_eq!(p.get(), first);
+    assert_eq!(p.planned(), first);
+    assert_eq!(p.checked.load(std::sync::atomic::Ordering::Relaxed), rs.files);
+    assert!(p.is_planned() && !p.is_checking());
+
+    // Into the same folder again: every file is already there, and counted.
+    let again = sparepact_backup::RestoreProgress::default();
+    let s = scan(&e.repo, &e.key, &h, &e.out, None).unwrap();
+    let rs = sparepact_backup::restore_choosing_watched(&e.repo, &e.key, &h, &e.out, None, &s, &[], Some(&again)).unwrap();
+    assert_eq!((rs.unchanged, rs.files, rs.bytes), (first.0, first.0, first.1), "{rs:?}");
+    assert_eq!(again.get(), first);
+    assert_eq!(again.planned(), first);
+    assert!(again.is_planned());
+
+    // Without a counter a restore is the same.
+    assert_eq!(restore(&e.repo, &e.key, &h, &e.out.join("../out3"), None).unwrap().files, first.0);
 }
 
 /// Fails every block after the first `limit`: an interrupted backup.
