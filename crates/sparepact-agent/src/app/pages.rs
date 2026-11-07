@@ -324,10 +324,11 @@ pub async fn home(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
         }
         // A new device's donated space still counting in: not over, and not amber.
         if let Some((full, ends)) = crate::standing::building(st) {
+            // Nothing yet (a device's first day): no "is 0 GB now".
+            let now = if st.allowance_bytes > 0 { format!(" is {} now and", size_text(st.allowance_bytes)) } else { String::new() };
             let meta = format!(
-                "Using {}. Your allowance is {} now and grows to up to {} {} as your donated space counts in. {}",
+                "Using {}. Your allowance{now} grows to up to {} {} as your donated space counts in. {}",
                 size_text(st.used_bytes),
-                size_text(st.allowance_bytes),
                 size_text(full),
                 in_days(ends - t),
                 if st.credit_enforced == Some(false) { "Backups carry on." } else { "New backups above it wait until it has grown." }
