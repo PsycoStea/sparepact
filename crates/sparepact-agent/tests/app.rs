@@ -343,8 +343,37 @@ async fn the_restore_task_page_says_how_it_went() {
 
     set(None, None, base.clone(), vec![]);
     let p = page().await;
-    assert!(p.contains("<h1>Restoring Cape Point</h1>") && p.contains("Photos/2025/Cape Point from") && p.contains("http-equiv=\"refresh\""), "{p}");
+    assert!(p.contains("<h1>Restoring Cape Point</h1>") && p.contains("Photos/2025/Cape Point from"), "{p}");
     assert!(p.contains(r#"<p class="meta donepath">/r/2025/Cape Point</p>"#), "where it lands: {p}");
+    // Before any file is written: getting ready, polled rather than refreshed.
+    assert!(p.contains(r#"data-phase="ready""#) && p.contains("Getting ready") && p.contains("fetch('/restore/live'") && !p.contains("http-equiv"), "{p}");
+    let live = || async { serde_json::from_str::<serde_json::Value>(&r_body(&app, &cookie, "/restore/live").await).unwrap() };
+    assert_eq!(live().await["phase"], "ready");
+
+    // Writing files: the walk is done, so a percentage of the planned bytes.
+    let progress = std::sync::Arc::new(sparepact_backup::RestoreProgress::default());
+    *ctx.restoring.lock().unwrap() = Some(sparepact_agent::app::RestoreLive { progress: progress.clone(), received_at: 0 });
+    let set_n = |n: &std::sync::atomic::AtomicU64, v: u64| n.store(v, std::sync::atomic::Ordering::Relaxed);
+    set_n(&progress.planned_files, 2_140);
+    set_n(&progress.planned_bytes, 3_400_000_000);
+    set_n(&progress.files, 812);
+    set_n(&progress.bytes, 1_224_000_000);
+    let p = page().await;
+    assert!(p.contains(r#"data-phase="restoring" data-pct="0""#) && p.contains("restored so far") && p.contains("files so far"), "walk not done: {p}");
+    progress.planned.store(true, std::sync::atomic::Ordering::Relaxed);
+    let p = page().await;
+    assert!(p.contains(r#"data-pct="1""#) && p.contains(">36%</b>") && p.contains("1.2\u{a0}GB of 3.4\u{a0}GB") && p.contains(">812</b><span data-live=\"fileslabel\">of 2,140 files"), "{p}");
+    assert!(p.contains("Mbps down"), "{p}");
+    let d = live().await;
+    assert_eq!((d["phase"].as_str(), d["pct"].as_u64(), d["big"].as_str()), (Some("restoring"), Some(36), Some("36%")), "{d}");
+    // Everything written, files being read back: never 100% before the end.
+    set_n(&progress.bytes, 3_400_000_000);
+    set_n(&progress.checked, 900);
+    progress.checking.store(true, std::sync::atomic::Ordering::Relaxed);
+    let d = live().await;
+    assert_eq!((d["pct"].as_u64(), d["files"].as_str(), d["fileslabel"].as_str()), (Some(99), Some("900"), Some("of 2,140 checked")), "{d}");
+    assert!(d["note"].as_str().unwrap().starts_with("Checking the restored files"), "{d}");
+    *ctx.restoring.lock().unwrap() = None;
 
     set(Some(1_192), Some(true), RestoreJob { files: 463, bytes: 1_200_000_000, unchanged: 3, ..base.clone() }, vec!["restored 463 files".into()]);
     let p = page().await;

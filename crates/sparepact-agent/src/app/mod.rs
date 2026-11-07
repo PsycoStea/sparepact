@@ -93,6 +93,13 @@ pub struct Asking {
     pub reply: std::sync::mpsc::Sender<Option<Vec<sparepact_backup::Keep>>>,
 }
 
+/// The restore writing files now: the engine's counters, and the bytes
+/// downloaded for this device before it started (its speed is the change).
+pub struct RestoreLive {
+    pub progress: Arc<sparepact_backup::RestoreProgress>,
+    pub received_at: u64,
+}
+
 pub struct AppCtx {
     pub dir: PathBuf,
     pub ctl: ServiceCtl,
@@ -104,6 +111,8 @@ pub struct AppCtx {
     /// coming online takes seconds, too slow for every page.
     pub endpoint: tokio::sync::OnceCell<iroh::Endpoint>,
     pub asking: Mutex<Option<Asking>>,
+    /// Set while a restore writes files (after its choices), for its live card.
+    pub restoring: Mutex<Option<RestoreLive>>,
     /// The account's standing from the service's last check-in (the stars
     /// badge on every page); `None` until the first one.
     pub standing: SharedStanding,
@@ -188,6 +197,7 @@ pub async fn start(dir: PathBuf, ctl: ServiceCtl, standing: SharedStanding) -> R
         job: Mutex::new(None),
         endpoint: tokio::sync::OnceCell::new(),
         asking: Mutex::new(None),
+        restoring: Mutex::new(None),
         standing,
         kit: Mutex::new(None),
         sizes: Arc::default(),
@@ -220,6 +230,7 @@ pub fn test_router_ctx(dir: PathBuf, ctl: ServiceCtl, port: u16) -> Result<(Rout
         job: Mutex::new(None),
         endpoint: tokio::sync::OnceCell::new(),
         asking: Mutex::new(None),
+        restoring: Mutex::new(None),
         standing: SharedStanding::default(),
         kit: Mutex::new(None),
         sizes: Arc::default(),
@@ -246,6 +257,7 @@ fn router(ctx: Ctx) -> Router {
         .route("/browse", get(pages::browse))
         .route("/restore", get(pages::restore_list))
         .route("/restore/task", get(pages::restore_task))
+        .route("/restore/live", get(pages::restore_live))
         .route("/restore/task/again", post(pages::restore_again))
         .route("/restore/{id}", get(pages::restore_browse).post(pages::restore_start))
         .route("/donating", get(pages::donating))

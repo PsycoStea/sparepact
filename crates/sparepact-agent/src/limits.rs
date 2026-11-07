@@ -486,6 +486,19 @@ pub fn count_own_queued(n: u64) {
     OWN_QUEUED.fetch_add(n, Ordering::Relaxed);
 }
 
+/// Bytes of this device's own pieces received (restores and browsing, at
+/// full speed or not), ever: a restore's download speed, as the app shows
+/// it, comes from the difference over time.
+static OWN_RECEIVED: AtomicU64 = AtomicU64::new(0);
+
+pub fn own_received() -> u64 {
+    OWN_RECEIVED.load(Ordering::Relaxed)
+}
+
+pub fn count_own_received(n: usize) {
+    OWN_RECEIVED.fetch_add(n as u64, Ordering::Relaxed);
+}
+
 /// Waits until `n` bytes may pass in direction `dir`.
 pub async fn take(dir: Dir, lane: Lane, n: usize) {
     bucket(dir).take(lane, n).await

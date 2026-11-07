@@ -728,6 +728,9 @@ pub async fn fetch_piece(
         file.write_all(&buf[..n]).await?;
         flight.progress(n);
         limits::take(Dir::Down, lane, n).await;
+        if lane != Lane::Others {
+            limits::count_own_received(n);
+        }
     }
     if got != len {
         bail!("piece {index}: stream ended early ({got} of {len} bytes)");
@@ -781,6 +784,9 @@ pub async fn fetch_piece_range(
         file.write_all(&buf[..n]).await?;
         flight.progress(n);
         limits::take(Dir::Down, lane, n).await;
+        if lane != Lane::Others {
+            limits::count_own_received(n);
+        }
     }
     if got != len {
         bail!("piece {index}: stream ended early ({got} of {len} bytes)");

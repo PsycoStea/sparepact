@@ -16,7 +16,7 @@ use axum::{
     response::Response,
 };
 use serde::{Deserialize, de::DeserializeOwned};
-use sparepact_backup::{Conflict, Entry, Keep, Kind, Node, SnapshotHeader, TreeReader, restore_choosing, scan};
+use sparepact_backup::{Conflict, Entry, Keep, Kind, Node, RestoreProgress, SnapshotHeader, TreeReader, restore_choosing_watched, scan};
 use sparepact_protocol::{AccountStatus, DeviceList, LeaveStatus, LinkCode, PendingChange, RecoveryCodeSet, SetRecoveryCode, Standing, change};
 
 use super::{Asking, Ctx, Job, Me, RestoreJob, esc, html, level_name, see_other, shell, shell_bare, star_row};
@@ -1915,7 +1915,10 @@ fn start_restore(ctx: &Ctx, state: State, r: RestoreJob) -> bool {
                     Err(why) => return Ok(Err(why)),
                 },
             };
-            restore_choosing(repo, key, &hd, &dest, inc, &scan, &keep).map(|s| Ok((s, dest, repo.store().stats().speeds)))
+            let progress = std::sync::Arc::new(RestoreProgress::default());
+            *ctx3.restoring.lock().unwrap() = Some(super::RestoreLive { progress: progress.clone(), received_at: crate::limits::own_received() });
+            let _live = RestoringGuard(ctx3.clone());
+            restore_choosing_watched(repo, key, &hd, &dest, inc, &scan, &keep, Some(&progress)).map(|s| Ok((s, dest, repo.store().stats().speeds)))
         })
         .await;
         match res {
@@ -1945,6 +1948,168 @@ fn start_restore(ctx: &Ctx, state: State, r: RestoreJob) -> bool {
         }
     })
 }
+
+/// Clears the live restore numbers however the restore ends.
+struct RestoringGuard(Ctx);
+
+impl Drop for RestoringGuard {
+    fn drop(&mut self) {
+        *self.0.restoring.lock().unwrap() = None;
+    }
+}
+
+/// A running restore's numbers, for its task page and `/restore/live`.
+/// The percentage counts bytes written into files against what the walk
+/// planned, so it shows only once the walk is done (at once for restores
+/// of up to ~65,000 files); under 100% until the restore ends.
+struct RestoreNow {
+    pct: Option<u64>,
+    files: u64,
+    bytes: u64,
+    planned_files: u64,
+    planned_bytes: u64,
+    checking: bool,
+    checked: u64,
+    received: u64,
+}
+
+fn restore_now(l: &super::RestoreLive) -> RestoreNow {
+    let p = &l.progress;
+    let ((files, bytes), (planned_files, planned_bytes)) = (p.get(), p.planned());
+    let pct = p.is_planned().then(|| match planned_bytes {
+        0 => files.saturating_mul(100) / planned_files.max(1),
+        b => bytes.saturating_mul(100) / b,
+    });
+    RestoreNow {
+        pct: pct.map(|p| p.min(99)),
+        files,
+        bytes,
+        planned_files,
+        planned_bytes,
+        checking: p.is_checking(),
+        checked: p.checked.load(std::sync::atomic::Ordering::Relaxed),
+        received: crate::limits::own_received().saturating_sub(l.received_at),
+    }
+}
+
+impl RestoreNow {
+    /// The big number and its label: "36%" over "1.2 GB of 3.4 GB".
+    fn big(&self) -> (String, String) {
+        match self.pct {
+            Some(p) => (format!("{p}%"), format!("{} of {}", size_text(self.bytes), size_text(self.planned_bytes))),
+            None => (size_text(self.bytes), "restored so far".into()),
+        }
+    }
+
+    /// The files and their label: "812" over "of 2,140 files", or how many
+    /// have been read back while the restored files are checked.
+    fn files(&self) -> (String, String) {
+        let of = |what: &str| if self.pct.is_some() { format!("of {} {what}", count(self.planned_files)) } else { format!("{what} so far") };
+        if self.checking { (count(self.checked), of("checked")) } else { (count(self.files), of(if self.planned_files == 1 { "file" } else { "files" })) }
+    }
+
+    fn note(&self) -> &'static str {
+        if self.checking { "Checking the restored files against the backup." } else { "" }
+    }
+}
+
+/// What the restore task is doing: "ready" (reading the backup, checking
+/// the restore folder), "asking" (the clash choices), "restoring", or "done".
+fn restore_phase(ctx: &Ctx) -> &'static str {
+    let running = ctx.job.lock().unwrap().as_ref().is_some_and(|j| j.finished.is_none() && j.restore.is_some());
+    if !running {
+        "done"
+    } else if ctx.asking.lock().unwrap().is_some() {
+        "asking"
+    } else if ctx.restoring.lock().unwrap().is_some() {
+        "restoring"
+    } else {
+        "ready"
+    }
+}
+
+/// The running restore's live part of its card: getting ready, or the bar
+/// and numbers (the one moving bar on the page).
+fn restore_live_block(ctx: &Ctx) -> String {
+    let phase = restore_phase(ctx);
+    let Some(n) = ctx.restoring.lock().unwrap().as_ref().map(restore_now) else {
+        return format!(r#"<div id="rlive" data-phase="{phase}" data-pct="0"><p class="meta" style="margin-top:var(--s4)">Getting ready: reading the backup and checking the restore folder.</p></div>"#);
+    };
+    let ((big, big_label), (files, files_label)) = (n.big(), n.files());
+    let bar = n.pct.map_or(String::new(), |p| format!(r#"<div class="bar live"><i data-live="bar" style="transform:scaleX({:.2})"></i></div>"#, p as f64 / 100.0));
+    format!(
+        r#"<div id="rlive" data-phase="{phase}" data-pct="{}">{bar}<div class="nums"><div><b class="num" data-live="big">{}</b><span data-live="biglabel">{}</span></div><div><b class="num" data-live="files">{}</b><span data-live="fileslabel">{}</span></div><div><b class="num" data-live="mbps">–</b><span>Mbps down</span></div></div><p class="meta" data-live="note">{}</p></div>"#,
+        u8::from(n.pct.is_some()),
+        esc(&big),
+        esc(&big_label),
+        esc(&files),
+        esc(&files_label),
+        n.note()
+    )
+}
+
+/// `GET /restore/live`: the running restore as JSON, for the script on its
+/// task page. Reads only this process's memory.
+pub async fn restore_live(AxState(ctx): AxState<Ctx>, _me: Me) -> Response {
+    let phase = restore_phase(&ctx);
+    let started = ctx.job.lock().unwrap().as_ref().map_or(0, |j| j.started);
+    let mut body = serde_json::json!({ "phase": phase, "took": took(now() - started) });
+    if let Some(n) = ctx.restoring.lock().unwrap().as_ref().map(restore_now) {
+        let ((big, big_label), (files, files_label)) = (n.big(), n.files());
+        body["pct"] = serde_json::json!(n.pct);
+        body["big"] = big.into();
+        body["biglabel"] = big_label.into();
+        body["files"] = files.into();
+        body["fileslabel"] = files_label.into();
+        body["note"] = n.note().into();
+        body["received"] = n.received.into();
+    }
+    axum::response::IntoResponse::into_response(([(axum::http::header::CONTENT_TYPE, "application/json"), (axum::http::header::CACHE_CONTROL, "no-store")], body.to_string()))
+}
+
+/// Updates the running restore's card in place every 2 s while the tab is
+/// visible; the download speed is worked out here over the last 30 s. The
+/// page reloads when the task moves on (to the clash choices, to writing
+/// files, to its end) or the percentage appears: never while choices are
+/// shown, as that page has no script.
+const RESTORE_LIVE_JS: &str = r#"<script>
+(() => {
+  const card = document.getElementById('rlive');
+  if (!card) return;
+  const q = k => document.querySelector('[data-live="' + k + '"]');
+  const seen = [];
+  let timer;
+  const mbps = () => {
+    if (seen.length < 2) return null;
+    const [t0, b0] = seen[0], [t1, b1] = seen[seen.length - 1];
+    if (t1 - t0 < 8000) return null;
+    const v = (b1 - b0) * 8 / ((t1 - t0) / 1000) / 1e6;
+    return v >= 10 ? Math.round(v) : v.toFixed(1);
+  };
+  async function tick() {
+    if (!document.hidden) {
+      try {
+        const d = await (await fetch('/restore/live', { cache: 'no-store' })).json();
+        if (d.phase !== card.dataset.phase || ((d.pct ?? null) !== null) !== (card.dataset.pct === '1')) { location.reload(); return; }
+        q('took').textContent = d.took;
+        if (d.phase === 'restoring') {
+          for (const k of ['big', 'biglabel', 'files', 'fileslabel', 'note']) q(k).textContent = d[k];
+          const bar = q('bar');
+          if (bar && d.pct !== null) bar.style.transform = 'scaleX(' + d.pct / 100 + ')';
+          const now = Date.now();
+          seen.push([now, d.received]);
+          while (seen.length > 1 && now - seen[0][0] > 30000) seen.shift();
+          const v = mbps();
+          if (v !== null) q('mbps').textContent = v;
+        }
+      } catch (e) {}
+    }
+    timer = setTimeout(tick, 2000);
+  }
+  timer = setTimeout(tick, 2000);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) { clearTimeout(timer); tick(); } });
+})();
+</script>"#;
 
 /// "48 s", "3 min 12 s", "1 h 4 min".
 fn took(secs: i64) -> String {
@@ -2004,7 +2169,13 @@ pub async fn restore_task(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
     let again = format!(r#"<form method="post" action="/restore/task/again">{}<button>Try again</button></form>"#, csrf_input(&me));
     let retry = "Trying again restores what's missing; files already restored with the right content are left as they are.";
     let (kind, title, tag, note, act) = match (j.finished, j.ok) {
-        (None, _) => ("down", format!("Restoring {what}"), st_tag("live", "Restoring"), format!("Running for {}. You can close this page; the restore carries on.", took(t - j.started)), String::new()),
+        (None, _) => (
+            "down",
+            format!("Restoring {what}"),
+            st_tag("live", "Restoring"),
+            format!(r#"Running for <span data-live="took">{}</span>. You can close this page; the restore carries on."#, took(t - j.started)),
+            String::new(),
+        ),
         _ if r.cancelled => (
             "none",
             "Restore cancelled".to_string(),
@@ -2050,6 +2221,9 @@ pub async fn restore_task(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
         )
         .unwrap();
     }
+    if j.finished.is_none() {
+        card.push_str(&restore_live_block(&ctx));
+    }
     write!(card, r#"<p class="meta" style="margin-top:var(--s4)">{note}</p>"#).unwrap();
     if !act.is_empty() {
         write!(card, r#"<div class="acts">{act}</div>"#).unwrap();
@@ -2065,7 +2239,7 @@ pub async fn restore_task(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
     }
     card.push_str("</div>");
     if j.finished.is_none() {
-        card.push_str(r#"<meta http-equiv="refresh" content="3">"#);
+        card.push_str(RESTORE_LIVE_JS);
     }
     let panel = format!(
         r#"<div class="card"><div class="card-label">What</div><p class="meta">{}</p><div class="card-label" style="margin-top:var(--s4)">Where</div><p class="meta donepath">{}</p></div>"#,
