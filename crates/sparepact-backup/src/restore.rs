@@ -70,6 +70,15 @@ pub struct RestoreProgress {
     /// batch of about [`BATCH_FILES`]), and how many have been so far.
     pub checking: AtomicBool,
     pub checked: AtomicU64,
+    /// The data block being fetched now. Its files are written only once all
+    /// of it is in, so a reader can pace a bar within it: `bytes` when it
+    /// started, what it will write (0 between blocks), and `mark` read then.
+    pub block_base: AtomicU64,
+    pub block_bytes: AtomicU64,
+    pub block_mark: AtomicU64,
+    /// Read into `block_mark` as each block starts (the agent: bytes
+    /// downloaded so far).
+    pub mark: Option<fn() -> u64>,
 }
 
 impl RestoreProgress {
@@ -91,8 +100,28 @@ impl RestoreProgress {
         self.checking.load(Ordering::Relaxed)
     }
 
+    /// (base, bytes to write, mark) of the block being fetched, if any.
+    pub fn block(&self) -> Option<(u64, u64, u64)> {
+        // `block_bytes` is stored last and read first: a read that meets a
+        // block starting gets the old one's 0, never a new size on an old base.
+        match self.block_bytes.load(Ordering::Acquire) {
+            0 => None,
+            n => Some((self.block_base.load(Ordering::Relaxed), n, self.block_mark.load(Ordering::Relaxed))),
+        }
+    }
+
     fn add(n: &AtomicU64, by: u64) {
         n.fetch_add(by, Ordering::Relaxed);
+    }
+
+    fn start_block(&self, writes: u64) {
+        self.block_base.store(self.bytes.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.block_mark.store(self.mark.map_or(0, |m| m()), Ordering::Relaxed);
+        self.block_bytes.store(writes, Ordering::Release);
+    }
+
+    fn end_block(&self) {
+        self.block_bytes.store(0, Ordering::Release);
     }
 }
 
@@ -767,6 +796,9 @@ impl Restorer<'_> {
             jobs.sort_by_key(|j| (j.offset, j.file));
             let needed = jobs.iter().map(Job::end).max().unwrap_or(0);
             let id = parse_block_id(&block)?;
+            if let Some(p) = self.progress {
+                p.start_block(jobs.iter().map(|j| j.len).sum());
+            }
             match seek_of(&jobs) {
                 Some(from) => {
                     let mut d = Dispatcher {
@@ -796,6 +828,9 @@ impl Restorer<'_> {
                 }
             }
             self.stats.block_decodes += 1;
+            if let Some(p) = self.progress {
+                p.end_block();
+            }
         }
         self.left.clear();
         let _checking = self.progress.map(Checking::new);
