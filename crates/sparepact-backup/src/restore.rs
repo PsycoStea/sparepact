@@ -1336,13 +1336,17 @@ mod tests {
             .collect();
         // Each file 4 bytes of one block; the last spans two writes.
         let jobs = (0..n).map(|i| Job { offset: 4 * i as u64, len: 4, file: i, file_offset: 0, seek: None }).collect();
-        let mut dsp = Dispatcher { jobs, files: &files, pos: 0, first: 0, open: HashMap::new() };
+        let (progress, mut left) = (RestoreProgress::default(), vec![4; n]);
+        let mut dsp = Dispatcher { jobs, files: &files, pos: 0, first: 0, open: HashMap::new(), left: &mut left, progress: Some(&progress) };
         let block: Vec<u8> = (0..4 * n).map(|i| (i / 4) as u8).collect();
         dsp.write_all(&block[..4 * n - 2]).unwrap();
         assert_eq!(dsp.open.len(), 1, "only the file still being written stays open");
+        // Bytes count as written; a file once its last byte is.
+        assert_eq!(progress.get(), (n as u64 - 1, 4 * n as u64 - 2));
         dsp.write_all(&block[4 * n - 2..]).unwrap();
         dsp.finish("b").unwrap();
         assert!(dsp.open.is_empty());
+        assert_eq!(progress.get(), (n as u64, 4 * n as u64));
         assert_eq!(fs::read(d.path().join("f7")).unwrap(), [7; 4]);
         assert_eq!(fs::read(d.path().join(format!("f{}", n - 1))).unwrap(), [((n - 1) % 256) as u8; 4]);
     }
