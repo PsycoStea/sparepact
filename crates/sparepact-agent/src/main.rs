@@ -703,9 +703,9 @@ async fn real_main() -> Result<()> {
             }
         }
         Cmd::Snapshots { cmd: Some(SnapshotsCmd::DeleteFolder { snapshot, yes }) } => {
-            use sparepact_agent::autobackup::{account_devices, cant_forget_text, forget_folder_now, may_forget};
+            use sparepact_agent::autobackup::{cant_forget_text, forget_devices, forget_folder_now, may_forget};
             let state = State::load(&dir)?;
-            let devices = account_devices(&state).await?;
+            let devices = forget_devices(&state).await?;
             let net = Net::open(&state, Lane::Free).await?;
             let key = state.master_key()?;
             let id = snapshot.clone();

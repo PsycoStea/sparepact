@@ -297,7 +297,7 @@ pub async fn home(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
             bad.push(Problem::new(title, "A storage check failed with only one star left. Backups resume when the strike wears off; restores and donating carry on.", &link_button("/stars", "Details")));
         } else if let Some(g) = st.grace_ends {
             let title = "Over the backup allowance";
-            let forget = forget_pointer(&statuses);
+            let forget = forget_pointer(autobackup::load_forgettable(&state.dir));
             let meta = if g > t {
                 format!("New backups are paused. Old versions and deleted files are trimmed {} unless you donate more or free some up.", in_days(g - t))
             } else {
@@ -356,7 +356,7 @@ pub async fn home(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
                 "Using {} of {}. Backups carry on for now and nothing is trimmed; donate more space to stay within it.{}",
                 size_text(st.used_bytes),
                 size_text(st.allowance_bytes),
-                forget_pointer(&statuses)
+                forget_pointer(autobackup::load_forgettable(&state.dir))
             );
             warn.push_str(&attention("warn", "Over the backup allowance", &meta, &link_button("/donating", "Donate more")));
         }
@@ -1542,10 +1542,8 @@ pub async fn restore_list(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
             if !others || names.is_some() {
                 let devices: HashSet<String> = names.as_ref().map(|n| n.keys().cloned().collect()).unwrap_or_default();
                 let n = autobackup::forgettable(&state, list.iter().map(|b| &b.1), &devices);
-                let mut sts = autobackup::Statuses::load(&state);
-                if sts.forgettable != Some(n) {
-                    sts.forgettable = Some(n);
-                    let _ = sts.save(&state);
+                if autobackup::load_forgettable(&state.dir) != Some(n) {
+                    autobackup::save_forgettable(&state.dir, n);
                 }
             }
             for g in device_groups(&list, &this, &state.config.name, names.as_ref()) {
@@ -1834,8 +1832,8 @@ if(p&&r){const on=()=>{r.checked=true};p.addEventListener('focus',on);p.addEvent
 
 /// The over-allowance cards' pointer (research/delete-folder-backups.md,
 /// decision 4), when the last count found folders this device could delete.
-fn forget_pointer(statuses: &autobackup::Statuses) -> &'static str {
-    if statuses.forgettable.unwrap_or(0) > 0 {
+fn forget_pointer(forgettable: Option<usize>) -> &'static str {
+    if forgettable.unwrap_or(0) > 0 {
         r#" Backups of folders you no longer back up count too: <a href="/restore">delete them on the Restore page</a>."#
     } else {
         ""
@@ -4040,10 +4038,9 @@ mod tests {
         assert_eq!(card(&kept.canonicalize().unwrap().to_string_lossy(), Some(&me), None), "");
         assert_eq!(card("/home/me/Gone", Some("lap"), None), "", "devices unknown: nothing offered");
         // Home's over-allowance pointer follows the last count.
-        let sts = |n| autobackup::Statuses { forgettable: n, ..Default::default() };
-        assert!(forget_pointer(&sts(Some(2))).contains(r#"<a href="/restore">delete them on the Restore page</a>"#));
-        assert_eq!(forget_pointer(&sts(Some(0))), "");
-        assert_eq!(forget_pointer(&sts(None)), "");
+        assert!(forget_pointer(Some(2)).contains(r#"<a href="/restore">delete them on the Restore page</a>"#));
+        assert_eq!(forget_pointer(Some(0)), "");
+        assert_eq!(forget_pointer(None), "");
     }
 
     /// The restore list: by computer (this one, the others, removed ones,

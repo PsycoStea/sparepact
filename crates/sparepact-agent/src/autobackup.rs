@@ -190,11 +190,6 @@ pub struct Waiting {
 pub struct Statuses {
     pub folders: BTreeMap<String, FolderStatus>,
     pub last_prune: Option<i64>,
-    /// Backed-up folders this device could delete (its own it no longer
-    /// backs up, removed devices'), as last counted by a cleanup or the
-    /// restore list: Home points to them when over the allowance.
-    #[serde(default)]
-    pub forgettable: Option<usize>,
 }
 
 impl Statuses {
@@ -521,9 +516,56 @@ fn trimming(st: Option<&sparepact_protocol::Standing>) -> bool {
 
 /// The account's current devices (a removed one isn't listed).
 pub async fn account_devices(state: &State) -> Result<HashSet<String>> {
+    Ok(device_ids(&device_list(state).await?))
+}
+
+async fn device_list(state: &State) -> Result<sparepact_protocol::DeviceList> {
     let coord = Coordinator::new(&state.config.coordinator, state.device_key()?);
-    let list: sparepact_protocol::DeviceList = coord.get("/v0/devices").await.context("listing the account's devices")?;
-    Ok(list.devices.into_iter().map(|d| d.device_id).collect())
+    coord.get("/v0/devices").await.context("listing the account's devices")
+}
+
+fn device_ids(list: &sparepact_protocol::DeviceList) -> HashSet<String> {
+    list.devices.iter().map(|d| d.device_id.clone()).collect()
+}
+
+/// The account's current devices, for deleting a folder's backups; refuses
+/// while a device that backs up runs an agent from before 0.2.25: those copy
+/// from another device's snapshots without pinning (`REPACK_PEERS_FROM`,
+/// the same rule as repack's), and every snapshot a delete takes is another
+/// device's to them.
+pub async fn forget_devices(state: &State) -> Result<HashSet<String>> {
+    forget_devices_in(&device_list(state).await?, &state.config.device_id)
+}
+
+fn forget_devices_in(list: &sparepact_protocol::DeviceList, me: &str) -> Result<HashSet<String>> {
+    if let Some(why) = peer_too_old(list, me, "deleting backups") {
+        bail!("{why}");
+    }
+    Ok(device_ids(list))
+}
+
+/// Versions kept by the cleanup after a delete: the account's retention,
+/// or the longest when the standing isn't known (never delete what the
+/// daily cleanup would keep).
+pub fn forget_keep_days(st: Option<&sparepact_protocol::Standing>) -> i64 {
+    match st {
+        Some(_) => prune_days(st),
+        None => LONGEST_KEEP_DAYS,
+    }
+}
+
+/// The last count of folders this device could delete, in its own file:
+/// the service keeps `backups.json` in memory and would write over it.
+const FORGETTABLE_FILE: &str = "forgettable.json";
+
+pub fn save_forgettable(dir: &Path, n: usize) {
+    if let Err(e) = fs::write(dir.join(FORGETTABLE_FILE), n.to_string()) {
+        warn!("couldn't save the count of deletable folders: {e}");
+    }
+}
+
+pub fn load_forgettable(dir: &Path) -> Option<usize> {
+    fs::read_to_string(dir.join(FORGETTABLE_FILE)).ok()?.trim().parse().ok()
 }
 
 /// Why this device won't delete a folder's backups
@@ -601,20 +643,21 @@ pub struct Forgot {
 /// the device that made it), then cleans up at once so the space comes back
 /// (research/delete-folder-backups.md, decisions 1 and 2). Checked again
 /// here, under the backup/prune lock, against the folders configured now and
-/// the account's devices listed now; a device list that can't be fetched
-/// refuses.
+/// the account's devices listed now; a device list that can't be fetched,
+/// or a backing-up device on an agent from before 0.2.25, refuses.
 pub async fn forget_folder_now(state: &State, snapshot: &str, standing: Option<&sparepact_protocol::Standing>) -> Result<Forgot> {
-    let devices = account_devices(state).await?;
+    let devices = forget_devices(state).await?;
     let lock = state.lock("prune").map_err(|_| anyhow::anyhow!("a backup or cleanup is running on this device; try again when it has finished"))?;
     // The folders as they are now, not as when the page was drawn.
     let fresh = State::load(&state.dir)?;
     let (repo, ep) = open_repo(&fresh, Lane::Own).await?;
     let key = fresh.master_key()?;
-    let waits = repack_waits_for(&fresh).await;
+    // Every backing-up device is new enough (checked above), so repack may run.
+    let waits = Ok(None);
     let journal = Journal::new(&fresh.dir);
     let mut opts = repack_options(&fresh, &key);
     opts.headroom = standing.map(repack_headroom);
-    let keep = prune_days(standing);
+    let keep = forget_keep_days(standing);
     let id = snapshot.to_string();
     let r = tokio::task::spawn_blocking(move || {
         let _lock = lock;
@@ -625,9 +668,7 @@ pub async fn forget_folder_now(state: &State, snapshot: &str, standing: Option<&
         let versions = sparepact_backup::forget_folder(&repo, &key, &h.source, h.device.as_deref())?;
         let (prune, repack) = prune_and_repack(&repo, &key, keep, &opts, waits, &journal)?;
         if let Ok(n) = count_forgettable(&repo, &key, &fresh, &devices) {
-            let mut sts = Statuses::load(&fresh);
-            sts.forgettable = Some(n);
-            sts.save(&fresh)?;
+            save_forgettable(&fresh.dir, n);
         }
         Ok(Forgot { source: h.source, device: h.device, versions, prune, repack })
     })
@@ -701,10 +742,10 @@ pub fn repack_headroom(st: &sparepact_protocol::Standing) -> u64 {
 pub async fn repack_waits_for(state: &State) -> Result<Option<String>> {
     let coord = crate::coord::Coordinator::new(&state.config.coordinator, state.device_key()?);
     let list: sparepact_protocol::DeviceList = coord.get("/v0/devices").await?;
-    Ok(peer_too_old(&list, &state.config.device_id))
+    Ok(peer_too_old(&list, &state.config.device_id, "repack"))
 }
 
-fn peer_too_old(list: &sparepact_protocol::DeviceList, me: &str) -> Option<String> {
+fn peer_too_old(list: &sparepact_protocol::DeviceList, me: &str, what: &str) -> Option<String> {
     let needed = crate::update::parse_version(REPACK_PEERS_FROM)?;
     let d = list.devices.iter().find(|d| {
         d.device_id != me
@@ -712,7 +753,7 @@ fn peer_too_old(list: &sparepact_protocol::DeviceList, me: &str) -> Option<Strin
             && !d.client_version.as_deref().and_then(crate::update::parse_version).is_some_and(|v| v >= needed)
     })?;
     Some(format!(
-        "{} runs Sparepact {} and backs up too; repack waits until it runs {REPACK_PEERS_FROM} or later",
+        "{} runs Sparepact {} and backs up too; {what} waits until it runs {REPACK_PEERS_FROM} or later",
         d.name,
         d.client_version.as_deref().unwrap_or("(version not known yet)")
     ))
@@ -981,8 +1022,8 @@ async fn tick(dir: &Path, standing: &SharedStanding) -> Result<()> {
         }
         match prune_now(&state, days, st.as_ref()).await {
             Ok((p, r, forgettable)) => {
-                if forgettable.is_some() {
-                    statuses.forgettable = forgettable;
+                if let Some(n) = forgettable {
+                    save_forgettable(&state.dir, n);
                 }
                 info!(
                     keep_days = days, snapshots_removed = p.snapshots_removed, blocks_removed = p.blocks_removed,
@@ -1202,13 +1243,19 @@ mod tests {
             serde_json::from_value(serde_json::json!({ "devices": ds })).unwrap()
         };
         let old_me = dev("me", true, Some("0.2.20"));
-        assert_eq!(peer_too_old(&list(vec![old_me.clone(), dev("b", false, Some("0.2.1"))]), "me"), None, "only devices that back up count");
-        assert_eq!(peer_too_old(&list(vec![old_me.clone(), dev("b", true, Some("0.2.25"))]), "me"), None);
-        assert_eq!(peer_too_old(&list(vec![old_me.clone(), dev("b", true, Some("0.3.0"))]), "me"), None);
+        assert_eq!(peer_too_old(&list(vec![old_me.clone(), dev("b", false, Some("0.2.1"))]), "me", "repack"), None, "only devices that back up count");
+        assert_eq!(peer_too_old(&list(vec![old_me.clone(), dev("b", true, Some("0.2.25"))]), "me", "repack"), None);
+        assert_eq!(peer_too_old(&list(vec![old_me.clone(), dev("b", true, Some("0.3.0"))]), "me", "repack"), None);
         for v in [Some("0.2.24"), None, Some("test")] {
-            let why = peer_too_old(&list(vec![old_me.clone(), dev("b", true, v)]), "me").expect("waits");
+            let why = peer_too_old(&list(vec![old_me.clone(), dev("b", true, v)]), "me", "repack").expect("waits");
             assert!(why.starts_with("pc-b runs Sparepact"), "{why}");
         }
+        // Deleting a folder's backups waits for the same devices, and names them.
+        let e = forget_devices_in(&list(vec![old_me.clone(), dev("b", true, Some("0.2.24"))]), "me").unwrap_err();
+        assert!(e.to_string().contains("deleting backups waits until it runs 0.2.25"), "{e}");
+        assert!(forget_devices_in(&list(vec![old_me.clone(), dev("b", true, None)]), "me").is_err(), "version not known yet");
+        let ok = forget_devices_in(&list(vec![old_me.clone(), dev("b", true, Some("0.2.36"))]), "me").unwrap();
+        assert!(ok.contains("b") && ok.contains("me"));
     }
 
     #[test]
@@ -1458,5 +1505,19 @@ mod tests {
         // Folders, not versions: this device's Gone and the removed device's.
         assert_eq!(forgettable(&state, &headers, &devices), 2);
         assert!(cant_forget_text(&CantForget::OtherDevice("laptop-1234567".into()), Some("Old laptop")).starts_with("Old laptop backs this folder up"));
+    }
+
+    /// The cleanup after a delete never keeps less than the daily one would:
+    /// the longest retention when the standing isn't known.
+    #[test]
+    fn a_delete_cleans_up_with_the_accounts_retention_or_the_longest() {
+        assert_eq!(forget_keep_days(None), LONGEST_KEEP_DAYS);
+        let st = |stars| sparepact_protocol::Standing { stars, ..Default::default() };
+        assert_eq!(forget_keep_days(Some(&st(1))), 14);
+        assert_eq!(forget_keep_days(Some(&st(3))), 30);
+        let t = tempfile::tempdir().unwrap();
+        assert_eq!(load_forgettable(t.path()), None);
+        save_forgettable(t.path(), 3);
+        assert_eq!(load_forgettable(t.path()), Some(3));
     }
 }
