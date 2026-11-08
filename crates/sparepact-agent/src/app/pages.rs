@@ -173,11 +173,14 @@ fn st_tag(kind: &str, text: &str) -> String {
 
 /// A card for something that needs attention: `kind` is bad, warn or empty
 /// (just news), `act` a link or form (HTML), `meta` HTML. The title stays in
-/// the text colour; the verdict's icon beside it carries warn or bad.
+/// the text colour; the verdict's icon beside it carries warn or bad. The
+/// action comes after the explanation, so Tab meets a link in the text first;
+/// on wide screens CSS shows it top right.
 fn attention(kind: &str, title: &str, meta: &str, act: &str) -> String {
     let meta = if meta.is_empty() { String::new() } else { format!(r#"<p class="meta">{meta}</p>"#) };
     let icon = if kind.is_empty() { String::new() } else { mark(kind) };
-    format!(r#"<div class="card attn"><div class="card-h"><p class="card-t">{icon}{}</p>{act}</div>{meta}</div>"#, esc(title))
+    let act = if act.is_empty() { String::new() } else { format!(r#"<div class="card-act">{act}</div>"#) };
+    format!(r#"<div class="card attn"><p class="card-t">{icon}{}</p>{meta}{act}</div>"#, esc(title))
 }
 
 /// A page's title and its actions.
@@ -416,7 +419,7 @@ pub async fn home(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
         let sub = [last_ok.map(|l| format!("Last backup {}", ago(t, l))), next_text.clone()].into_iter().flatten().collect::<Vec<_>>().join(" · ");
         ("ok", v, sub)
     } else if let Some(l) = &locs {
-        ("ok", format!("Donating {}", size_text(l.offered())), format!("Holding {} of other people's pieces", size_text(l.used())))
+        ("ok", format!("Donating {}", size_text(l.offered())), format!("Holding {} of other people's pieces", size_like(l.used(), l.offered())))
     } else {
         ("ok", "Sparepact is running".into(), String::new())
     };
@@ -1518,8 +1521,8 @@ fn downloads_card(me: &Me) -> String {
     match me.standing.as_ref().filter(|st| st.download_cap_bytes > 0) {
         Some(st) => format!(
             r#"<div class="card"><p class="meta">Downloads: <span class="num">{}</span> of <span class="num">{}</span> used in the last 30 days. Restores count toward it.</p></div>"#,
-            size_text(st.downloaded_bytes),
-            size_text(st.download_cap_bytes)
+            size_like(st.downloaded_bytes, st.download_cap_bytes),
+            size_like(st.download_cap_bytes, st.downloaded_bytes)
         ),
         None => String::new(),
     }
@@ -2460,9 +2463,9 @@ pub async fn donating(AxState(ctx): AxState<Ctx>, me: Me, Query(q): Query<PickQu
 <div class="item"><div class="item-main item-title">Offered</div><div class="item-val num">{}</div></div>
 <div class="item"><div class="item-main"><div class="item-title">Held for others</div><div class="item-sub">Other people's pieces, encrypted: nobody here can read them</div></div><div class="item-val num">{}</div></div>
 <div class="item"><div class="item-main item-title">Free</div><div class="item-val num">{}</div></div></div></section>"#,
-        size_text(locs.offered()),
-        size_text(locs.used()),
-        size_text(locs.free())
+        size_like(locs.offered(), locs.used()),
+        size_like(locs.used(), locs.offered()),
+        size_like(locs.free(), locs.offered())
     )
     .unwrap();
     h.push_str(r#"<section class="sec"><h2>Where</h2><div class="group">"#);
@@ -2484,8 +2487,8 @@ pub async fn donating(AxState(ctx): AxState<Ctx>, me: Me, Query(q): Query<PickQu
 <form class="field" method="post" action="/donating/location" onsubmit="return confirm('Stop using this place? Its pieces move to your other places first.')">{c}<input type="hidden" name="op" value="remove"><input type="hidden" name="path" value="{p}"><button class="plain">Stop donating here</button></form>
 </div></details></div><div class="item-val num">{} <span class="muted">of {}</span></div></div>"#,
             gb(l.quota),
-            size_text(l.used),
-            size_text(l.quota),
+            size_like(l.used, l.quota),
+            size_like(l.quota, l.used),
         )
         .unwrap();
     }
@@ -2892,7 +2895,7 @@ fn account_section(me: &Me, state: &State, list: Option<&DeviceList>, pending: &
     if let Some(s) = leaving {
         write!(
             h,
-            r#"<div class="card attn"><div class="card-h"><p class="card-t">{warn}This device is leaving</p><form method="post" action="/leave/cancel">{c}<button class="plain">Stay on as a donor</button></form></div><p class="meta"><span class="num">{}</span> pieces ({}) still to move. Keep this computer on and Sparepact running while its pieces move to other donors. This page refreshes itself.</p><meta http-equiv="refresh" content="30"></div>"#,
+            r#"<div class="card attn"><p class="card-t">{warn}This device is leaving</p><p class="meta"><span class="num">{}</span> pieces ({}) still to move. Keep this computer on and Sparepact running while its pieces move to other donors. This page refreshes itself.</p><meta http-equiv="refresh" content="30"><div class="card-act"><form method="post" action="/leave/cancel">{c}<button class="plain">Stay on as a donor</button></form></div></div>"#,
             count(s.pieces_left),
             size_text(s.bytes_left),
             warn = mark("warn")
@@ -2902,7 +2905,7 @@ fn account_section(me: &Me, state: &State, list: Option<&DeviceList>, pending: &
         // Leaving, but the progress call failed this time.
         write!(
             h,
-            r#"<div class="card attn"><div class="card-h"><p class="card-t">{warn}This device is leaving</p><form method="post" action="/leave/cancel">{c}<button class="plain">Stay on as a donor</button></form></div><p class="meta">Keep it on and Sparepact running while its pieces move to other donors.</p></div>"#,
+            r#"<div class="card attn"><p class="card-t">{warn}This device is leaving</p><p class="meta">Keep it on and Sparepact running while its pieces move to other donors.</p><div class="card-act"><form method="post" action="/leave/cancel">{c}<button class="plain">Stay on as a donor</button></form></div></div>"#,
             warn = mark("warn")
         )
         .unwrap();
@@ -2925,7 +2928,7 @@ fn account_section(me: &Me, state: &State, list: Option<&DeviceList>, pending: &
     if let Some(p) = deleting {
         write!(
             h,
-            r#"<div class="card attn"><div class="card-h"><p class="card-t">{bad}Your account will be deleted on {}</p><form method="post" action="/delete-account/cancel">{c}<button>Cancel the deletion</button></form></div><p class="meta">Everything backed up goes with it. Until then everything works as normal.</p></div>"#,
+            r#"<div class="card attn"><p class="card-t">{bad}Your account will be deleted on {}</p><p class="meta">Everything backed up goes with it. Until then everything works as normal.</p><div class="card-act"><form method="post" action="/delete-account/cancel">{c}<button>Cancel the deletion</button></form></div></div>"#,
             local_when(p.effective_at),
             bad = mark("bad")
         )
@@ -4191,8 +4194,9 @@ mod tests {
         // design/DESIGN.md 2026-11-08: the icon carries warn or bad, the
         // title keeps the text colour; `attn` moves the button on phones.
         let c = attention("warn", "Over <limit>", "Why", &link_button("/donating", "Donate more"));
-        assert!(c.starts_with(r#"<div class="card attn"><div class="card-h"><p class="card-t"><svg class="mark mark-warn warn""#), "{c}");
-        assert!(c.contains("</svg>Over &lt;limit&gt;</p>") && c.ends_with(r#"<p class="meta">Why</p></div>"#), "{c}");
+        assert!(c.starts_with(r#"<div class="card attn"><p class="card-t"><svg class="mark mark-warn warn""#), "{c}");
+        assert!(c.contains("</svg>Over &lt;limit&gt;</p>") && c.ends_with(r#"<p class="meta">Why</p><div class="card-act"><a class="button plain" href="/donating">Donate more</a></div></div>"#), "{c}");
+        assert!(!attention("warn", "T", "Why", "").contains("card-act"));
         assert!(attention("", "News", "", "").contains(r#"<p class="card-t">News</p>"#));
         assert!(attention("bad", "Gone", "", "").contains("mark-bad bad"));
     }
