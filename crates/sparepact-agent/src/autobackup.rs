@@ -639,7 +639,7 @@ pub async fn forget_folder_now(state: &State, snapshot: &str, standing: Option<&
 /// Why not, in plain words; `name`: the other device's name when known.
 pub fn cant_forget_text(why: &CantForget, name: Option<&str>) -> String {
     match why {
-        CantForget::BackedUpHere => "this computer still backs up this folder; stop backing it up on the Folders page first".into(),
+        CantForget::BackedUpHere => "this computer still backs up this folder; stop backing it up first (the Folders page, or `sparepact-agent folder remove`)".into(),
         CantForget::OtherDevice(id) => {
             let who = name.map_or_else(|| format!("device {}", id.get(..8).unwrap_or(id)), str::to_string);
             format!("{who} backs this folder up; delete it from {who}, or remove {who} from the account")
@@ -1432,12 +1432,16 @@ mod tests {
         state.config.folders = vec![FolderConfig { path: kept.clone(), skip: Vec::new(), builtin_skips: true }];
         let me = state.config.device_id.clone();
         let kept_src = kept.canonicalize().unwrap().to_string_lossy().into_owned();
+        // Windows canonical paths carry the prefix already: test both forms.
+        let plain_src = kept_src.strip_prefix(r"\\?\").unwrap_or(&kept_src).to_string();
         let devices: HashSet<String> = [me.clone(), "laptop".to_string()].into();
         let may = |src: &str, dev: Option<&str>| may_forget(&state, src, dev, &devices);
 
         assert_eq!(may(&kept_src, Some(&me)), Err(CantForget::BackedUpHere));
-        // As a Windows backup names it, and as the config does with its drive away.
-        assert_eq!(may(&format!(r"\\?\{kept_src}"), Some(&me)), Err(CantForget::BackedUpHere));
+        // With and without the Windows prefix (a backup names it, the config
+        // may not, as when its drive is away).
+        assert_eq!(may(&plain_src, Some(&me)), Err(CantForget::BackedUpHere));
+        assert_eq!(may(&format!(r"\\?\{plain_src}"), Some(&me)), Err(CantForget::BackedUpHere));
         assert_eq!(may("/home/me/Gone", Some(&me)), Ok(()));
         assert_eq!(may("/home/me/Gone", Some("laptop")), Err(CantForget::OtherDevice("laptop".into())));
         assert_eq!(may("/home/me/Gone", Some("removed")), Ok(()));

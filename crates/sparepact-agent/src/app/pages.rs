@@ -1914,10 +1914,14 @@ pub async fn restore_delete_page(AxState(ctx): AxState<Ctx>, me: Me, UrlPath(id)
             let vs = versions(&list, &hd.source, hd.device.as_deref());
             let (first, last) = (vs.last().map_or(hd.created, |b| b.1.created), vs.first().map_or(hd.created, |b| b.1.created));
             let what = if vs.len() == 1 { "the backup".to_string() } else { format!("all {} versions", vs.len()) };
-            let made = if vs.len() == 1 { format!("It was made {}.", local_when(first)) } else { format!("They were made between {} and {}.", local_when(first), local_when(last)) };
+            let made = if vs.len() == 1 {
+                format!("It was made {}. After this it can't be restored, from any of your computers. Its space", local_when(first))
+            } else {
+                format!("They were made between {} and {}. After this they can't be restored, from any of your computers. Their space", local_when(first), local_when(last))
+            };
             write!(
                 h,
-                r#"<form class="card" method="post" action="/restore/{}/delete">{}<p class="card-t">Delete {what} of {} from {}?</p><p class="meta">{made} After this they can't be restored, from any of your computers. Their space is freed straight after; anything backed up in the last day is freed by the next day's cleanup.</p><p class="meta path">{}</p><div class="formacts"><button class="plain">Delete for good</button><a href="{}">Cancel</a></div></form>"#,
+                r#"<form class="card" method="post" action="/restore/{}/delete">{}<p class="card-t">Delete {what} of {} from {}?</p><p class="meta">{made} is freed straight after; anything backed up in the last day is freed by the next day's cleanup.</p><p class="meta path">{}</p><div class="formacts"><button class="plain">Delete for good</button><a href="{}">Cancel</a></div></form>"#,
                 urlenc(&id),
                 csrf_input(&me),
                 esc(&name),
