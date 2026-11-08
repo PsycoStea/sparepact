@@ -11,6 +11,8 @@
 
 mod pages;
 
+pub(crate) use pages::size_text;
+
 use std::{
     collections::HashMap,
     fmt::Write as _,
@@ -513,6 +515,7 @@ h1{font:600 var(--fs-xl)/1.2 var(--f-display);margin:0 0 var(--s4)}h2{font-size:
 .stack > .card,.cols .card{margin:0}.stack > * + .card{margin-top:var(--s4)}
 .card-h{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:var(--s3)}
 .card-t{font-weight:600;font-size:var(--fs-lg);margin:0;min-width:0;overflow-wrap:anywhere}
+.card-t:has(> .mark){display:flex;gap:var(--s2);align-items:flex-start}.card-t > .mark{flex:none;width:18px;height:18px;margin-top:4px}
 .meta{color:var(--muted);margin:var(--s1) 0 0}.sec > .meta{margin-top:var(--s2)}
 .card-label{font-weight:600;margin-bottom:var(--s3)}
 .bar{height:4px;background:var(--line);border-radius:2px;overflow:hidden}
@@ -642,15 +645,15 @@ label.check{display:flex;gap:var(--s3);align-items:flex-start;margin:0}.check in
 @media (max-width:900px){.cols,.withpanel{grid-template-columns:minmax(0,1fr)}.panel{position:static;order:-1}}
 @media (max-width:760px){
 .app{grid-template-columns:minmax(0,1fr);grid-template-rows:auto 1fr}
-.side{flex-direction:row;align-items:center;position:static;height:auto;overflow-x:auto;padding:var(--s2) var(--s3)}
+.side{flex-direction:row;flex-wrap:wrap;row-gap:2px;align-items:center;position:static;height:auto;padding:var(--s2) var(--s3)}
 .side .dev,.side .nav svg{display:none}.side .word{padding-right:var(--s3)}.side .nav{white-space:nowrap}.side .foot{margin-top:0}
-.side .nav[aria-current=page]::before{left:var(--s2);right:var(--s2);top:auto;bottom:-6px;width:auto;height:2px;border-radius:1px}
+.side .nav[aria-current=page]::before{left:var(--s2);right:var(--s2);top:auto;bottom:1px;width:auto;height:2px;border-radius:1px}
 .main{padding:var(--s5) var(--s4) var(--s7)}.mainbar{margin:calc(-1 * var(--s3)) 0 var(--s2)}
 .item-st{width:auto}td,th{padding:5px 4px}
 .clash .vs{grid-template-columns:minmax(0,1fr)}
 .railwrap{grid-template-columns:minmax(0,1fr);gap:var(--s3)}.rail{position:static;display:flex;gap:var(--s3);overflow-x:auto}.rail li span{display:none}.rail li[aria-current=step] span{display:inline}.split2{grid-template-columns:minmax(0,1fr)}
 }
-@media (max-width:480px){.ladder .item{flex-wrap:wrap}.ladder .item-main{flex-basis:100%}.ladder .item-val{max-width:none;text-align:left}.item:has(> .item-val form,> .item-val a.button){flex-wrap:wrap}.item:has(> .item-val form,> .item-val a.button) > .item-main{flex-basis:100%}.item:has(> .item-val form,> .item-val a.button) > .item-val{text-align:left}.stackv{flex-direction:row;align-items:center;gap:var(--s3)}.item.folder{flex-wrap:wrap}.item.folder .item-main{flex-basis:100%}.item.folder .item-size{text-align:left;min-width:0}.item-val{white-space:normal}}
+@media (max-width:480px){.card.attn{display:flex;flex-direction:column}.card.attn > .card-h{display:contents}.card.attn > .card-h > .card-t{order:1}.card.attn > .meta{order:2}.card.attn > .card-h > :not(.card-t){order:3;align-self:flex-start;margin-top:var(--s3)}.ladder .item{flex-wrap:wrap}.ladder .item-main{flex-basis:100%}.ladder .item-val{max-width:none;text-align:left}.item:has(> .item-val form,> .item-val a.button){flex-wrap:wrap}.item:has(> .item-val form,> .item-val a.button) > .item-main{flex-basis:100%}.item:has(> .item-val form,> .item-val a.button) > .item-val{text-align:left}.stackv{flex-direction:row;align-items:center;gap:var(--s3)}.item.folder{flex-wrap:wrap}.item.folder .item-main{flex-basis:100%}.item.folder .item-size{text-align:left;min-width:0}.item-val{white-space:normal}}
 @media (prefers-reduced-motion:reduce){*:not(.bar > i),*::before,*::after{transition:none!important}details.more[open] > :not(summary){animation:sp-fade 150ms ease-out}.hero.arrived{animation:sp-fade 150ms ease-out}@keyframes sp-fade{from{opacity:0}}}
 "#;
 

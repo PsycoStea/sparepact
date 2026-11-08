@@ -111,7 +111,7 @@ fn page_with(me: &Me, state: &State, standing: Option<&Standing>, title: &str, a
 
 /// A size as the app writes it (design/content.md): MB under a gigabyte, one
 /// decimal under 100 GB, none above.
-fn size_text(b: u64) -> String {
+pub(crate) fn size_text(b: u64) -> String {
     let g = b as f64 / 1e9;
     match b {
         0 => "0\u{a0}GB".into(),
@@ -171,11 +171,13 @@ fn st_tag(kind: &str, text: &str) -> String {
     format!(r#"<span class="st {kind}"><span class="dot"></span>{text}</span>"#)
 }
 
-/// A card for something that needs attention: `kind` is bad or warn,
-/// `act` a link or form (HTML), `meta` HTML.
+/// A card for something that needs attention: `kind` is bad, warn or empty
+/// (just news), `act` a link or form (HTML), `meta` HTML. The title stays in
+/// the text colour; the verdict's icon beside it carries warn or bad.
 fn attention(kind: &str, title: &str, meta: &str, act: &str) -> String {
     let meta = if meta.is_empty() { String::new() } else { format!(r#"<p class="meta">{meta}</p>"#) };
-    format!(r#"<div class="card"><div class="card-h"><p class="card-t {kind}">{}</p>{act}</div>{meta}</div>"#, esc(title))
+    let icon = if kind.is_empty() { String::new() } else { mark(kind) };
+    format!(r#"<div class="card attn"><div class="card-h"><p class="card-t">{icon}{}</p>{act}</div>{meta}</div>"#, esc(title))
 }
 
 /// A page's title and its actions.
@@ -354,8 +356,8 @@ pub async fn home(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
         if st.over_since.is_some() && st.credit_enforced == Some(false) {
             let meta = format!(
                 "Using {} of {}. Backups carry on for now and nothing is trimmed; donate more space to stay within it.{}",
-                size_text(st.used_bytes),
-                size_text(st.allowance_bytes),
+                size_like(st.used_bytes, st.allowance_bytes),
+                size_like(st.allowance_bytes, st.used_bytes),
                 forget_pointer(autobackup::load_forgettable(&state.dir))
             );
             warn.push_str(&attention("warn", "Over the backup allowance", &meta, &link_button("/donating", "Donate more")));
@@ -479,11 +481,11 @@ pub async fn home(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
     if let Some(st) = standing.as_ref().filter(|s| backups && (s.used_bytes > 0 || s.allowance_bytes > 0)) {
         let p = if st.allowance_bytes > 0 { (st.used_bytes as f64 / st.allowance_bytes as f64).min(1.0) } else { 1.0 };
         let building = if crate::standing::building(st).is_some() { ", building up" } else { "" };
-        write!(bal, r#"<div class="bal"><div class="item-title">Backups</div><div class="item-sub num">{} of {} allowance{building}</div><div class="bar"><i style="transform:scaleX({p:.4})"></i></div></div>"#, size_text(st.used_bytes), size_text(st.allowance_bytes)).unwrap();
+        write!(bal, r#"<div class="bal"><div class="item-title">Backups</div><div class="item-sub num">{} of {} allowance{building}</div><div class="bar"><i style="transform:scaleX({p:.4})"></i></div></div>"#, size_like(st.used_bytes, st.allowance_bytes), size_like(st.allowance_bytes, st.used_bytes)).unwrap();
     }
     if let Some(l) = &locs {
         let p = if l.offered() > 0 { (l.used() as f64 / l.offered() as f64).min(1.0) } else { 0.0 };
-        write!(bal, r#"<div class="bal"><div class="item-title">Donating</div><div class="item-sub num">{} held of {} offered</div><div class="bar"><i style="transform:scaleX({p:.4})"></i></div></div>"#, size_text(l.used()), size_text(l.offered())).unwrap();
+        write!(bal, r#"<div class="bal"><div class="item-title">Donating</div><div class="item-sub num">{} held of {} offered</div><div class="bar"><i style="transform:scaleX({p:.4})"></i></div></div>"#, size_like(l.used(), l.offered()), size_like(l.offered(), l.used())).unwrap();
     }
     let mut details = String::new();
     let row = |title: &str, val: &str| format!(r#"<div class="item"><div class="item-main">{title}</div><div class="item-val">{val}</div></div>"#);
@@ -494,7 +496,7 @@ pub async fn home(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
         details.push_str(&row("Allowance", &ratio_text(&st.ratio)));
         details.push_str(&row("Backup devices", &format!(r#"<span class="num">up to {}</span>"#, st.backup_device_limit)));
         if st.download_cap_bytes > 0 {
-            details.push_str(&row("Downloads, 30 days", &format!(r#"<span class="num">{} of {}</span>"#, size_text(st.downloaded_bytes), size_text(st.download_cap_bytes))));
+            details.push_str(&row("Downloads, 30 days", &format!(r#"<span class="num">{} of {}</span>"#, size_like(st.downloaded_bytes, st.download_cap_bytes), size_like(st.download_cap_bytes, st.downloaded_bytes))));
         }
     }
     if cfg.can_donate {
@@ -548,7 +550,7 @@ fn live_now(r: &autobackup::Running) -> LiveNow {
 fn checked_text(n: &LiveNow) -> String {
     match (n.sending, n.pct, n.last_bytes) {
         (true, _, _) => format!("checked; sending the last {}", size_text(n.queued - n.sent)),
-        (false, Some(_), Some(l)) => format!("about, {} of {} checked", size_text(n.bytes.min(l)), size_text(l)),
+        (false, Some(_), Some(l)) => format!("about, {} of {} checked", size_like(n.bytes.min(l), l), size_like(l, n.bytes)),
         _ => format!("checked, {} files", count(n.files)),
     }
 }
@@ -2163,7 +2165,7 @@ impl RestoreNow {
     /// The big number and its label: "36%" over "1.2 GB of 3.4 GB".
     fn big(&self) -> (String, String) {
         match self.pct {
-            Some(p) => (format!("{p}%"), format!("{} of {}", size_like(self.bytes, self.planned_bytes), size_text(self.planned_bytes))),
+            Some(p) => (format!("{p}%"), format!("{} of {}", size_like(self.bytes, self.planned_bytes), size_like(self.planned_bytes, self.bytes))),
             None => (size_text(self.bytes), "restored so far".into()),
         }
     }
@@ -2890,16 +2892,18 @@ fn account_section(me: &Me, state: &State, list: Option<&DeviceList>, pending: &
     if let Some(s) = leaving {
         write!(
             h,
-            r#"<div class="card"><div class="card-h"><p class="card-t warn">This device is leaving</p><form method="post" action="/leave/cancel">{c}<button class="plain">Stay on as a donor</button></form></div><p class="meta"><span class="num">{}</span> pieces ({}) still to move. Keep this computer on and Sparepact running while its pieces move to other donors. This page refreshes itself.</p><meta http-equiv="refresh" content="30"></div>"#,
+            r#"<div class="card attn"><div class="card-h"><p class="card-t">{warn}This device is leaving</p><form method="post" action="/leave/cancel">{c}<button class="plain">Stay on as a donor</button></form></div><p class="meta"><span class="num">{}</span> pieces ({}) still to move. Keep this computer on and Sparepact running while its pieces move to other donors. This page refreshes itself.</p><meta http-equiv="refresh" content="30"></div>"#,
             count(s.pieces_left),
-            size_text(s.bytes_left)
+            size_text(s.bytes_left),
+            warn = mark("warn")
         )
         .unwrap();
     } else if list.is_some_and(|l| l.devices.iter().any(|d| d.device_id == *this && d.leaving_since.is_some())) {
         // Leaving, but the progress call failed this time.
         write!(
             h,
-            r#"<div class="card"><div class="card-h"><p class="card-t warn">This device is leaving</p><form method="post" action="/leave/cancel">{c}<button class="plain">Stay on as a donor</button></form></div><p class="meta">Keep it on and Sparepact running while its pieces move to other donors.</p></div>"#
+            r#"<div class="card attn"><div class="card-h"><p class="card-t">{warn}This device is leaving</p><form method="post" action="/leave/cancel">{c}<button class="plain">Stay on as a donor</button></form></div><p class="meta">Keep it on and Sparepact running while its pieces move to other donors.</p></div>"#,
+            warn = mark("warn")
         )
         .unwrap();
     } else {
@@ -2921,8 +2925,9 @@ fn account_section(me: &Me, state: &State, list: Option<&DeviceList>, pending: &
     if let Some(p) = deleting {
         write!(
             h,
-            r#"<div class="card"><div class="card-h"><p class="card-t bad">Your account will be deleted on {}</p><form method="post" action="/delete-account/cancel">{c}<button>Cancel the deletion</button></form></div><p class="meta">Everything backed up goes with it. Until then everything works as normal.</p></div>"#,
-            local_when(p.effective_at)
+            r#"<div class="card attn"><div class="card-h"><p class="card-t">{bad}Your account will be deleted on {}</p><form method="post" action="/delete-account/cancel">{c}<button>Cancel the deletion</button></form></div><p class="meta">Everything backed up goes with it. Until then everything works as normal.</p></div>"#,
+            local_when(p.effective_at),
+            bad = mark("bad")
         )
         .unwrap();
     } else if state.config.can_backup {
@@ -4182,6 +4187,17 @@ mod tests {
     }
 
     #[test]
+    fn attention_titles_stay_uncoloured() {
+        // design/DESIGN.md 2026-11-08: the icon carries warn or bad, the
+        // title keeps the text colour; `attn` moves the button on phones.
+        let c = attention("warn", "Over <limit>", "Why", &link_button("/donating", "Donate more"));
+        assert!(c.starts_with(r#"<div class="card attn"><div class="card-h"><p class="card-t"><svg class="mark mark-warn warn""#), "{c}");
+        assert!(c.contains("</svg>Over &lt;limit&gt;</p>") && c.ends_with(r#"<p class="meta">Why</p></div>"#), "{c}");
+        assert!(attention("", "News", "", "").contains(r#"<p class="card-t">News</p>"#));
+        assert!(attention("bad", "Gone", "", "").contains("mark-bad bad"));
+    }
+
+    #[test]
     fn dates_and_names() {
         assert_eq!(when(0), "1970-01-01 00:00");
         assert_eq!([size(0), size(5), size(4_800_000), size(2_345_000_000)], ["0 GB", "under 1 MB", "5 MB", "2.35 GB"]);
@@ -4190,6 +4206,9 @@ mod tests {
         let nb = |t: &str| t.replace(' ', "\u{a0}");
         assert_eq!([size_text(0), size_text(4_800_000), size_text(41_230_000_000), size_text(120_400_000_000)], [nb("0 GB"), nb("5 MB"), nb("41.2 GB"), nb("120 GB")]);
         assert_eq!([size_text(999_400_000_000), size_text(1_000_000_000_000), size_text(98_700_000_000_000), size_text(123_400_000_000_000)], [nb("999 GB"), nb("1.0 TB"), nb("98.7 TB"), nb("123 TB")]);
+        // A pair never mixes units over a zero: "0 MB held of 100 MB offered".
+        assert_eq!([size_like(0, 100_000_000), size_like(100_000_000, 0), size_like(0, 0), size_like(0, 5)], [nb("0 MB"), nb("100 MB"), nb("0 GB"), nb("0 MB")]);
+        assert_eq!([size_like(0, 2_000_000_000_000), size_like(350_000_000, 2_000_000_000)], [nb("0 TB"), nb("350 MB")]);
         assert!(files_text(1).ends_with("</span> file") && files_text(12_345).contains(">12,345</span> files"));
         assert_eq!([count(7), count(2_140), count(18_311_042)], ["7", "2,140", "18,311,042"]);
         assert_eq!(urlenc("a b/ç"), "a%20b%2F%C3%A7");

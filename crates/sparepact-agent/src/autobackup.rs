@@ -1197,7 +1197,8 @@ pub fn describe(state: &State, t: i64) -> Vec<String> {
             st.last_ok.map_or("never".to_string(), ago)
         );
         if st.last_ok.is_some() {
-            line.push_str(&format!(", {} files ({:.1} GB)", st.files, st.bytes as f64 / 1e9));
+            let files = if st.files == 1 { "1 file".to_string() } else { format!("{} files", st.files) };
+            line.push_str(&format!(", {files} ({})", crate::app::size_text(st.bytes).replace('\u{a0}', " ")));
             if st.online_only > 0 {
                 line.push_str(&format!(", {} online-only left in the cloud", st.online_only));
             }

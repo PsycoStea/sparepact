@@ -546,7 +546,7 @@ async fn the_stars_badge_and_page_show_the_last_check_in() {
         (st.allowance_full_bytes, st.ramp_ends_at) = (Some(4_750_000_000), Some(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64 + 12 * 86_400 + 60));
     }
     let home = r_body(&app, &cookie, "/").await;
-    assert!(home.contains(r#"<p class="card-t ">Allowance building up</p>"#) && home.contains("grows to up to 4.8\u{a0}GB in 12 days") && home.contains("Backups carry on."), "{home}");
+    assert!(home.contains(r#"<p class="card-t">Allowance building up</p>"#) && home.contains("grows to up to 4.8\u{a0}GB in 12 days") && home.contains("Backups carry on."), "{home}");
     assert!(!home.contains("Over the backup allowance") && home.contains("allowance, building up"), "{home}");
     assert!(home.contains("Your allowance is 700\u{a0}MB now and grows"), "{home}");
     ctx.standing.lock().unwrap().as_mut().unwrap().allowance_bytes = 0;
