@@ -79,6 +79,41 @@ fn set_up(dir: &Path, can_donate: bool) {
 }
 
 #[tokio::test]
+async fn login_goes_back_to_the_page_the_desktop_app_was_on() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (app, secret, _rx) = app(&tmp.path().join("state"));
+    let cases = [
+        // A page of this app (as the app sends it, query and all): back there.
+        ("/devices", "/devices"),
+        ("/restore?folder=Photos%20old&v=3", "/restore?folder=Photos%20old&v=3"),
+        // Anything else: Home.
+        ("", "/"),
+        ("//evil.example/", "/"),
+        ("/\\evil.example", "/"),
+        ("/\\/evil.example", "/"),
+        ("/\t/evil.example", "/"),
+        ("/\n/evil.example", "/"),
+        ("/ /evil.example", "/"),
+        ("https://evil.example/", "/"),
+        ("evil.example", "/"),
+        ("javascript:alert(1)", "/"),
+        ("/login?t=x", "/"),
+        ("/caf\u{e9}", "/"),
+    ];
+    for (next, to) in cases {
+        let r = req(&app, "GET", &format!("/login?t={secret}&next={}", urlencode(next)), HOST, None, &[]).await;
+        assert_eq!(r.status, StatusCode::SEE_OTHER, "{next:?}");
+        assert_eq!(r.location.as_deref(), Some(to), "{next:?}");
+        assert!(r.cookie.is_some_and(|c| c.starts_with("sp_app_7999=")), "{next:?}");
+    }
+    // Without `next`, as `sparepact-agent app` opens it: Home.
+    assert_eq!(req(&app, "GET", &format!("/login?t={secret}"), HOST, None, &[]).await.location.as_deref(), Some("/"));
+    // A wrong secret goes nowhere, `next` or not.
+    let r = req(&app, "GET", "/login?t=nope&next=%2Fdevices", HOST, None, &[]).await;
+    assert_eq!((r.status, r.location, r.cookie), (StatusCode::FORBIDDEN, None, None));
+}
+
+#[tokio::test]
 async fn only_this_users_browser_gets_in() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("state");
@@ -633,6 +668,8 @@ async fn setup_resumes_at_its_step() {
     *ctx.kit.lock().unwrap() = Some(("SPR1-TEST-CODE".into(), true));
     let page = r_body(&app, &cookie, "/setup/kit").await;
     assert!(page.contains("SPR1-TEST-CODE") && page.contains(r#"data-kit="download""#) && page.contains(r#"data-kit="print""#) && page.contains("required data-gate"));
+    // Where the desktop app says it saved the kit: hidden until it does.
+    assert!(page.contains(r#"<p class="hint noprint" id="kitsaved" role="status" hidden></p>"#) && page.contains("window.sparepactSaved = (path, error)"), "{page}");
     // The rail: Account done, the kit now, then folders and donate.
     assert!(page.contains(r#"<li class="done"><i>"#) && page.contains(r#"aria-current="step"><i>2</i><span>Recovery kit"#) && page.contains("<span>Donate</span>"));
     let csrf = csrf_of(&page);

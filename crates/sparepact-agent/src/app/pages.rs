@@ -3155,6 +3155,7 @@ fn kit_box(code: &str, backs_up: bool) -> String {
     format!(
         r#"<div class="kitbox"><div class="code" id="kit">{}</div></div>
 <div class="row noprint"><button type="button" class="plain" data-kit="copy" aria-live="polite">Copy</button><button type="button" class="plain" data-kit="download" data-text="{}">Download as a file</button><button type="button" class="plain" data-kit="print">Print</button></div>
+<p class="hint noprint" id="kitsaved" role="status" hidden></p>
 <p class="hint">Keep it in a password manager, or on paper somewhere safe. Anyone who has it can {}.</p>"#,
         esc(code),
         esc(&file),
@@ -3164,7 +3165,16 @@ fn kit_box(code: &str, backs_up: bool) -> String {
 
 /// The kit's buttons, and setup's ticks that a Continue waits for
 /// (`data-gate`: the button's id; without JavaScript the tick is `required`).
+/// `sparepactSaved(path, error)` is called by the desktop app once it has
+/// saved a download, to say where (docs/research/desktop-app.md); a browser
+/// never calls it and shows its own downloads.
 const KIT_JS: &str = r#"<script>
+window.sparepactSaved = (path, error) => {
+  const s = document.getElementById('kitsaved');
+  if (!s) return;
+  s.textContent = error ? "Couldn't save the file: " + error : 'Saved to ' + path;
+  s.hidden = false;
+};
 document.addEventListener('click', e => {
   const b = e.target.closest('[data-kit]');
   if (!b) return;

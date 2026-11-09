@@ -337,7 +337,7 @@ fn open_hint(os: &str, package: Option<&str>) -> String {
         (_, Some("docker")) => "Get a new link with <code>docker exec &lt;container&gt; sparepact-agent app --print</code>.".into(),
         ("macos", _) => "Open Sparepact from your Applications folder.".into(),
         ("windows", _) => "Open Sparepact from the Start menu.".into(),
-        (_, Some("deb")) => "Open Sparepact from your applications menu, or run <code>sparepact-agent app</code>.".into(),
+        (_, Some("deb")) => "Open Sparepact from your applications menu (the <code>sparepact</code> app package), or run <code>sparepact-agent app</code>.".into(),
         _ => "Open Sparepact with <code>sparepact-agent app</code>.".into(),
     }
 }
@@ -346,9 +346,27 @@ fn open_hint(os: &str, package: Option<&str>) -> String {
 struct LoginQuery {
     #[serde(default)]
     t: String,
+    /// The page to go to after logging in: the desktop app sends the page it
+    /// was on when the agent restarted (docs/research/desktop-app.md).
+    #[serde(default)]
+    next: String,
 }
 
-/// `GET /login?t=SECRET`: swaps the secret for a session cookie.
+/// `next` if it's a page of this app, else Home: a path that starts with one
+/// `/`, in printable ASCII without `\`. Browsers read `\` as `/` and drop
+/// tabs and line breaks, so `/\host` or `/<tab>/host` would become `//host`,
+/// another site. `/login` itself goes Home.
+pub fn next_page(next: &str) -> &str {
+    let ok = next.len() <= 2048
+        && next.starts_with('/')
+        && !next.starts_with("//")
+        && !next.starts_with("/login")
+        && next.bytes().all(|b| (0x21..=0x7e).contains(&b) && b != b'\\');
+    if ok { next } else { "/" }
+}
+
+/// `GET /login?t=SECRET[&next=/page]`: swaps the secret for a session
+/// cookie, then goes to `next` (`next_page`) or Home.
 async fn login(State(ctx): State<Ctx>, headers: HeaderMap, Query(q): Query<LoginQuery>) -> Response {
     if !host_ok(&headers, ctx.port) {
         return (StatusCode::FORBIDDEN, "wrong host").into_response();
@@ -358,7 +376,7 @@ async fn login(State(ctx): State<Ctx>, headers: HeaderMap, Query(q): Query<Login
     }
     let token = hex::encode(random_bytes::<32>());
     ctx.sessions.lock().unwrap().insert(token.clone(), Session { csrf: hex::encode(random_bytes::<16>()), flash: None });
-    let mut r = (StatusCode::SEE_OTHER, [(header::LOCATION, "/")]).into_response();
+    let mut r = (StatusCode::SEE_OTHER, [(header::LOCATION, next_page(&q.next).to_string())]).into_response();
     let cookie = format!("{}={token}; Path=/; HttpOnly; SameSite=Strict", cookie_name(ctx.port));
     r.headers_mut().insert(header::SET_COOKIE, cookie.parse().unwrap());
     r
@@ -753,7 +771,7 @@ mod tests {
     fn refusals_name_the_shortcut_each_install_made() {
         assert!(open_hint("macos", None).contains("Applications folder"));
         assert!(open_hint("windows", None).contains("Start menu"));
-        assert!(open_hint("linux", Some("deb")).contains("applications menu"));
+        assert!(open_hint("linux", Some("deb")).contains("applications menu (the <code>sparepact</code> app package)"));
         assert!(open_hint("linux", Some("docker")).contains("docker exec"));
         assert!(open_hint("linux", None).contains("<code>sparepact-agent app</code>"));
     }

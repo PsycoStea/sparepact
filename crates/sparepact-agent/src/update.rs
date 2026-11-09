@@ -123,6 +123,26 @@ pub fn deb_name(version: &str) -> String {
     format!("sparepact-agent_{version}_{arch}.deb")
 }
 
+/// Where the `sparepact` deb puts the desktop app (docs/research/desktop-app.md).
+pub const DESKTOP_DEB_BIN: &str = "/usr/bin/sparepact-desktop";
+
+/// The desktop app's `.deb` for `version`, as `release.sh` names it: built for
+/// 64-bit PCs only.
+pub fn desktop_deb_name(version: &str) -> Option<String> {
+    (std::env::consts::ARCH == "x86_64").then(|| format!("sparepact_{version}_amd64.deb"))
+}
+
+/// How to update a `.deb` install to `version`: the agent's package, and the
+/// app's too when it's installed (they go together: the app needs an agent at
+/// least as new).
+fn deb_update(base: &str, version: &str, with_app: bool) -> String {
+    let deb = deb_name(version);
+    match desktop_deb_name(version).filter(|_| with_app) {
+        Some(app) => format!("get {deb} and {app} from {base}/download and install them with `sudo apt install ./{deb} ./{app}`"),
+        None => format!("get it from {base}/download/{deb} and install it with `sudo apt install ./{deb}`"),
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
@@ -327,10 +347,7 @@ pub fn describe(dir: &Path, cfg: &Mode, base: &str, now: i64) -> Vec<String> {
             let base = base.trim_end_matches('/');
             let what = match (&mode, pkg.as_deref()) {
                 (Some(Mode::Auto), _) => "it installs itself shortly".to_string(),
-                (_, Some("deb")) => {
-                    let deb = deb_name(l);
-                    format!("get it from {base}/download/{deb} and install it with `sudo apt install ./{deb}`")
-                }
+                (_, Some("deb")) => deb_update(base, l, Path::new(DESKTOP_DEB_BIN).exists()),
                 (_, Some("docker")) => format!("`docker pull {DOCKER_IMAGE}:latest`, then recreate the container (same /data volume)"),
                 _ => format!("get it from {base}/download"),
             };
@@ -1473,6 +1490,25 @@ mod tests {
         );
         Status::change(d.path(), |s| s.latest = None);
         assert!(describe(d.path(), &Mode::Auto, "https://c.example", 1060)[0].contains("updates are announced only"));
+    }
+
+    #[test]
+    fn a_deb_install_with_the_app_names_both_packages() {
+        let agent = deb_name("99.0.0");
+        let with = deb_update("https://c.example", "99.0.0", true);
+        if std::env::consts::ARCH == "x86_64" {
+            assert_eq!(
+                with,
+                format!("get {agent} and sparepact_99.0.0_amd64.deb from https://c.example/download and install them with `sudo apt install ./{agent} ./sparepact_99.0.0_amd64.deb`")
+            );
+        } else {
+            // No app package for other computers: the agent's alone.
+            assert_eq!(with, deb_update("https://c.example", "99.0.0", false));
+        }
+        assert_eq!(
+            deb_update("https://c.example", "99.0.0", false),
+            format!("get it from https://c.example/download/{agent} and install it with `sudo apt install ./{agent}`")
+        );
     }
 
     #[test]
