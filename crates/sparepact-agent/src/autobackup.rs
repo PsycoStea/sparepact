@@ -877,6 +877,13 @@ pub fn plain(e: &anyhow::Error) -> String {
         }
     } else if s.contains("another backup or prune is running") {
         "another backup or cleanup was running on this device; try again in a few minutes".into()
+    } else if s.contains(sparepact_backup::backup::UNREADABLE_FOLDER) {
+        let why = if cfg!(target_os = "macos") {
+            "macOS may be asking for permission again: allow sparepact-agent in System Settings, Privacy & Security, Files and Folders"
+        } else {
+            "check that this computer's user can still open it"
+        };
+        format!("Sparepact can't read this folder, so it wasn't backed up ({why}); earlier backups are kept")
     } else {
         s
     }
@@ -1488,6 +1495,9 @@ mod tests {
         assert!(plain(&e).starts_with("new backups are paused"));
         let e = anyhow::anyhow!("another backup or prune is running (123 backup)");
         assert!(plain(&e).contains("try again in a few minutes"));
+        let e = anyhow::anyhow!("{} (Permission denied (os error 13))", sparepact_backup::backup::UNREADABLE_FOLDER);
+        assert!(plain(&e).starts_with("Sparepact can't read this folder, so it wasn't backed up ("), "{}", plain(&e));
+        assert!(plain(&e).ends_with("earlier backups are kept"));
     }
 
     fn header(source: &str, device: Option<&str>) -> SnapshotHeader {

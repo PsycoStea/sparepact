@@ -137,7 +137,12 @@ impl Walk<'_> {
         // The same listing as the backup's, or the two would disagree about
         // which files moved.
         let ids = dir_ids(abs);
-        // An unreadable folder is reported by the backup itself.
+        // An unreadable folder is reported by the backup itself; the folder
+        // itself is an error, so the backup runs (and fails) now, instead of
+        // its entries counting as removed.
+        if rel.is_empty() {
+            fs::read_dir(abs)?;
+        }
         for child in fs::read_dir(abs).into_iter().flatten().filter_map(Result::ok) {
             let os_name = child.file_name();
             let Some(name) = os_name.to_str() else { continue };

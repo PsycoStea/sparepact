@@ -2580,3 +2580,32 @@ fn forgetting_a_folder_deletes_only_that_computers_history() {
         assert_eq!(want, tree(&to));
     }
 }
+
+/// A folder that can no longer be read (a permission taken away, like a Mac
+/// asking again after an update) fails the backup: saved, it would be an
+/// empty latest backup, as if every file had been deleted.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_folder_fails_and_saves_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let e = env();
+    let (_, h, s) = backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
+    assert!(s.files > 0 && h.skipped.is_empty());
+    std::fs::set_permissions(&e.src, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let unreadable = std::fs::read_dir(&e.src).is_err();
+    let p = sparepact_backup::hold::pending(&e.repo, &e.key, &e.src, &opts());
+    let r = backup(&e.repo, &e.key, &e.src, &opts(), t0() + 60);
+    std::fs::set_permissions(&e.src, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if !unreadable {
+        return; // root ignores permissions
+    }
+    let p = p.unwrap();
+    assert!(p.must_run, "the small-change check doesn't hold it back as removals: {p:?}");
+    let err = format!("{:#}", r.expect_err("the backup fails"));
+    assert!(err.starts_with(sparepact_backup::backup::UNREADABLE_FOLDER), "{err}");
+    assert_eq!(e.repo.snapshots().unwrap().len(), 1, "no new (empty) snapshot");
+    // Readable again: backs up as before, nothing lost.
+    let (_, h2, s2) = backup(&e.repo, &e.key, &e.src, &opts(), t0() + 120).unwrap();
+    assert_eq!(listing(&e, &h2).len(), listing(&e, &h).len());
+    assert!(!s2.new_snapshot || s2.files == s.files);
+}

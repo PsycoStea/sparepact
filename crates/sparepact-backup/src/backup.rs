@@ -490,6 +490,10 @@ impl Walker<'_> {
 
         let mut children = match fs::read_dir(abs) {
             Ok(rd) => rd.filter_map(Result::ok).collect::<Vec<_>>(),
+            // The folder itself: saved as empty, its backup would look like
+            // everything was deleted (a permission taken away, such as a Mac
+            // asking again after an update). A failed run says so instead.
+            Err(e) if rel.is_empty() => bail!("{UNREADABLE_FOLDER} ({e})"),
             Err(e) => {
                 self.skipped.push(format!("{}: {e}", display(rel)));
                 Vec::new()
@@ -941,6 +945,9 @@ pub(crate) fn same_file(prev: &Entry, cur: &Entry, size: u64) -> Same {
     }
     if (prev.ino, prev.ctime_ns) == (cur.ino, cur.ctime_ns) { Same::Unchanged } else { Same::Recheck }
 }
+
+/// The error when the backed-up folder itself can't be listed.
+pub const UNREADABLE_FOLDER: &str = "can't read the folder itself";
 
 fn display(rel: &str) -> &str {
     if rel.is_empty() { "." } else { rel }
