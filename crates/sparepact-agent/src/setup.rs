@@ -233,7 +233,11 @@ pub async fn join(
     dev.check()?;
     let reg = dev.registration();
     if reg.can_backup && master.is_none() {
-        bail!("a device that backs up needs the account's master key: give the recovery kit (or set it up without backing up: untick \"back up folders on this device\", or `--no-backup`)");
+        bail!(
+            "a device that backs up needs the account's recovery kit: it carries the key your backups are encrypted with. \
+             Lost it? Make a new one on a device that's already set up: open Sparepact there, Devices, Recovery kit \
+             (or `sparepact-agent recovery-kit`). Or set this one up without backing up: untick \"back up folders on this device\", or `--no-backup`"
+        );
     }
     let key = DeviceKey::generate();
     let coord = Coordinator::new(coordinator, DeviceKey::from_bytes(key.to_bytes()));

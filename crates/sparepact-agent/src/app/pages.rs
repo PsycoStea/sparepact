@@ -3358,7 +3358,7 @@ fn setup_form(me: &Me, flow: Flow, f: Option<&SetupForm>, error: Option<&str>) -
             format!(
                 r#"<h1>Add this computer</h1><p class="lead">On a computer that's already set up, open Devices and choose "Show a code". The code works for a few minutes.</p><form class="formcard" method="post" action="/setup/join">{c}
 <div class="field"><label class="stack">Code <input class="short" type="text" name="code" value="{}" inputmode="numeric" autocomplete="off" required></label></div>
-<div class="field"><label class="stack">Recovery kit <input class="wide" type="text" name="kit" value="{}" placeholder="SPR1-…" autocomplete="off"></label><p class="hint">Needed to back up from this computer: it carries the key your backups are encrypted with. Not needed for a computer that only donates.</p></div>
+<div class="field"><label class="stack">Recovery kit <input class="wide" type="text" name="kit" value="{}" placeholder="SPR1-…" autocomplete="off"></label><p class="hint">Needed to back up from this computer: it carries the key your backups are encrypted with. Not needed for a computer that only donates. Lost it? Make a new one on your other computer: Devices, Recovery kit.</p></div>
 {name_field}{backup_field}{advanced}<div class="formacts"><button>Add this computer</button>{back}</div></form>"#,
                 v(|f| &f.code),
                 v(|f| &f.kit)

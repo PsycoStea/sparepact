@@ -15,6 +15,10 @@ use sparepact_agent::update::{Manifest, RELEASE_KEYS};
 
 const TEMPLATE: &str = include_str!("../../../packaging/download/index.html");
 const DOCKER_IMAGE: &str = "psycostea/sparepact-agent";
+/// Where the files are served. Links are absolute because the coordinator also
+/// serves this page at `/download` (no slash), where a relative link would
+/// point at the site root; its CSP blocks `<base>`.
+const AT: &str = "/download/";
 /// Whether the page offers the Docker image. Off since 2026-10-20: the Docker Hub
 /// repository is private, so `docker pull` fails for everyone but the owner.
 /// Turn it back on when the image is public (or hosted somewhere people can pull from).
@@ -50,13 +54,13 @@ fn render(m: &Manifest, dir: &Path, key: &str) -> Result<String> {
         write!(
             s,
             r#"<section id="windows"><h2>Windows</h2>
-<a class="button" href="{setup}">Download for Windows</a> <span class="muted">Windows 10 and 11, 64-bit · {}</span>
+<a class="button" href="{AT}{setup}">Download for Windows</a> <span class="muted">Windows 10 and 11, 64-bit · {}</span>
 <ol><li>Open the installer. Windows says it protected your PC, because the installer isn't signed yet: click <b>More info</b>, then <b>Run anyway</b>.</li>
 <li>Sparepact opens when it's done: enter your email and invite code.</li></ol>"#,
             size(&setup)
         )?;
         if let Some(exe) = plain("x86_64-windows") {
-            write!(s, r#"<details><summary>Without the installer</summary><p>The program on its own: <a href="{exe}">{exe}</a> ({}).</p></details>"#, size(&exe))?;
+            write!(s, r#"<details><summary>Without the installer</summary><p>The program on its own: <a href="{AT}{exe}">{exe}</a> ({}).</p></details>"#, size(&exe))?;
         }
         s.push_str("</section>\n");
     }
@@ -67,8 +71,8 @@ fn render(m: &Manifest, dir: &Path, key: &str) -> Result<String> {
         write!(
             s,
             r#"<section id="mac"><h2>Mac</h2>
-<a class="button" href="{pkg}">Download for Mac</a> <span class="muted">Apple Silicon (M1 and later) · {}</span>
-<ol><li>Open the downloaded file. macOS warns that it can't check the developer: click <b>Cancel</b> (not Move to Bin).</li>
+<a class="button" href="{AT}{pkg}">Download for Mac</a> <span class="muted">Apple Silicon (M1 and later) · {}</span>
+<ol><li>Open the downloaded file. macOS says it can't check the file is free of malware: click <b>Done</b> (not Move to Bin).</li>
 <li>Open System Settings → Privacy &amp; Security, scroll down and click <b>Open Anyway</b>. You'll need an administrator password.</li>
 <li>Sparepact opens when it's done: enter your email and invite code.</li></ol>
 </section>
@@ -88,7 +92,7 @@ fn render(m: &Manifest, dir: &Path, key: &str) -> Result<String> {
         if !debs.is_empty() {
             s.push_str("<p>Debian, Ubuntu, Raspberry Pi OS and others based on them:</p>");
             for (name, label) in &debs {
-                write!(s, r#"<a class="button" href="{name}">.deb for {label}</a> "#)?;
+                write!(s, r#"<a class="button" href="{AT}{name}">.deb for {label}</a> "#)?;
             }
             let example = &debs[0].0;
             write!(
@@ -101,7 +105,7 @@ fn render(m: &Manifest, dir: &Path, key: &str) -> Result<String> {
         if !plains.is_empty() {
             s.push_str("<details><summary>Other distributions: the program on its own</summary><p>");
             for p in &plains {
-                write!(s, r#"<a href="{p}">{p}</a> ({})<br>"#, size(p))?;
+                write!(s, r#"<a href="{AT}{p}">{p}</a> ({})<br>"#, size(p))?;
             }
             s.push_str("Needs glibc 2.31 or later. Start it with <code>sparepact-agent run</code> and keep it running (for example as a systemd user service), then open <code>sparepact-agent app</code> to set it up.</p></details>");
         }
@@ -131,7 +135,7 @@ fn render(m: &Manifest, dir: &Path, key: &str) -> Result<String> {
         write!(
             s,
             r#"<section id="check"><h2>Check your download</h2>
-<p><a href="SHA256SUMS">SHA256SUMS</a> lists every file of this release with its checksum, and is <a href="SHA256SUMS.minisig">signed</a> with Sparepact's release key. With <a href="https://jedisct1.github.io/minisign/">minisign</a> installed, in the folder you downloaded to:</p>
+<p><a href="{AT}SHA256SUMS">SHA256SUMS</a> lists every file of this release with its checksum, and is <a href="{AT}SHA256SUMS.minisig">signed</a> with Sparepact's release key. With <a href="https://jedisct1.github.io/minisign/">minisign</a> installed, in the folder you downloaded to:</p>
 <pre>minisign -Vm SHA256SUMS -P {key}
 sha256sum -c --ignore-missing SHA256SUMS</pre>
 <p class="muted">On a Mac use <code>shasum -a 256 -c --ignore-missing SHA256SUMS</code>. Release signing key: <code>{key}</code>"#
