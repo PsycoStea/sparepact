@@ -554,12 +554,12 @@ async fn real_main() -> Result<()> {
                 None => state.config.folders.clone(),
             };
             let mut failed = 0;
-            let waiting = |p: &Path| println!("{}: waiting for another backup or cleanup on this device to finish…", p.display());
+            let waiting = |p: &Path| println!("{}: waiting for another backup or cleanup on this device to finish…", autobackup::shown_path(p));
             for (path, outcome) in autobackup::run_now(&state, &folders, &waiting).await {
                 let r = match outcome {
                     Ok(r) => r,
                     Err(e) => {
-                        println!("{}: FAILED: {}", path.display(), autobackup::plain(&e));
+                        println!("{}: FAILED: {}", autobackup::shown_path(&path), autobackup::plain(&e));
                         failed += 1;
                         continue;
                     }
@@ -570,9 +570,9 @@ async fn real_main() -> Result<()> {
                 }
                 let secs = r.elapsed.as_secs_f64();
                 if s.new_snapshot {
-                    println!("snapshot {} of {} in {secs:.1}s", r.snapshot.id, r.header.source);
+                    println!("snapshot {} of {} in {secs:.1}s", r.snapshot.id, autobackup::shown_path(Path::new(&r.header.source)));
                 } else {
-                    println!("{}: no changes since snapshot {} (checked in {secs:.1}s)", path.display(), r.snapshot.id);
+                    println!("{}: no changes since snapshot {} (checked in {secs:.1}s)", autobackup::shown_path(&path), r.snapshot.id);
                 }
                 println!(
                     "  {} files ({:.1} MB), {} folders, {}{} skipped{}, {} left out by skip patterns | {} unchanged{}, {} deduplicated, {} packed ({:.1} MB){}",
@@ -635,7 +635,7 @@ async fn real_main() -> Result<()> {
             match cmd {
                 FolderCmd::Add { path, skip, no_builtin_skips } => {
                     let path = autobackup::add_folder(&mut state, &path, skip, !no_builtin_skips)?;
-                    println!("added {}: the service backs it up within a minute, then every {} min", path.display(),
+                    println!("added {}: the service backs it up within a minute, then every {} min", autobackup::shown_path(&path),
                         state.config.backup_interval_secs.unwrap_or(autobackup::DEFAULT_INTERVAL_SECS) / 60);
                     println!("(back it up right now: sparepact-agent backup)");
                 }
@@ -651,7 +651,7 @@ async fn real_main() -> Result<()> {
                     println!("checked every {every} min; uploads only when something changed{}",
                         if every >= autobackup::DEFAULT_INTERVAL_SECS / 60 { "; small changes (under 4 MB) wait up to 4 h (`sparepact-agent backup` sends them now)" } else { "" });
                     for f in &state.config.folders {
-                        println!("{}", f.path.display());
+                        println!("{}", autobackup::shown_path(&f.path));
                         let mut skips = f.skip.clone();
                         if f.builtin_skips {
                             skips.push(format!("(built-in: {})", sparepact_backup::backup::BUILTIN_SKIPS.join(" ")));

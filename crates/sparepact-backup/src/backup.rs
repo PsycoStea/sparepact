@@ -29,7 +29,7 @@ use anyhow::{Context, Result, bail};
 use sparepact_core::{EncodeOptions, MasterKey, keys::random_bytes, suite::DEFAULT_BLOCK_LEN};
 
 use crate::{
-    fsmeta::{LinkOf, attrs, dir_ids, ino_ctime, link_of, mode, mtime, online_only},
+    fsmeta::{LinkOf, attrs, dir_ids, ino_ctime, link_of, mode, mtime, online_only, windows_own},
     repo::SnapshotIndex,
     repo::{Repo, SnapshotRef, source_tag},
     store::{BlockId, BlockKind, BlockSink, BlockStore, parse_block_id},
@@ -637,6 +637,7 @@ impl Walker<'_> {
                         self.stats.links += 1;
                         self.push(Entry { mode: None, attrs: None, ino: None, ctime_ns: None, link: Some(link), ..base });
                     }
+                    Ok(LinkOf::Junction) if windows_own(&meta) => self.stats.excluded += 1,
                     Ok(LinkOf::Junction) => {
                         self.skipped.push(format!("{child_rel}: a junction (a Windows folder link); junctions are not backed up"))
                     }

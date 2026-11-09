@@ -171,6 +171,21 @@ pub(crate) fn attrs(_: &Metadata) -> Option<u32> {
     None
 }
 
+/// Windows' own links, such as `My Music` in Documents (left for old
+/// programs): hidden and system. A junction like that is never anyone's
+/// files, so a backup leaves it out without reporting it.
+#[cfg(windows)]
+pub(crate) fn windows_own(meta: &Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const HIDDEN_SYSTEM: u32 = 0x2 | 0x4;
+    meta.file_attributes() & HIDDEN_SYSTEM == HIDDEN_SYSTEM
+}
+
+#[cfg(not(windows))]
+pub(crate) fn windows_own(_: &Metadata) -> bool {
+    false
+}
+
 /// What a symbolic link found by the walk is (research/symlinks.md).
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum LinkOf {

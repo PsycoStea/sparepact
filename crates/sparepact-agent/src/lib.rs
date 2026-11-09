@@ -118,8 +118,30 @@ pub async fn device_endpoint(key: &DeviceKey, alpns: Vec<Vec<u8>>) -> Result<End
 /// device's key at once while the daemon is up.
 pub async fn ephemeral_endpoint() -> Result<Endpoint> {
     let ep = builder().bind().await.map_err(|e| anyhow!("starting iroh endpoint: {e:#}"))?;
+    // Cut off while coming online (the service pausing aborts the backup
+    // scheduler mid-pass), nothing else holds it yet: close it, rather than
+    // have iroh log an error for an endpoint dropped unclosed.
+    let guard = CloseOnDrop(Some(ep.clone()));
     ep.online().await;
+    guard.disarm();
     Ok(ep)
+}
+
+/// Closes the endpoint (in the background) if dropped before `disarm`.
+struct CloseOnDrop(Option<Endpoint>);
+
+impl CloseOnDrop {
+    fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for CloseOnDrop {
+    fn drop(&mut self) {
+        if let (Some(ep), Ok(rt)) = (self.0.take(), tokio::runtime::Handle::try_current()) {
+            rt.spawn(async move { ep.close().await });
+        }
+    }
 }
 
 pub fn dial_info(ep: &Endpoint) -> DialInfo {
@@ -252,6 +274,24 @@ pub async fn pinned_coordinator_key(state: &state::State, coord: &coord::Coordin
 #[cfg(test)]
 mod net_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_endpoint_cut_off_coming_online_is_closed() {
+        let ep = builder().bind().await.unwrap();
+        drop(CloseOnDrop(Some(ep.clone())));
+        let closed = async {
+            while !ep.is_closed() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), closed).await.expect("dropped guard closes it");
+
+        let ep = builder().bind().await.unwrap();
+        CloseOnDrop(Some(ep.clone())).disarm();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!ep.is_closed(), "a disarmed guard leaves it open");
+        ep.close().await;
+    }
 
     fn a(s: &str) -> std::net::SocketAddr {
         s.parse().unwrap()

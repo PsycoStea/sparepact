@@ -218,6 +218,23 @@ pub fn folder_key(p: &Path) -> String {
     p.to_string_lossy().into_owned()
 }
 
+/// A path as shown to people: Windows' long-path form (`\\?\C:\x`, what
+/// `canonicalize` returns there) without its prefix.
+pub fn shown_path(p: &Path) -> String {
+    let s = p.display().to_string();
+    match s.strip_prefix(r"\\?\UNC\") {
+        Some(share) => format!(r"\\{share}"),
+        None => s.strip_prefix(r"\\?\").map_or(s.clone(), str::to_string),
+    }
+}
+
+/// Whether `given` (as typed, or copied from `status`) names the folder
+/// `stored`: the same path, or the same once Windows' prefix is dropped (a
+/// folder that's gone can't be canonicalized back to it).
+fn same_folder(stored: &Path, given: &Path) -> bool {
+    stored == given || shown_path(stored) == shown_path(given)
+}
+
 /// The account's repository on the network, with its own endpoint (close it
 /// when done).
 /// `lane`: `Own` for backups and pruning, `Free` for restores the user
@@ -1081,7 +1098,7 @@ pub fn add_folder(state: &mut State, path: &Path, skip: Vec<String>, builtin_ski
 pub fn remove_folder(state: &mut State, path: &Path) -> Result<()> {
     let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let before = state.config.folders.len();
-    state.config.folders.retain(|f| f.path != path);
+    state.config.folders.retain(|f| !same_folder(&f.path, &path));
     if state.config.folders.len() == before {
         bail!("{} isn't backed up", path.display());
     }
@@ -1092,7 +1109,7 @@ pub fn remove_folder(state: &mut State, path: &Path) -> Result<()> {
 /// built-in list. Returns the folder's own patterns.
 pub fn set_skip(state: &mut State, path: &Path, pattern: Option<&str>, remove: bool, builtin: Option<bool>) -> Result<Vec<String>> {
     let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    let Some(f) = state.config.folders.iter_mut().find(|f| f.path == path) else {
+    let Some(f) = state.config.folders.iter_mut().find(|f| same_folder(&f.path, &path)) else {
         bail!("{} isn't backed up", path.display());
     };
     if let Some(p) = pattern.map(str::trim).filter(|p| !p.is_empty()) {
@@ -1193,7 +1210,7 @@ pub fn describe(state: &State, t: i64) -> Vec<String> {
         let st = statuses.folders.get(&folder_key(&f.path)).cloned().unwrap_or_default();
         let mut line = format!(
             "  {}  last good backup {}",
-            f.path.display(),
+            shown_path(&f.path),
             st.last_ok.map_or("never".to_string(), ago)
         );
         if st.last_ok.is_some() {
@@ -1378,6 +1395,22 @@ mod tests {
             order.push(next.path.to_string_lossy().into_owned());
         }
         assert_eq!(order, ["/new", "/a", "/b"]);
+    }
+
+    #[test]
+    fn a_folder_is_found_by_the_path_status_shows() {
+        let t = tempfile::tempdir().unwrap();
+        let mut state = State::create(t.path(), crate::state::tests::cfg(), &sparepact_protocol::auth::DeviceKey::generate(), None).unwrap();
+        let f = |p: &str| FolderConfig { path: PathBuf::from(p), skip: Vec::new(), builtin_skips: true };
+        state.config.folders = vec![f(r"\\?\C:\Users\Ann\Documents"), f(r"\\?\UNC\nas\photos")];
+        assert_eq!(shown_path(&state.config.folders[0].path), r"C:\Users\Ann\Documents");
+        assert_eq!(shown_path(&state.config.folders[1].path), r"\\nas\photos");
+        // Gone from the disk, so not canonicalized: still matched by the shown form.
+        assert_eq!(set_skip(&mut state, Path::new(r"C:\Users\Ann\Documents"), Some("*.iso"), false, None).unwrap(), ["*.iso"]);
+        remove_folder(&mut state, Path::new(r"\\nas\photos")).unwrap();
+        remove_folder(&mut state, Path::new(r"C:\Users\Ann\Documents")).unwrap();
+        assert!(state.config.folders.is_empty());
+        assert!(remove_folder(&mut state, Path::new(r"C:\Users\Ann\Documents")).is_err());
     }
 
     #[test]

@@ -22,7 +22,7 @@ use sparepact_protocol::{AccountStatus, DeviceList, LeaveStatus, LinkCode, Pendi
 use super::{Asking, Ctx, Job, Me, RestoreJob, esc, html, level_name, see_other, shell, shell_bare, star_row};
 use crate::{
     account_actions,
-    autobackup,
+    autobackup::{self, shown_path},
     coord::Coordinator,
     donate::{self, LocationChange},
     limits::{self, Days, Rate},
@@ -130,16 +130,6 @@ fn files_text(n: u64) -> String {
 }
 
 /// A folder as Home names it: its last part.
-/// A path as shown to people: Windows' long-path form (`\\?\C:\x`, what
-/// `canonicalize` returns there) without its prefix.
-fn shown_path(p: &Path) -> String {
-    let s = p.display().to_string();
-    match s.strip_prefix(r"\\?\UNC\") {
-        Some(share) => format!(r"\\{share}"),
-        None => s.strip_prefix(r"\\?\").map_or(s.clone(), str::to_string),
-    }
-}
-
 fn folder_name(p: &Path) -> String {
     p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned())
 }

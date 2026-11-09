@@ -746,6 +746,28 @@ fn junctions_are_reported_not_followed() {
     assert!(!listing(&e, &h).contains_key("junction"));
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_own_junctions_are_left_out_quietly() {
+    // Like Documents' My Music, My Pictures and My Videos: hidden and system.
+    let e = env();
+    let run = |args: &[&std::ffi::OsStr]| {
+        let st = std::process::Command::new("cmd").arg("/C").args(args).output().unwrap();
+        assert!(st.status.success(), "{st:?}");
+    };
+    let link = e.src.join("My Music");
+    run(&["mklink".as_ref(), "/J".as_ref(), link.as_os_str(), e.src.join("x").as_os_str()]);
+    // /L: the link's own attributes, not its target's.
+    run(&["attrib".as_ref(), "+H".as_ref(), "+S".as_ref(), "/L".as_ref(), link.as_os_str()]);
+    let (_, h, s) = backup(&e.repo, &e.key, &e.src, &opts(), t0()).unwrap();
+    assert_eq!((s.links, s.skipped, s.excluded), (0, 0, 1), "{:?}", h.skipped);
+    assert!(h.skipped.is_empty(), "{:?}", h.skipped);
+    assert!(!listing(&e, &h).contains_key("My Music"));
+    // Nothing for the small-change check to send either.
+    let p = sparepact_backup::hold::pending(&e.repo, &e.key, &e.src, &opts()).unwrap();
+    assert!(p.is_empty(), "{p:?}");
+}
+
 #[test]
 fn many_files_restore_in_batches() {
     let e = env();
