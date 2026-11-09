@@ -329,15 +329,17 @@ fn host_ok(headers: &HeaderMap, port: u16) -> bool {
 /// installer made, else the command. Shown when a link is wrong or an old
 /// tab's session is gone (sessions don't survive a restart or an update).
 pub fn how_to_open() -> String {
-    open_hint(std::env::consts::OS, crate::update::package().as_deref())
+    open_hint(std::env::consts::OS, crate::update::package().as_deref(), Path::new(crate::update::DESKTOP_DEB_BIN).exists())
 }
 
-fn open_hint(os: &str, package: Option<&str>) -> String {
+/// `desktop_app`: the `sparepact` deb's app is installed (it brings the menu
+/// entry; the agent's own deb has none from the desktop app on).
+fn open_hint(os: &str, package: Option<&str>, desktop_app: bool) -> String {
     match (os, package) {
         (_, Some("docker")) => "Get a new link with <code>docker exec &lt;container&gt; sparepact-agent app --print</code>.".into(),
         ("macos", _) => "Open Sparepact from your Applications folder.".into(),
         ("windows", _) => "Open Sparepact from the Start menu.".into(),
-        (_, Some("deb")) => "Open Sparepact from your applications menu (the <code>sparepact</code> app package), or run <code>sparepact-agent app</code>.".into(),
+        (_, Some("deb")) if desktop_app => "Open Sparepact from your applications menu, or run <code>sparepact-agent app</code>.".into(),
         _ => "Open Sparepact with <code>sparepact-agent app</code>.".into(),
     }
 }
@@ -769,10 +771,12 @@ mod tests {
 
     #[test]
     fn refusals_name_the_shortcut_each_install_made() {
-        assert!(open_hint("macos", None).contains("Applications folder"));
-        assert!(open_hint("windows", None).contains("Start menu"));
-        assert!(open_hint("linux", Some("deb")).contains("applications menu (the <code>sparepact</code> app package)"));
-        assert!(open_hint("linux", Some("docker")).contains("docker exec"));
-        assert!(open_hint("linux", None).contains("<code>sparepact-agent app</code>"));
+        assert!(open_hint("macos", None, false).contains("Applications folder"));
+        assert!(open_hint("windows", None, false).contains("Start menu"));
+        assert!(open_hint("linux", Some("deb"), true).contains("applications menu"));
+        // The agent's deb alone has no menu entry: the command.
+        assert_eq!(open_hint("linux", Some("deb"), false), "Open Sparepact with <code>sparepact-agent app</code>.");
+        assert!(open_hint("linux", Some("docker"), false).contains("docker exec"));
+        assert!(open_hint("linux", None, false).contains("<code>sparepact-agent app</code>"));
     }
 }
