@@ -1,0 +1,8 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "agent-pages-print",
+  "description": "The agent's pages on this computer may print (WKWebView routes window.print() through Tauri); nothing else is open to them.",
+  "windows": ["main"],
+  "remote": { "urls": ["http://127.0.0.1:*/*"] },
+  "permissions": ["core:webview:allow-print"]
+}
