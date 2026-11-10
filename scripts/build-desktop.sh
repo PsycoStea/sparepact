@@ -17,7 +17,10 @@
 # --locked: a Cargo.lock that doesn't match fails here, not after the
 # release's clean-tree check. The images (packaging/desktop/Containerfile.*)
 # are built when missing (~5 minutes each, ~1.4 GB); the build itself needs
-# ~2.5 GB in crates/sparepact-desktop/target-<os> (rebuildable).
+# ~2.5 GB in crates/sparepact-desktop/target-<os>, deleted once the binaries
+# are copied out (the build machine's disk can't hold both OSes' builds beside the
+# agent's; each run is a cold build, ~5-7 minutes). SPAREPACT_KEEP_DESKTOP_TARGET=1
+# keeps it for repeated local builds.
 set -euo pipefail
 
 [[ $# == 3 ]] || { echo "usage: $0 <version> <linux|windows> <out dir>" >&2; exit 2; }
@@ -60,12 +63,14 @@ if [[ $os == linux ]]; then
   said="$(in_box localhost/sparepact-desktop-build:deb12 target-linux target-linux/release/sparepact-desktop --version)"
   [[ "$said" == "sparepact-desktop $version" ]] || { echo "the Linux app says '$said', not $version" >&2; exit 1; }
   cp "$crate/target-linux/release/sparepact-desktop" "$out/"
+  [[ -n "${SPAREPACT_KEEP_DESKTOP_TARGET:-}" ]] || rm -rf "$crate/target-linux"
   echo "$out/sparepact-desktop"
 else
   image localhost/sparepact-desktop-build:win Containerfile.windows
   in_box localhost/sparepact-desktop-build:win target-win cargo build --release --locked --target x86_64-pc-windows-gnu >&2
   rel="$crate/target-win/x86_64-pc-windows-gnu/release"
   cp "$rel/sparepact-desktop.exe" "$rel/WebView2Loader.dll" "$out/"
+  [[ -n "${SPAREPACT_KEEP_DESKTOP_TARGET:-}" ]] || rm -rf "$crate/target-win"
   echo "$out/sparepact-desktop.exe"
   echo "$out/WebView2Loader.dll"
 fi
