@@ -5,7 +5,18 @@
 # the agent in a folder they own so it can update itself.
 set -u
 LABEL=org.sparepact.agent
-SEED=/Applications/Sparepact.app/Contents/Resources/sparepact-agent
+APP=/Applications/Sparepact.app
+SEED=$APP/Contents/Resources/sparepact-agent
+
+# The bundle at $APP must be the one this package just put there: Installer
+# can leave another Sparepact.app in place (a different identifier) and put
+# this one elsewhere, and everything below works on $APP. Touch nothing then.
+id=""
+[ -f "$APP/Contents/Info.plist" ] && id=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Contents/Info.plist" 2>/dev/null)
+if [ "$id" != org.sparepact.desktop ] || [ ! -x "$APP/Contents/MacOS/sparepact-desktop" ] || [ ! -x "$SEED" ]; then
+  echo "Sparepact: $APP isn't the app this installer carries (identifier '${id}'); nothing was changed. Move $APP to the Bin and run the installer again." >&2
+  exit 1
+fi
 
 user=$(stat -f %Su /dev/console)
 case "$user" in
@@ -93,10 +104,10 @@ as_user rm -f "${state:-$home/Library/Application Support/sparepact}/app.json"
 
 # The launcher script the app replaced (Sparepact before the desktop app);
 # Installer may leave it in the bundle.
-rm -f /Applications/Sparepact.app/Contents/MacOS/Sparepact
+rm -f "$APP/Contents/MacOS/Sparepact"
 
 # 6 + 7. Start it in the user's session and open the app there (it finds the
 # agent through the LaunchAgent written above and waits for it to start).
 launchctl bootstrap "gui/$uid" "$plist" || exit 1
-launchctl asuser "$uid" sudo -u "$user" open /Applications/Sparepact.app
+launchctl asuser "$uid" sudo -u "$user" open "$APP"
 exit 0

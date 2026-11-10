@@ -37,6 +37,14 @@ pkgbuild --analyze --root "$root" "$work/component.plist" >&2
 # (Newer pkgbuild leaves the key out; add it either way.)
 /usr/libexec/PlistBuddy -c "Delete :0:BundleIsRelocatable" "$work/component.plist" 2>/dev/null || true
 /usr/libexec/PlistBuddy -c "Add :0:BundleIsRelocatable bool false" "$work/component.plist"
+# Replace the Sparepact.app already there even when its identifier differs
+# (0.2.38-0.2.40 shipped org.sparepact.app, the browser launcher). With the
+# default (strict) Installer keeps that bundle and puts this one in
+# /Applications/Sparepact.localized/ instead, decided before preinstall runs
+# (found in stage 4, docs/research/desktop-app.md; a dummy-bundle lab showed
+# strict relocating and false replacing in place).
+/usr/libexec/PlistBuddy -c "Delete :0:BundleHasStrictIdentifier" "$work/component.plist" 2>/dev/null || true
+/usr/libexec/PlistBuddy -c "Add :0:BundleHasStrictIdentifier bool false" "$work/component.plist"
 pkgbuild --root "$root" --component-plist "$work/component.plist" --scripts "$repo/packaging/mac/scripts" \
   --identifier org.sparepact.pkg --version "$version" --install-location /Applications --ownership recommended \
   "$work/sparepact-component.pkg" >&2
