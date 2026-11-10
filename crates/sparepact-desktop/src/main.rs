@@ -114,11 +114,6 @@ fn main() {
             sh.log.line(format!("start {} os={} state={}", env!("CARGO_PKG_VERSION"), std::env::consts::OS, state.display()));
             app.manage(sh.clone());
             let win = window(app, &sh)?;
-            if let Ok(u) = win.url()
-                && (u.scheme(), u.host_str()) != (sh.own.scheme(), sh.own.host_str())
-            {
-                sh.log.line(format!("own screens at {} (expected {OWN})", logic::bare(&u)));
-            }
             std::thread::spawn(move || follow_agent(&win, &sh, &state));
             Ok(())
         })
