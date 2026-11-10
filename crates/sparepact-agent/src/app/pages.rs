@@ -3204,6 +3204,13 @@ fn kit_lead(backs_up: bool) -> &'static str {
     }
 }
 
+/// `GET /kit`: a new kit is shown only in answer to its button and isn't
+/// kept, so an address left on it (the desktop app logging in again after a
+/// restart goes back to the page it was on) goes to Devices, where the button is.
+pub async fn kit_page(_me: Me) -> Response {
+    see_other("/devices")
+}
+
 pub async fn new_kit(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<CsrfOnly>) -> Response {
     checked!(ctx, me, f.csrf);
     let Some(state) = load(&ctx) else { return see_other("/setup") };

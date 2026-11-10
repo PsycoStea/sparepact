@@ -279,7 +279,7 @@ fn router(ctx: Ctx) -> Router {
         .route("/delete-account/cancel", post(pages::delete_account_cancel))
         .route("/log", get(pages::log))
         .route("/pending/cancel", post(pages::pending_cancel))
-        .route("/kit", post(pages::new_kit))
+        .route("/kit", get(pages::kit_page).post(pages::new_kit))
         .route("/updates", post(pages::updates))
         .route("/setup", get(pages::setup))
         .route("/setup/create", post(pages::setup_create))

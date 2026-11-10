@@ -111,6 +111,11 @@ async fn login_goes_back_to_the_page_the_desktop_app_was_on() {
     // A wrong secret goes nowhere, `next` or not.
     let r = req(&app, "GET", "/login?t=nope&next=%2Fdevices", HOST, None, &[]).await;
     assert_eq!((r.status, r.location, r.cookie), (StatusCode::FORBIDDEN, None, None));
+    // The one page a button's answer leaves the address on (a new kit at
+    // POST /kit): coming back to it goes to Devices, not "method not allowed".
+    let cookie = login(&app, &secret).await;
+    let r = req(&app, "GET", "/kit", HOST, Some(&cookie), &[]).await;
+    assert_eq!((r.status, r.location.as_deref()), (StatusCode::SEE_OTHER, Some("/devices")));
 }
 
 #[tokio::test]
