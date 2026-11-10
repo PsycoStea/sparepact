@@ -12,10 +12,37 @@ pub const LABEL: &str = "org.sparepact.agent";
 pub const APP: &str = "/Applications/Sparepact.app";
 /// The package's receipt (`pkgutil --pkgs`).
 pub const PKG_ID: &str = "org.sparepact.pkg";
+/// Launch Services' tool, to forget the app once it's deleted.
+#[cfg(target_os = "macos")]
+const LSREGISTER: &str =
+    "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
+/// The desktop app's identifier (crates/sparepact-desktop/tauri.conf.json),
+/// which names its folders in the account's Library.
+pub const DESKTOP_ID: &str = "org.sparepact.desktop";
+/// The desktop app's process name (`Contents/MacOS/sparepact-desktop`).
+pub const DESKTOP_EXE: &str = "sparepact-desktop";
+
+/// What the desktop app's window leaves in an account's Library: its log,
+/// the WebKit data (the agent's login cookie), caches, saved window state.
+/// None of it is the agent's state.
+pub fn desktop_leftovers(home: &Path) -> Vec<std::path::PathBuf> {
+    let lib = home.join("Library");
+    let mut v: Vec<_> = ["Logs", "WebKit", "Caches", "HTTPStorages", "Application Support"]
+        .iter()
+        .map(|d| lib.join(d).join(DESKTOP_ID))
+        .collect();
+    v.push(lib.join("HTTPStorages").join(format!("{DESKTOP_ID}.binarycookies")));
+    v.push(lib.join("Saved Application State").join(format!("{DESKTOP_ID}.savedState")));
+    v.push(lib.join("Preferences").join(format!("{DESKTOP_ID}.plist")));
+    v
+}
 
 #[cfg(target_os = "macos")]
 pub fn run(state: &Path) -> Result<()> {
-    use std::{fs, process::Command};
+    use std::{
+        fs,
+        process::{Command, Stdio},
+    };
 
     use anyhow::Context;
 
@@ -29,8 +56,29 @@ pub fn run(state: &Path) -> Result<()> {
     }
 
     let uid = String::from_utf8(Command::new("id").arg("-u").output()?.stdout)?.trim().to_string();
-    // Stops the service; fails harmlessly if it isn't loaded.
-    let _ = Command::new("launchctl").args(["bootout", &format!("gui/{uid}/{LABEL}")]).status();
+    // The window first (its data folders go below, and it would only show
+    // "isn't running" once the service stops); then the service, which
+    // fails harmlessly if it isn't loaded.
+    let running = || {
+        Command::new("pgrep").args(["-x", "-U", &uid, DESKTOP_EXE]).output().is_ok_and(|o| o.status.success())
+    };
+    if running() {
+        let _ = Command::new("pkill").args(["-x", "-U", &uid, DESKTOP_EXE]).status();
+        for _ in 0..50 {
+            if !running() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        println!("closed the Sparepact window");
+    }
+    let service = plist.exists() || bin.exists() || logs.exists();
+    // (Its "Boot-out failed: 3: No such process" when nothing runs isn't news.)
+    let _ = Command::new("launchctl")
+        .args(["bootout", &format!("gui/{uid}/{LABEL}")])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
     if plist.exists() {
         fs::remove_file(&plist).with_context(|| format!("removing {}", plist.display()))?;
     }
@@ -39,21 +87,39 @@ pub fn run(state: &Path) -> Result<()> {
             fs::remove_dir_all(d).with_context(|| format!("removing {}", d.display()))?;
         }
     }
-    println!("stopped and removed the service, the program ({}) and its logs", bin.display());
+    if service {
+        println!("stopped and removed the service, the program ({}) and its logs", bin.display());
+    }
+    let mut window = false;
+    for p in desktop_leftovers(&home) {
+        let gone = if p.is_dir() { fs::remove_dir_all(&p) } else if p.exists() { fs::remove_file(&p) } else { continue };
+        gone.with_context(|| format!("removing {}", p.display()))?;
+        window = true;
+    }
+    if window {
+        println!("removed the Sparepact window's data and log");
+    }
 
     if Path::new(APP).exists() || receipt {
         // macOS's own administrator window, not `sudo`: it takes any admin's
         // name and password, so it works from a standard account too (sudo
         // only takes this account's password, and only if it's an admin).
-        println!("removing the app shortcut needs an administrator: macOS asks for an admin's name and password");
+        println!("removing {APP} needs an administrator: macOS asks for an admin's name and password");
         let script = format!(
             "do shell script \"/bin/rm -rf '{APP}'; /usr/sbin/pkgutil --forget {PKG_ID} >/dev/null 2>&1; exit 0\" with administrator privileges"
         );
-        let ok = Command::new("osascript").args(["-e", &script]).status().is_ok_and(|s| s.success());
+        // Its own error text ("execution error: User cancelled. (-128)") stays
+        // out of the output; the line below says what happened.
+        let out = Command::new("osascript").args(["-e", &script]).stdin(Stdio::null()).output();
+        let cancelled = out.as_ref().is_ok_and(|o| String::from_utf8_lossy(&o.stderr).contains("(-128)"));
+        let ok = out.is_ok_and(|o| o.status.success());
         if ok && !Path::new(APP).exists() {
+            // Launch Services would keep listing the deleted app otherwise.
+            let _ = Command::new(LSREGISTER).args(["-u", APP]).stdout(Stdio::null()).stderr(Stdio::null()).status();
             println!("removed {APP}");
         } else {
-            println!("not removed; an administrator can do it later in Terminal: sudo rm -rf {APP} && sudo pkgutil --forget {PKG_ID}");
+            let why = if cancelled { "cancelled, so it's still there" } else { "not removed" };
+            println!("{APP}: {why}; run this again, or an administrator can do it in Terminal: sudo rm -rf {APP} && sudo pkgutil --forget {PKG_ID}");
         }
     }
     println!();
@@ -71,4 +137,26 @@ pub fn run(_state: &Path) -> Result<()> {
         bail!("installed from the .deb: remove it with `sudo apt remove sparepact-agent`");
     }
     bail!("this removes the Mac package; on Linux, stop and remove the service you set up");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_leftovers_stay_in_the_apps_own_folders() {
+        let home = Path::new("/Users/someone");
+        let v = desktop_leftovers(home);
+        assert!(v.contains(&home.join("Library/WebKit/org.sparepact.desktop")));
+        assert!(v.contains(&home.join("Library/Logs/org.sparepact.desktop")));
+        assert!(v.contains(&home.join("Library/Caches/org.sparepact.desktop")));
+        for p in &v {
+            // Never the agent's state (Application Support/sparepact) or its
+            // folders (Application Support/Sparepact, Logs/Sparepact): every
+            // path is the app's identifier itself or a file named after it.
+            let name = p.file_name().unwrap().to_str().unwrap();
+            assert!(name == DESKTOP_ID || name.starts_with(&format!("{DESKTOP_ID}.")), "{}", p.display());
+            assert_eq!(p.parent().unwrap().parent().unwrap(), home.join("Library"), "{}", p.display());
+        }
+    }
 }
