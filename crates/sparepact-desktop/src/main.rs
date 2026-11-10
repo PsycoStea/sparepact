@@ -87,11 +87,30 @@ struct Shared {
     saving: Mutex<HashMap<String, PathBuf>>,
 }
 
+/// The release's version: `SPAREPACT_BUILD_VERSION` when a lab build sets
+/// it (as the agent does), else the crate's.
+const VERSION: &str = match option_env!("SPAREPACT_BUILD_VERSION") {
+    Some(v) => v,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--version") {
+        println!("sparepact-desktop {VERSION}");
+        return;
+    }
     let state = logic::state_arg(&args).or_else(launch_agent_state).unwrap_or_else(default_state);
+    // Without WebView2 Tauri shows its own error and ends inside its setup,
+    // never coming back here: check first, and use the browser instead.
+    #[cfg(windows)]
+    if let Err(e) = tauri::webview_version() {
+        in_the_browser(&state, &format!("no WebView2: {e}"));
+        return;
+    }
+    let fallback_state = state.clone();
 
-    tauri::Builder::default()
+    let ran = tauri::Builder::default()
         // Opening Sparepact again brings this window forward.
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
             if let Some(sh) = app.try_state::<Arc<Shared>>() {
@@ -111,14 +130,43 @@ fn main() {
                 page: Mutex::new(None),
                 saving: Mutex::new(HashMap::new()),
             });
-            sh.log.line(format!("start {} os={} state={}", env!("CARGO_PKG_VERSION"), std::env::consts::OS, state.display()));
+            sh.log.line(format!("start {VERSION} os={} state={}", std::env::consts::OS, state.display()));
             app.manage(sh.clone());
             let win = window(app, &sh)?;
             std::thread::spawn(move || follow_agent(&win, &sh, &state));
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("running the app");
+        .run(tauri::generate_context!());
+    if let Err(e) = ran {
+        in_the_browser(&fallback_state, &e.to_string());
+    }
+}
+
+/// The window couldn't start (on Windows: no WebView2): open the agent's
+/// page in the browser instead, as `sparepact-agent app` does, so the
+/// Start menu entry still opens Sparepact (the browser stays a fallback).
+fn in_the_browser(state: &Path, why: &str) {
+    let log = Log::open(fallback_log_dir());
+    log.line(format!("start {VERSION}: the window didn't start ({why}); opening the browser"));
+    let started = Instant::now();
+    while started.elapsed() < START_WAIT {
+        if let Some((port, secret)) = agent_page(state) {
+            if let Err(e) = tauri_plugin_opener::open_url(logic::login_url(port, &secret, None).as_str(), None::<&str>) {
+                log.line(format!("couldn't open the browser: {e}"));
+            }
+            return;
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    log.line(format!("the agent isn't answering (state {})", state.display()));
+}
+
+/// Tauri's log folder for this app, without Tauri (it didn't start).
+fn fallback_log_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    return dirs::home_dir().map(|h| h.join("Library/Logs/org.sparepact.desktop"));
+    #[cfg(not(target_os = "macos"))]
+    return dirs::data_local_dir().map(|d| d.join("org.sparepact.desktop").join("logs"));
 }
 
 fn window(app: &tauri::App, sh: &Arc<Shared>) -> tauri::Result<WebviewWindow> {

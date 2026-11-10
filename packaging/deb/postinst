@@ -50,7 +50,12 @@ if [ "$1" = configure ]; then
       echo "  sudo systemctl enable --now $unit@$u"
     else
       systemctl enable --now "$unit@$u.service"
-      echo "Sparepact is running for $u. Open it from the menu (Sparepact) or with: sparepact-agent app"
+      if [ -x /usr/bin/sparepact-desktop ]; then
+        echo "Sparepact is running for $u. Open it from your applications menu (Sparepact)."
+      else
+        echo "Sparepact is running for $u. Open it with: sparepact-agent app"
+        echo "(On a desktop, install the sparepact package too for the Sparepact app.)"
+      fi
     fi
   fi
 fi

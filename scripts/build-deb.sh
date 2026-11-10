@@ -5,7 +5,8 @@
 #
 # Writes <out dir>/sparepact-agent_<version>_<arch>.deb (the name the agent's
 # update notice gives, update::deb_name). The binary is used as is: the same
-# file the manifest names, built for glibc 2.31 (release.sh).
+# file the manifest names, built for glibc 2.31 (release.sh). The menu entry
+# belongs to the desktop app's package, sparepact (build-desktop-deb.sh).
 set -euo pipefail
 
 [[ $# == 4 ]] || { echo "usage: $0 <version> <amd64|arm64> <binary> <out dir>" >&2; exit 2; }
@@ -21,7 +22,6 @@ chmod 755 "$root"
 
 install -Dm755 "$bin" "$root/usr/bin/sparepact-agent"
 install -Dm644 "$src/sparepact-agent@.service" "$root/usr/lib/systemd/system/sparepact-agent@.service"
-install -Dm644 "$src/sparepact.desktop" "$root/usr/share/applications/sparepact.desktop"
 install -Dm644 "$src/copyright" "$root/usr/share/doc/sparepact-agent/copyright"
 install -d "$root/DEBIAN"
 install -m755 "$src/postinst" "$src/prerm" "$src/postrm" "$root/DEBIAN/"
@@ -34,15 +34,16 @@ Architecture: $arch
 Maintainer: Sparepact <sparepact@psyconet.co.za>
 Installed-Size: $size
 Depends: libc6 (>= 2.31), libgcc-s1 | libgcc1
-Suggests: xdg-utils
+Suggests: sparepact, xdg-utils
 Section: utils
 Priority: optional
 Homepage: https://sparepact.psyconet.co.za/download
 Description: back up your files and donate spare disk space
  Sparepact backs up your folders to other people's computers, encrypted on
  yours first, in exchange for donating spare space on your own. This package
- runs the Sparepact service for the user who installed it and adds the
- Sparepact app (a page in your browser) to the menu.
+ runs the Sparepact service for the user who installed it. On a desktop,
+ install the sparepact package as well for the Sparepact app; without it,
+ the command "sparepact-agent app" opens Sparepact in your browser.
 EOF
 
 mkdir -p "$out"

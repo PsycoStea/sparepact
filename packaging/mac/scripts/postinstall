@@ -91,11 +91,12 @@ PLIST
 # they own is run or followed as root.)
 as_user rm -f "${state:-$home/Library/Application Support/sparepact}/app.json"
 
-# 6 + 7. Start it in the user's session and open the app there.
+# The launcher script the app replaced (Sparepact before the desktop app);
+# Installer may leave it in the bundle.
+rm -f /Applications/Sparepact.app/Contents/MacOS/Sparepact
+
+# 6 + 7. Start it in the user's session and open the app there (it finds the
+# agent through the LaunchAgent written above and waits for it to start).
 launchctl bootstrap "gui/$uid" "$plist" || exit 1
-if [ -n "$state" ]; then
-  launchctl asuser "$uid" sudo -u "$user" "$bin" --state "$state" app --wait 60
-else
-  launchctl asuser "$uid" sudo -u "$user" "$bin" app --wait 60
-fi
+launchctl asuser "$uid" sudo -u "$user" open /Applications/Sparepact.app
 exit 0

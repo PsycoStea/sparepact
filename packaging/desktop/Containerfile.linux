@@ -1,0 +1,6 @@
+# Builds the desktop app (crates/sparepact-desktop) for Linux against the
+# oldest WebKitGTK 4.1 it supports (scripts/build-desktop.sh).
+FROM docker.io/library/debian:12
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libxdo-dev libssl-dev ca-certificates \
+ && rm -rf /var/lib/apt/lists/*

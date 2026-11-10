@@ -1,0 +1,6 @@
+# Cross-builds the desktop app for Windows (x86_64-pc-windows-gnu) with MinGW,
+# on top of the Linux image (build scripts need a host compiler).
+FROM localhost/sparepact-desktop-build:deb12
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 binutils-mingw-w64-x86-64 ca-certificates \
+ && rm -rf /var/lib/apt/lists/*

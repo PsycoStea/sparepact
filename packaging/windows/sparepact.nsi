@@ -2,18 +2,25 @@
 ; scripts/build-windows-installer.sh:
 ;
 ;   makensis -DVERSION=0.2.4 -DAGENT=sparepact-agent.exe -DSERVICE=sparepact-service.exe \
+;            -DAPP=<folder with sparepact-desktop.exe and WebView2Loader.dll> \
 ;            -DOUTFILE=Sparepact-0.2.4-setup.exe sparepact.nsi
 ;
-; Two programs: the service in Program Files (changes only with a new
-; installer) and the agent in the user's %LOCALAPPDATA%\Programs\Sparepact
-; (updates itself). The work is done by sparepact-service's helper commands,
-; which the installer runs elevated.
+; Three programs: the service and the desktop app (docs/research/desktop-app.md)
+; in Program Files (they change only with a new installer), and the agent in
+; the user's %LOCALAPPDATA%\Programs\Sparepact (updates itself). The work is
+; done by sparepact-service's helper commands, which the installer runs
+; elevated.
 ;
 ; /S installs silently (no finish page, so the app isn't opened);
 ; /USERSID=<sid> skips the signed-in-user check (lab, over SSH).
+; -DWV2_CLIENT=<another GUID> (lab builds only) tests a PC without WebView2.
 
-!ifndef VERSION | AGENT | SERVICE | OUTFILE
-  !error "pass -DVERSION -DAGENT -DSERVICE -DOUTFILE"
+!ifndef VERSION | AGENT | SERVICE | APP | OUTFILE
+  !error "pass -DVERSION -DAGENT -DSERVICE -DAPP -DOUTFILE"
+!endif
+; The WebView2 Runtime's EdgeUpdate client (Microsoft's documented check).
+!ifndef WV2_CLIENT
+  !define WV2_CLIENT "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
 !endif
 
 Unicode true
@@ -48,6 +55,7 @@ VIAddVersionKey "LegalCopyright" "AGPL-3.0"
 Var UserSid
 Var AgentDir
 Var StateDir
+Var AppDataDir
 Var RemoveData
 
 !define MUI_ABORTWARNING
@@ -108,8 +116,14 @@ Section "Sparepact"
     Abort
   ${EndIf}
 
+  ; An open window would keep its files in use.
+  nsExec::ExecToLog 'taskkill /f /im sparepact-desktop.exe'
+  Pop $0
+
   SetOutPath "$INSTDIR"
   File "/oname=sparepact-service.exe" "${SERVICE}"
+  File "/oname=sparepact-desktop.exe" "${APP}\sparepact-desktop.exe"
+  File "/oname=WebView2Loader.dll" "${APP}\WebView2Loader.dll"
 
   ; An agent that updated itself past this installer stays.
   nsExec::ExecToLog '"$PLUGINSDIR\sparepact-service.exe" keep-agent --agent "$AgentDir\sparepact-agent.exe" --version ${VERSION}'
@@ -127,6 +141,8 @@ Section "Sparepact"
   nsExec::ExecToLog '"$PLUGINSDIR\sparepact-agent.exe" --version'
   Pop $0
   nsExec::ExecToLog '"$INSTDIR\sparepact-service.exe" --version'
+  Pop $0
+  nsExec::ExecToLog '"$INSTDIR\sparepact-desktop.exe" --version'
   Pop $0
 
   DetailPrint "Setting up the Sparepact service..."
@@ -146,22 +162,25 @@ Section "Sparepact"
   ReadRegStr $R0 HKLM "${PARAMS}" "StatePath"
   ${If} $R0 == ""
     StrCpy $StateDir "$LOCALAPPDATA\sparepact"
-    StrCpy $R1 "app"
   ${Else}
     StrCpy $StateDir $R0
-    StrCpy $R1 '--state "$R0" app'
   ${EndIf}
-  CreateShortCut "$SMPROGRAMS\Sparepact.lnk" "$AgentDir\sparepact-agent.exe" $R1 "$AgentDir\sparepact-agent.exe" 0 SW_SHOWMINIMIZED
+  ; The app, told this account's agent folder (it can't read the service's
+  ; settings). `sparepact-agent app` still opens the browser (support).
+  CreateShortCut "$SMPROGRAMS\Sparepact.lnk" "$INSTDIR\sparepact-desktop.exe" '--state "$StateDir"' "$INSTDIR\sparepact-desktop.exe" 0
+  ; The window's own data (WebView2's profile, the app's log).
+  StrCpy $AppDataDir "$LOCALAPPDATA\org.sparepact.desktop"
 
   WriteUninstaller "$INSTDIR\uninstall.exe"
   WriteRegStr HKLM "${OWN}" "AgentDir" "$AgentDir"
   WriteRegStr HKLM "${OWN}" "StateDir" "$StateDir"
   WriteRegStr HKLM "${OWN}" "Shortcut" "$SMPROGRAMS\Sparepact.lnk"
+  WriteRegStr HKLM "${OWN}" "AppDataDir" "$AppDataDir"
   WriteRegStr HKLM "${ARP}" "DisplayName" "Sparepact"
   WriteRegStr HKLM "${ARP}" "DisplayVersion" "${VERSION}"
   WriteRegStr HKLM "${ARP}" "Publisher" "Sparepact"
   WriteRegStr HKLM "${ARP}" "URLInfoAbout" "https://sparepact.psyconet.co.za/download"
-  WriteRegStr HKLM "${ARP}" "DisplayIcon" "$AgentDir\sparepact-agent.exe"
+  WriteRegStr HKLM "${ARP}" "DisplayIcon" "$INSTDIR\sparepact-desktop.exe"
   WriteRegStr HKLM "${ARP}" "InstallLocation" "$INSTDIR"
   WriteRegStr HKLM "${ARP}" "UninstallString" '"$INSTDIR\uninstall.exe"'
   WriteRegStr HKLM "${ARP}" "QuietUninstallString" '"$INSTDIR\uninstall.exe" /S'
@@ -174,9 +193,29 @@ Section "Sparepact"
   ${If} $0 != 0
     DetailPrint "Sparepact is still starting: open it from the Start menu in a minute."
   ${EndIf}
+
+  Call CheckWebView2
 SectionEnd
 
-; Through Explorer, so the browser opens as the user, not elevated.
+; The window needs the WebView2 Runtime (on every Windows 11 and updated
+; Windows 10). Without it the app opens Sparepact in the browser instead.
+Function CheckWebView2
+  ReadRegStr $0 HKLM "SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\${WV2_CLIENT}" "pv"
+  ${If} $0 == ""
+  ${OrIf} $0 == "0.0.0.0"
+    ReadRegStr $0 HKCU "Software\Microsoft\EdgeUpdate\Clients\${WV2_CLIENT}" "pv"
+  ${EndIf}
+  ${If} $0 != ""
+  ${AndIf} $0 != "0.0.0.0"
+    DetailPrint "WebView2 $0 is here."
+    Return
+  ${EndIf}
+  DetailPrint "WebView2 isn't on this PC: Sparepact opens in the browser until it is."
+  MessageBox MB_YESNO|MB_ICONINFORMATION "Sparepact's window needs Microsoft Edge WebView2, which isn't on this PC. Until it's installed, Sparepact opens in your browser instead.$\n$\nOpen Microsoft's WebView2 download now?" /SD IDNO IDNO +2
+  Exec '"$WINDIR\explorer.exe" "https://go.microsoft.com/fwlink/p/?LinkId=2124703"'
+FunctionEnd
+
+; Through Explorer, so the app opens as the user, not elevated.
 Function OpenApp
   SetShellVarContext current
   Exec '"$WINDIR\explorer.exe" "$SMPROGRAMS\Sparepact.lnk"'
@@ -187,6 +226,7 @@ Function un.onInit
   StrCpy $RemoveData 0
   ReadRegStr $AgentDir HKLM "${OWN}" "AgentDir"
   ReadRegStr $StateDir HKLM "${OWN}" "StateDir"
+  ReadRegStr $AppDataDir HKLM "${OWN}" "AppDataDir"
   ${If} $StateDir != ""
     nsExec::ExecToStack '"$INSTDIR\sparepact-service.exe" is-donor --state "$StateDir"'
     Pop $0
@@ -212,6 +252,15 @@ Section "Uninstall"
   ReadRegStr $R0 HKLM "${OWN}" "Shortcut"
   ${If} $R0 != ""
     Delete "$R0"
+  ${EndIf}
+  nsExec::ExecToLog 'taskkill /f /im sparepact-desktop.exe'
+  Pop $0
+  Delete "$INSTDIR\sparepact-desktop.exe"
+  Delete "$INSTDIR\WebView2Loader.dll"
+  ; WebView2's helper processes let go of the profile a moment after.
+  ${If} $AppDataDir != ""
+    Sleep 2000
+    RMDir /r "$AppDataDir"
   ${EndIf}
   ; Ours alone: the agent and its .prev.exe, .bad.exe and staged downloads.
   ${If} $AgentDir != ""

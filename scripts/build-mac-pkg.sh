@@ -3,16 +3,18 @@
 # Mac (pkgbuild and productbuild are macOS-only); release.sh --mac-pkg runs
 # it on a Mac at the release's commit:
 #
-#   scripts/build-mac-pkg.sh <version> <agent> <out dir>
+#   scripts/build-mac-pkg.sh <version> <agent> <app> <out dir>
 #
-# Packs packaging/mac/Sparepact.app (the app shortcut, carrying the given
-# agent, the same file the manifest names) and packaging/mac/scripts into
+# Packs packaging/mac/Sparepact.app (the desktop app <app>, built on this Mac
+# from crates/sparepact-desktop, carrying the given agent, the same file the
+# manifest names, for postinstall to set up) and packaging/mac/scripts into
 # <out dir>/Sparepact-<version>.pkg, whose path it prints. Unsigned.
 set -euo pipefail
 
-[[ $# == 3 ]] || { echo "usage: $0 <version> <agent> <out dir>" >&2; exit 2; }
-version="$1" agent="$2" out="$3"
+[[ $# == 4 ]] || { echo "usage: $0 <version> <agent> <app> <out dir>" >&2; exit 2; }
+version="$1" agent="$2" desktop="$3" out="$4"
 [[ -f "$agent" ]] || { echo "no agent at $agent" >&2; exit 1; }
+[[ -f "$desktop" ]] || { echo "no app at $desktop" >&2; exit 1; }
 command -v pkgbuild >/dev/null || { echo "pkgbuild not found: this runs on a Mac" >&2; exit 1; }
 
 repo="$(cd "$(dirname "$0")/.." && pwd)"
@@ -23,9 +25,11 @@ mkdir -p "$root" "$work/resources" "$out"
 cp -R "$repo/packaging/mac/Sparepact.app" "$root/"
 app="$root/Sparepact.app/Contents"
 sed -i '' "s/@VERSION@/$version/g" "$app/Info.plist"
-mkdir -p "$app/Resources"
+mkdir -p "$app/MacOS" "$app/Resources"
+cp "$desktop" "$app/MacOS/sparepact-desktop"
+cp "$repo/crates/sparepact-desktop/icons/icon.icns" "$app/Resources/sparepact.icns"
 cp "$agent" "$app/Resources/sparepact-agent"
-chmod 755 "$app/Resources/sparepact-agent" "$app/MacOS/Sparepact"
+chmod 755 "$app/Resources/sparepact-agent" "$app/MacOS/sparepact-desktop"
 
 # Not relocatable: otherwise Installer puts it wherever another
 # Sparepact.app was found, and postinstall wouldn't find the agent.
