@@ -609,7 +609,7 @@ a.choice:hover{box-shadow:inset 0 0 0 1px var(--line)}
 .formcard.list{padding:var(--s2) 0}
 .hint{font-size:var(--fs-sm);color:var(--muted);margin:2px 0 0}
 .formacts{display:flex;gap:var(--s2);flex-wrap:wrap;align-items:center;margin-top:var(--s5)}
-.kitbox{background:var(--bg);border-radius:var(--r);padding:var(--s4);margin:0 0 var(--s3)}
+.kitbox{background:var(--bg);border-radius:var(--r);padding:var(--s4);margin:0 0 var(--s3)}.kitbox .code{word-break:normal;overflow-wrap:normal}
 label.check{display:flex;gap:var(--s3);align-items:flex-start;margin:0}.check input{margin-top:4px}
 .pickrow{display:flex;gap:var(--s3);align-items:center;padding:var(--row-y) var(--row-x);margin:0;cursor:pointer}
 .pickrow input{margin:0}.pickrow .item-main{display:flex;flex-direction:column}
@@ -661,7 +661,7 @@ label.check{display:flex;gap:var(--s3);align-items:flex-start;margin:0}.check in
 .clash .vs b{display:block;color:var(--text);font-weight:500;overflow-wrap:anywhere}.newer{color:var(--text);font-weight:600}
 .state-card .card-h .st{font-size:var(--fs-sm)}.mark-down{color:var(--text)}
 .bare.one{max-width:680px}.bare.two{max-width:960px}
-@media print{.noprint,.rail,.bare > .word{display:none}.railwrap{display:block}}
+@media print{.noprint,.rail,.bare > .word,.side,.mainbar{display:none}.railwrap,.app{display:block}}
 
 @media (max-width:900px){.cols,.withpanel{grid-template-columns:minmax(0,1fr)}.panel{position:static;order:-1}}
 @media (max-width:760px){

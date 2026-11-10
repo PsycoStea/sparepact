@@ -3157,7 +3157,11 @@ fn kit_box(code: &str, backs_up: bool) -> String {
 <div class="row noprint"><button type="button" class="plain" data-kit="copy" aria-live="polite">Copy</button><button type="button" class="plain" data-kit="download" data-text="{}">Download as a file</button><button type="button" class="plain" data-kit="print">Print</button></div>
 <p class="hint noprint" id="kitsaved" role="status" hidden></p>
 <p class="hint">Keep it in a password manager, or on paper somewhere safe. Anyone who has it can {}.</p>"#,
-        esc(code),
+        // Lines break only between the groups (after a dash; a dash before
+        // a digit isn't a break by itself), never inside one: a code copied
+        // from paper or a narrow screen keeps its groups whole. `<wbr>`
+        // adds nothing to textContent, which Copy reads.
+        esc(code).replace('-', "-<wbr>"),
         esc(&file),
         if backs_up { "open your backups" } else { "get into your account" }
     )

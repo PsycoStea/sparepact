@@ -672,7 +672,8 @@ async fn setup_resumes_at_its_step() {
     assert!(page.contains("Make a new kit") && page.contains("I saved the kit shown before"), "{page}");
     *ctx.kit.lock().unwrap() = Some(("SPR1-TEST-CODE".into(), true));
     let page = r_body(&app, &cookie, "/setup/kit").await;
-    assert!(page.contains("SPR1-TEST-CODE") && page.contains(r#"data-kit="download""#) && page.contains(r#"data-kit="print""#) && page.contains("required data-gate"));
+    // Shown with a break point after each dash; the file gets it as is.
+    assert!(page.contains(r#"id="kit">SPR1-<wbr>TEST-<wbr>CODE</div>"#) && page.contains("\r\n\r\nSPR1-TEST-CODE\r\n") && page.contains(r#"data-kit="download""#) && page.contains(r#"data-kit="print""#) && page.contains("required data-gate"));
     // Where the desktop app says it saved the kit: hidden until it does.
     assert!(page.contains(r#"<p class="hint noprint" id="kitsaved" role="status" hidden></p>"#) && page.contains("window.sparepactSaved = (path, error)"), "{page}");
     // The rail: Account done, the kit now, then folders and donate.
