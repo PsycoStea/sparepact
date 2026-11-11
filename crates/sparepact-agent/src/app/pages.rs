@@ -240,7 +240,7 @@ fn pending_rows(me: &Me, list: &[PendingChange], this: &str, t: i64) -> String {
             String::new()
         } else {
             format!(
-                r#"<form method="post" action="/pending/cancel" onsubmit="return confirm('Cancel this change?')">{}<input type="hidden" name="id" value="{}"><button class="plain">Cancel</button></form>"#,
+                r#"<form method="post" action="/pending/cancel" data-confirm="Cancel this change?" data-confirm-yes="Cancel the change" data-confirm-no="Keep it">{}<input type="hidden" name="id" value="{}"><button class="plain">Cancel</button></form>"#,
                 csrf_input(me),
                 esc(&p.id)
             )
@@ -1087,7 +1087,7 @@ pub async fn folders(AxState(ctx): AxState<Ctx>, me: Me, Query(q): Query<PickQue
 <p class="item-sub">Built-in junk list ({onoff}): {builtin}</p>
 <form class="field" method="post" action="/folders/skip">{c}<input type="hidden" name="path" value="{p}"><input type="text" name="pattern" placeholder="e.g. *.iso or Videos/Raw" required><button class="plain" name="op" value="add">Skip this</button><button class="plain" name="op" value="remove">Stop skipping</button></form>
 <div class="field"><form method="post" action="/folders/skip">{c}<input type="hidden" name="path" value="{p}"><input type="hidden" name="pattern" value=""><button class="plain" name="op" value="{toggle}">{toggle_label}</button></form>
-<form method="post" action="/folders/remove" onsubmit="return confirm('Stop backing up this folder? Its older versions expire as usual; its latest backup stays restorable and keeps counting toward your allowance until you delete it on the Restore page.')">{c}<input type="hidden" name="path" value="{p}"><button class="plain">Stop backing up</button></form></div>
+<form method="post" action="/folders/remove" data-confirm="Stop backing up this folder? Its older versions expire as usual; its latest backup stays restorable and keeps counting toward your allowance until you delete it on the Restore page.">{c}<input type="hidden" name="path" value="{p}"><button class="plain">Stop backing up</button></form></div>
 </div></details></div><div class="item-val">{tag}<div class="item-sub">{when}</div></div></div>"#,
                 name = esc(&folder_name(&f.path)),
                 onoff = if f.builtin_skips { "on" } else { "off" },
@@ -2474,7 +2474,7 @@ pub async fn donating(AxState(ctx): AxState<Ctx>, me: Me, Query(q): Query<PickQu
             r#"<div class="item"><div class="item-main"><div class="item-title">{p}</div><div class="item-sub">{state_txt}</div>
 <details class="more"><summary>Change or remove</summary><div class="settings">
 <form class="field" method="post" action="/donating/location">{c}<input type="hidden" name="op" value="set"><input type="hidden" name="path" value="{p}"><label>Donate <input class="short" type="number" name="gb" step="any" min="0" value="{:.2}"> GB</label><button class="plain">Change</button></form>
-<form class="field" method="post" action="/donating/location" onsubmit="return confirm('Stop using this place? Its pieces move to your other places first.')">{c}<input type="hidden" name="op" value="remove"><input type="hidden" name="path" value="{p}"><button class="plain">Stop donating here</button></form>
+<form class="field" method="post" action="/donating/location" data-confirm="Stop using this place? Its pieces move to your other places first.">{c}<input type="hidden" name="op" value="remove"><input type="hidden" name="path" value="{p}"><button class="plain">Stop donating here</button></form>
 </div></details></div><div class="item-val num">{} <span class="muted">of {}</span></div></div>"#,
             gb(l.quota),
             size_like(l.used, l.quota),
@@ -2803,7 +2803,7 @@ pub async fn devices(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
                     (
                         String::new(),
                         format!(
-                            r#"<form method="post" action="/devices/remove" onsubmit="return confirm('Remove {n}? A device that backs up is removed after 24 hours; your other devices can cancel that.')">{c}<input type="hidden" name="id" value="{}"><button class="plain">Remove</button></form>"#,
+                            r#"<form method="post" action="/devices/remove" data-confirm="Remove {n}? A device that backs up is removed after 24 hours; your other devices can cancel that.">{c}<input type="hidden" name="id" value="{}"><button class="plain">Remove</button></form>"#,
                             esc(&d.device_id),
                             n = esc(&d.name)
                         ),
@@ -2847,7 +2847,7 @@ pub async fn devices(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
         h,
         r#"<section class="sec"><h2>Account</h2><div class="group">
 <div class="item"><div class="item-main"><div class="item-title">Recovery kit</div><div class="item-sub">One line of text that gets you back into your account, and decrypts your backups, if every device is lost. Keep it in a password manager or on paper.</div></div>
-<div class="item-val"><form method="post" action="/kit" onsubmit="return confirm('{kit_confirm}')">{c}<button class="plain">{kit_button}</button></form></div></div>
+<div class="item-val"><form method="post" action="/kit" data-confirm="{kit_confirm}">{c}<button class="plain">{kit_button}</button></form></div></div>
 <div class="item"><div class="item-main item-title">Account</div><div class="item-val num muted">{acct}</div></div>
 </div></section>
 <section class="sec"><h2>This device</h2><div class="group">
@@ -2909,7 +2909,7 @@ fn account_section(me: &Me, state: &State, list: Option<&DeviceList>, pending: &
             .map_or(String::new(), |n| format!(r#"<p class="meta">{}</p>"#, esc(n)));
         write!(
             h,
-            r#"<div class="card"><p class="card-t">Leave properly</p><p class="meta">Take this device off the network. Its pieces are copied to other donors first, so nobody loses anything and your credit is kept. This can take a long time (about 9 days per TB over a 10 Mbit/s line). Keep this computer on and Sparepact running until it's done.</p>{note}<div class="acts"><form method="post" action="/leave" onsubmit="return confirm('Take this device off the network? Its pieces are moved first, which can take days.')">{c}<button class="plain">Leave properly</button></form></div></div>"#
+            r#"<div class="card"><p class="card-t">Leave properly</p><p class="meta">Take this device off the network. Its pieces are copied to other donors first, so nobody loses anything and your credit is kept. This can take a long time (about 9 days per TB over a 10 Mbit/s line). Keep this computer on and Sparepact running until it's done.</p>{note}<div class="acts"><form method="post" action="/leave" data-confirm="Take this device off the network? Its pieces are moved first, which can take days.">{c}<button class="plain">Leave properly</button></form></div></div>"#
         )
         .unwrap();
     }

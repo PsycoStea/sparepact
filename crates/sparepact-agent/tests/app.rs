@@ -465,6 +465,35 @@ fn set_up_donor_only(dir: &Path) {
     State::create(dir, cfg, &DeviceKey::generate(), None).unwrap();
 }
 
+/// The Mac app's window answers `window.confirm()` with "no" without showing
+/// anything, so the buttons that ask first use the page's own box.
+#[tokio::test]
+async fn buttons_that_ask_first_use_the_pages_own_box_not_window_confirm() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("state");
+    set_up(&dir, true);
+    let docs = tmp.path().join("Documents");
+    std::fs::create_dir_all(&docs).unwrap();
+    let (app, secret, _rx) = app(&dir);
+    let cookie = login(&app, &secret).await;
+    let csrf = csrf_of(&r_body(&app, &cookie, "/folders").await);
+    req(&app, "POST", "/folders/add", HOST, Some(&cookie), &[("csrf", &csrf), ("path", &docs.display().to_string())]).await;
+
+    let folders = r_body(&app, &cookie, "/folders").await;
+    assert!(folders.contains(r#"action="/folders/remove" data-confirm="Stop backing up this folder?"#), "{folders}");
+    let devices = r_body(&app, &cookie, "/devices").await;
+    assert!(devices.contains(r#"action="/leave" data-confirm="Take this device off the network?"#), "{devices}");
+    for path in ["/", "/folders", "/restore", "/donating", "/speed", "/devices", "/stars", "/log"] {
+        let page = r_body(&app, &cookie, path).await;
+        assert!(!page.contains("confirm('"), "{path} still asks with window.confirm()");
+        // Every page with navigation carries the box, once.
+        assert_eq!(page.matches("d.showModal()").count(), 1, "{path}");
+    }
+    // Without the box nothing is asked: the server alone decides, as before.
+    req(&app, "POST", "/folders/remove", HOST, Some(&cookie), &[("csrf", &csrf), ("path", &docs.display().to_string())]).await;
+    assert!(State::load(&dir).unwrap().config.folders.is_empty());
+}
+
 #[tokio::test]
 async fn leaving_and_deleting_sit_at_the_bottom_of_devices_and_deleting_needs_the_word() {
     let tmp = tempfile::tempdir().unwrap();

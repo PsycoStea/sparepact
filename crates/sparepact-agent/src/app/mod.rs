@@ -661,6 +661,8 @@ label.check{display:flex;gap:var(--s3);align-items:flex-start;margin:0}.check in
 .clash .vs b{display:block;color:var(--text);font-weight:500;overflow-wrap:anywhere}.newer{color:var(--text);font-weight:600}
 .state-card .card-h .st{font-size:var(--fs-sm)}.mark-down{color:var(--text)}
 .bare.one{max-width:680px}.bare.two{max-width:960px}
+dialog.ask{border:1px solid var(--line);border-radius:var(--r);background:var(--surface);color:var(--text);padding:var(--s5);width:min(440px,calc(100vw - 2 * var(--s4)));box-shadow:0 12px 40px rgba(0,0,0,.25)}
+dialog.ask::backdrop{background:rgba(0,0,0,.35)}dialog.ask p{margin:0 0 var(--s4);overflow-wrap:anywhere}dialog.ask .acts{justify-content:flex-end;margin-top:0}
 @media print{.noprint,.rail,.bare > .word,.side,.mainbar{display:none}.railwrap,.app{display:block}}
 
 @media (max-width:900px){.cols,.withpanel{grid-template-columns:minmax(0,1fr)}.panel{position:static;order:-1}}
@@ -731,6 +733,21 @@ fn star_badge(st: &Standing, active: &str) -> String {
     )
 }
 
+/// Asks before a form with `data-confirm="<question>"` is sent, in the page's
+/// own box (`data-confirm-yes`/`-no` name its buttons; else the form's button
+/// and "Cancel"). Not `window.confirm()`: the Mac app's window (WKWebView
+/// under wry) has no handler for it, so it answers "no" without showing
+/// anything and the button does nothing. Without `showModal` (old browsers),
+/// `window.confirm()` as before.
+pub const CONFIRM_JS: &str = r#"<script>document.addEventListener('submit',function(e){
+var f=e.target,m=f.getAttribute&&f.getAttribute('data-confirm');if(!m)return;e.preventDefault();
+var d=document.createElement('dialog');if(typeof d.showModal!=='function'){if(confirm(m))f.submit();return}
+var p=document.createElement('p'),a=document.createElement('div'),no=document.createElement('button'),yes=document.createElement('button'),b=f.querySelector('button');
+d.className='ask';p.id='ask-q';d.setAttribute('aria-labelledby','ask-q');p.textContent=m;a.className='acts';
+no.type=yes.type='button';no.className='plain';no.textContent=f.getAttribute('data-confirm-no')||'Cancel';yes.textContent=f.getAttribute('data-confirm-yes')||(b?b.textContent:'OK');
+no.onclick=function(){d.close()};yes.onclick=function(){yes.disabled=true;d.close();f.submit()};
+d.addEventListener('close',function(){d.remove()});a.append(no,yes);d.append(p,a);document.body.append(d);d.showModal();no.focus()},true)</script>"#;
+
 const HEAD: &str = r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="data:,">"#;
 
 /// A page without navigation (login problems, setup).
@@ -759,7 +776,7 @@ pub fn shell(title: &str, active: &str, me: &Me, device: &str, backs_up: bool, s
     let badge = standing.map_or(String::new(), |st| star_badge(st, active));
     let flash = me.flash.as_deref().map_or(String::new(), |f| format!(r#"<div class="flash">{f}</div>"#));
     format!(
-        r##"{HEAD}<title>{t} · Sparepact</title><style>{CSS}</style></head><body><a class="skip" href="#main">Skip to content</a><div class="app"><nav class="side" aria-label="Sparepact"><a class="word" href="/">Sparepact</a><span class="dev">{d}</span>{nav}<a class="nav foot" href="/log"{log_cur}>Log</a></nav><main class="main" id="main" tabindex="-1"><div class="mainbar">{badge}</div><div class="wrap">{flash}{inner}</div></main></div></body></html>"##,
+        r##"{HEAD}<title>{t} · Sparepact</title><style>{CSS}</style></head><body><a class="skip" href="#main">Skip to content</a><div class="app"><nav class="side" aria-label="Sparepact"><a class="word" href="/">Sparepact</a><span class="dev">{d}</span>{nav}<a class="nav foot" href="/log"{log_cur}>Log</a></nav><main class="main" id="main" tabindex="-1"><div class="mainbar">{badge}</div><div class="wrap">{flash}{inner}</div></main></div>{CONFIRM_JS}</body></html>"##,
         t = esc(title),
         d = esc(device)
     )
