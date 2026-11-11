@@ -748,6 +748,25 @@ async fn setup_resumes_at_its_step() {
     let inner_row = row(&page, &i);
     assert!(inner_row.contains(r#"" checked>"#) && !inner_row.contains("disabled") && inner_row.contains("data-inside hidden"), "{inner_row}");
     assert!(!row(&page, &o).contains("checked"), "{page}");
+    // Two picked side by side in a folder that isn't listed: offer that folder;
+    // taking the offer puts both under it, included.
+    let side = tmp.path().join("Side");
+    for n in ["a", "b"] {
+        std::fs::create_dir_all(side.join(n)).unwrap();
+    }
+    let (sa, sb, sp) = (
+        side.join("a").canonicalize().unwrap().display().to_string(),
+        side.join("b").canonicalize().unwrap().display().to_string(),
+        side.canonicalize().unwrap().display().to_string(),
+    );
+    let page = r_body(&app, &cookie, &format!("/setup/folders?extra={}&on={}", urlencode(&format!("{sa}\n{sb}")), urlencode(&format!("{sa}\n{sb}")))).await;
+    assert!(page.contains("a and b are both in Side. <a href=") && page.contains("Back up all of Side instead</a>"), "{page}");
+    let offer = page.split("data-offer").next().unwrap().rsplit("href=\"").next().unwrap().trim_end_matches("\" ").replace("&amp;", "&");
+    assert!(offer.starts_with("/setup/folders?") && offer.contains(&format!("pick={}", urlencode(&sp))), "{offer}");
+    let page = r_body(&app, &cookie, &offer).await;
+    assert!(row(&page, &sp).contains(r#"" checked>"#), "the folder offered is ticked: {page}");
+    assert!(row(&page, &sa).contains("checked disabled") && row(&page, &sb).contains("checked disabled") && row(&page, &sa).contains("Included in Side"), "{page}");
+    assert!(!page.contains("are both in Side"), "no offer once it's taken: {page}");
     // A folder this computer won't let Sparepact read says so and isn't ticked
     // (macOS keeps Documents, Desktop and Pictures from agents without permission).
     #[cfg(unix)]

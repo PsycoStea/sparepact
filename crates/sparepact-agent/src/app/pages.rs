@@ -3774,10 +3774,35 @@ pub async fn setup_folders(AxState(ctx): AxState<Ctx>, me: Me, Query(q): Query<F
     }
     let extra_now: Vec<String> = list.iter().filter(|r| !r.usual).map(|r| r.path.display().to_string()).collect();
     let then = format!("/setup/folders?extra={}&on={}", urlenc(&extra_now.join("\n")), urlenc(&on_now.join("\n")));
+    // Two or more rows side by side in a folder that isn't listed: offer that
+    // folder instead (picking it puts them under it, included). Not the home
+    // folder (the usual ones all sit there), nor a drive or anything above home.
+    let home = dirs::home_dir().and_then(|h| h.canonicalize().ok());
+    let mut parents: Vec<(PathBuf, Vec<String>)> = Vec::new();
+    for r in list.iter().filter(|r| r.parent.is_none()) {
+        let Some(up) = r.path.parent().filter(|u| u.parent().is_some() && !home.as_ref().is_some_and(|h| h.starts_with(u))) else { continue };
+        match parents.iter_mut().find(|(q, _)| q == up) {
+            Some((_, names)) => names.push(folder_name(&r.path)),
+            None => parents.push((up.to_path_buf(), vec![folder_name(&r.path)])),
+        }
+    }
+    let mut offers = String::new();
+    for (up, names) in parents.iter().filter(|(_, n)| n.len() > 1) {
+        let (last, rest) = names.split_last().unwrap();
+        let list_text = format!("{} and {}", rest.iter().map(|n| esc(n)).collect::<Vec<_>>().join(", "), esc(last));
+        write!(
+            offers,
+            r#"<p class="hint" style="padding:var(--s2) var(--row-x) 0;margin:0">{list_text} are {} in {name}. <a href="{}" data-offer>Back up all of {name} instead</a></p>"#,
+            if names.len() == 2 { "both" } else { "all" },
+            esc(&format!("/setup/folders?extra={}&on={}&pick={}", urlenc(&extra_now.join("\n")), urlenc(&on_now.join("\n")), urlenc(&up.display().to_string()))),
+            name = esc(&folder_name(up)),
+        )
+        .unwrap();
+    }
     let inner = format!(
         r#"{flash}<h1>What should this computer back up?</h1>
 <p class="lead">Ticked folders are backed up now, then checked for changes every hour. You can change this any time on Folders.</p>
-<form method="post" action="/setup/folders">{c}<div class="formcard list" data-folders>{rows}
+<form method="post" action="/setup/folders">{c}<div class="formcard list" data-folders>{rows}{offers}
 <a class="item" href="/browse?then={}" data-more style="color:var(--text)">{}<span>Another folder…</span></a>
 <div class="total"><span data-n></span><span class="num" data-total></span></div>
 <div style="padding:0 var(--row-x) var(--s3)"><label class="check"><input type="checkbox" name="junk" value="1" checked> <span class="hint">Leave out junk: caches, temp files, build output</span></label></div></div>
@@ -3820,11 +3845,18 @@ const FOLDERS_JS: &str = r#"<script>
   // Browse and back keeps the ticks as they are now (the page sends them along).
   const more = box.querySelector('[data-more]');
   const keep = () => {
+    const on = [...box.querySelectorAll('.pickrow input:checked:not(:disabled)')].map(i => i.value).join('\n');
     const u = new URL(more.getAttribute('href'), location.origin);
     const t = new URL(u.searchParams.get('then'), location.origin);
-    t.searchParams.set('on', [...box.querySelectorAll('.pickrow input:checked:not(:disabled)')].map(i => i.value).join('\n'));
+    t.searchParams.set('on', on);
     u.searchParams.set('then', t.pathname + t.search);
     more.setAttribute('href', u.pathname + u.search);
+    // "Back up all of … instead" keeps the ticks too.
+    for (const a of box.querySelectorAll('[data-offer]')) {
+      const o = new URL(a.getAttribute('href'), location.origin);
+      o.searchParams.set('on', on);
+      a.setAttribute('href', o.pathname + o.search);
+    }
   };
   box.addEventListener('change', () => { cover(); total(); keep(); });
   cover();
