@@ -3657,32 +3657,51 @@ fn count_text(c: &super::FolderCount) -> String {
 /// Downloads unticked; plus any picked with Browse. Never the home folder
 /// itself (some systems name it as Downloads or Desktop), and never one
 /// that overlaps an earlier one (a folder is backed up once).
-fn suggested_folders(extra: &[PathBuf]) -> Vec<(PathBuf, bool)> {
-    suggested_folders_but(extra, |_| false)
+/// A row of the folder step: the folder (canonical), ticked unless told
+/// otherwise, whether it's one of the usual folders, and the row it sits
+/// inside (its nearest listed ancestor).
+struct PickRow {
+    path: PathBuf,
+    on: bool,
+    usual: bool,
+    parent: Option<usize>,
+    depth: usize,
 }
 
-/// [`suggested_folders`] without the usual folders `drop` names (canonical
-/// paths), so a folder picked inside an unticked one gets its own row.
-fn suggested_folders_but(extra: &[PathBuf], drop: impl Fn(&Path) -> bool) -> Vec<(PathBuf, bool)> {
+/// The usual folders, then the ones picked with Browse, in tree order: a
+/// folder inside another listed one comes right after it, one level in, so
+/// nothing picked ever disappears (Desktop/Projects sits under
+/// Desktop; picking a parent of a listed folder takes it in).
+fn folder_rows(extra: &[PathBuf]) -> Vec<PickRow> {
     let home = dirs::home_dir().and_then(|h| h.canonicalize().ok());
-    let mut v: Vec<(PathBuf, bool)> = Vec::new();
-    let mut add = |p: Option<PathBuf>, on: bool, usual: bool| {
+    let mut flat: Vec<(PathBuf, bool, bool)> = Vec::new();
+    let usual = [(dirs::document_dir(), true), (dirs::picture_dir(), true), (dirs::desktop_dir(), true), (dirs::download_dir(), false)];
+    for (p, on, is_usual) in usual.into_iter().map(|(p, on)| (p, on, true)).chain(extra.iter().map(|p| (Some(p.clone()), true, false))) {
         if let Some(p) = p.filter(|p| p.is_dir()).and_then(|p| p.canonicalize().ok())
             && home.as_ref() != Some(&p)
-            && !(usual && drop(&p))
-            && !v.iter().any(|(q, _)| q.starts_with(&p) || p.starts_with(q))
+            && !flat.iter().any(|(q, _, _)| *q == p)
         {
-            v.push((p, on));
+            flat.push((p, on, is_usual));
         }
-    };
-    add(dirs::document_dir(), true, true);
-    add(dirs::picture_dir(), true, true);
-    add(dirs::desktop_dir(), true, true);
-    add(dirs::download_dir(), false, true);
-    for p in extra {
-        add(Some(p.clone()), true, false);
     }
-    v
+    // Each folder's nearest listed ancestor.
+    let up: Vec<Option<usize>> = flat
+        .iter()
+        .map(|(p, _, _)| flat.iter().enumerate().filter(|(_, (q, _, _))| q != p && p.starts_with(q)).max_by_key(|(_, (q, _, _))| q.components().count()).map(|(j, _)| j))
+        .collect();
+    let mut out = Vec::new();
+    fn walk(i: usize, depth: usize, parent: Option<usize>, flat: &[(PathBuf, bool, bool)], up: &[Option<usize>], out: &mut Vec<PickRow>) {
+        let me = out.len();
+        let (path, on, usual) = flat[i].clone();
+        out.push(PickRow { path, on, usual, parent, depth });
+        for j in (0..flat.len()).filter(|&j| up[j] == Some(i)) {
+            walk(j, depth + 1, Some(me), flat, up, out);
+        }
+    }
+    for i in (0..flat.len()).filter(|&i| up[i].is_none()) {
+        walk(i, 0, None, &flat, &up, &mut out);
+    }
+    out
 }
 
 #[derive(Deserialize, Default)]
@@ -3706,19 +3725,20 @@ pub async fn setup_folders(AxState(ctx): AxState<Ctx>, me: Me, Query(q): Query<F
     let mut extra: Vec<PathBuf> = q.extra.lines().chain(std::iter::once(q.pick.as_str())).map(str::trim).filter(|s| !s.is_empty()).map(PathBuf::from).collect();
     extra.dedup();
     let ticked: Option<Vec<PathBuf>> = q.on.as_ref().map(|on| on.lines().map(str::trim).filter(|s| !s.is_empty()).map(PathBuf::from).collect());
-    // An unticked usual folder with a picked folder inside it gives way to it.
-    let picked: Vec<PathBuf> = extra.iter().filter_map(|p| p.canonicalize().ok()).collect();
-    let list = suggested_folders_but(&extra, |u| ticked.as_ref().is_some_and(|t| !t.iter().any(|x| x == u)) && picked.iter().any(|e| e != u && e.starts_with(u)));
+    let list = folder_rows(&extra);
     let c = csrf_input(&me);
     let flash = me.flash.as_deref().map_or(String::new(), |f| format!(r#"<div class="flash">{f}</div>"#));
     let pick = Some(q.pick.trim()).filter(|s| !s.is_empty()).map(|k| PathBuf::from(k).canonicalize().unwrap_or_else(|_| PathBuf::from(k)));
     let mut rows = String::new();
     let mut on_now: Vec<String> = Vec::new();
-    for (i, (p, on)) in list.iter().enumerate() {
+    // Ticked, or included because a row it sits in is: by row, in order.
+    let mut shown_on: Vec<bool> = Vec::new();
+    for (i, r) in list.iter().enumerate() {
+        let p = &r.path;
         // The folder just picked is ticked; the rest as they were left.
         let on = match &ticked {
             Some(t) => t.contains(p) || pick.as_ref() == Some(p),
-            None => *on,
+            None => r.on,
         };
         count_folder(&ctx, p);
         let now = ctx.sizes.lock().unwrap().get(p).cloned().unwrap_or_default();
@@ -3729,24 +3749,30 @@ pub async fn setup_folders(AxState(ctx): AxState<Ctx>, me: Me, Query(q): Query<F
         };
         // A folder this computer won't let Sparepact read isn't ticked.
         let on = on && now.error.is_none();
-        if on {
+        // Inside a ticked row: ticked with it, greyed (a disabled box isn't sent).
+        let covered = r.parent.is_some_and(|j| shown_on[j]);
+        shown_on.push(on || covered);
+        if on && !covered {
             on_now.push(p.display().to_string());
         }
+        let inside = r.parent.map_or(String::new(), |j| esc(&folder_name(&list[j].path)));
         write!(
             rows,
-            r#"<label class="pickrow"><input type="checkbox" name="f{i}" value="{}"{}><div class="item-main"><span class="item-title">{}</span><span class="item-sub">{}</span></div><div class="item-val" data-size="{}" data-bytes="{}" data-done="{}">{val}</div></label>"#,
+            r#"<label class="pickrow"{parent}{indent}><input type="checkbox" name="f{i}" value="{}"{}><div class="item-main"><span class="item-title">{}</span><span class="item-sub">{}</span>{note}</div><div class="item-val" data-size="{}" data-bytes="{}" data-done="{}">{val}</div></label>"#,
             esc(&p.display().to_string()),
-            if on { " checked" } else { "" },
+            if covered { " checked disabled" } else if on { " checked" } else { "" },
             esc(&folder_name(p)),
             esc(&shown_path(p)),
             esc(&p.display().to_string()),
             now.bytes,
             now.done,
+            parent = r.parent.map_or(String::new(), |j| format!(r#" data-parent="{j}""#)),
+            indent = if r.depth > 0 { format!(r#" style="padding-left:calc(var(--row-x) + {}px)""#, 28 * r.depth.min(4)) } else { String::new() },
+            note = if r.parent.is_some() { format!(r#"<span class="item-sub" data-inside{}>Included in {inside}</span>"#, if covered { "" } else { " hidden" }) } else { String::new() },
         )
         .unwrap();
     }
-    let usual = suggested_folders(&[]);
-    let extra_now: Vec<String> = list.iter().filter(|(p, _)| !usual.iter().any(|(q, _)| q == p)).map(|(p, _)| p.display().to_string()).collect();
+    let extra_now: Vec<String> = list.iter().filter(|r| !r.usual).map(|r| r.path.display().to_string()).collect();
     let then = format!("/setup/folders?extra={}&on={}", urlenc(&extra_now.join("\n")), urlenc(&on_now.join("\n")));
     let inner = format!(
         r#"{flash}<h1>What should this computer back up?</h1>
@@ -3773,8 +3799,19 @@ const FOLDERS_JS: &str = r#"<script>
     if (g < 1000) return Math.round(g) + ' GB';
     return (g / 1000).toFixed(1) + ' TB';
   };
+  // A row inside a ticked one is ticked with it and greyed; untick that one
+  // and it's ticked on its own. Rows come in tree order, parents first.
+  const cover = () => {
+    for (const r of box.querySelectorAll('.pickrow[data-parent]')) {
+      const i = r.querySelector('input');
+      const covered = box.querySelector(`.pickrow input[name="f${r.dataset.parent}"]`).checked;
+      if (covered !== i.disabled) { i.disabled = covered; i.checked = true; }
+      r.querySelector('[data-inside]').hidden = !covered;
+    }
+  };
+  // Only the rows that are sent count (not the ones a ticked row includes).
   const total = () => {
-    const on = [...box.querySelectorAll('.pickrow')].filter(r => r.querySelector('input').checked);
+    const on = [...box.querySelectorAll('.pickrow')].filter(r => { const i = r.querySelector('input'); return i.checked && !i.disabled; });
     box.querySelector('[data-n]').textContent = on.length === 1 ? '1 folder' : on.length + ' folders';
     const t = box.querySelector('[data-total]');
     if (on.some(r => r.querySelector('[data-size]').dataset.done !== 'true')) t.innerHTML = '<span class="counting">counting</span>';
@@ -3785,11 +3822,12 @@ const FOLDERS_JS: &str = r#"<script>
   const keep = () => {
     const u = new URL(more.getAttribute('href'), location.origin);
     const t = new URL(u.searchParams.get('then'), location.origin);
-    t.searchParams.set('on', [...box.querySelectorAll('.pickrow input:checked')].map(i => i.value).join('\n'));
+    t.searchParams.set('on', [...box.querySelectorAll('.pickrow input:checked:not(:disabled)')].map(i => i.value).join('\n'));
     u.searchParams.set('then', t.pathname + t.search);
     more.setAttribute('href', u.pathname + u.search);
   };
-  box.addEventListener('change', () => { total(); keep(); });
+  box.addEventListener('change', () => { cover(); total(); keep(); });
+  cover();
   total();
   const poll = async () => {
     const left = [...box.querySelectorAll('[data-size][data-done="false"]')];
@@ -3801,10 +3839,13 @@ const FOLDERS_JS: &str = r#"<script>
         if (c && c.done) {
           v.dataset.done = 'true'; v.dataset.bytes = c.bytes; v.innerHTML = '';
           const s = document.createElement('span'); s.className = c.error ? 'item-sub warn' : 'item-sub'; s.textContent = c.text; v.appendChild(s);
-          if (c.error) v.closest('.pickrow').querySelector('input').checked = false;
+          const i = v.closest('.pickrow').querySelector('input');
+          if (c.error && !i.disabled) i.checked = false;
         }
       }
+      cover();
       total();
+      keep();
     } catch (e) {}
     setTimeout(poll, 1000);
   };
@@ -3834,6 +3875,9 @@ pub async fn setup_folders_save(AxState(ctx): AxState<Ctx>, me: Me, Form(f): For
         let junk = f.contains_key("junk");
         let mut picked: Vec<(&String, &String)> = f.iter().filter(|(k, _)| k.starts_with('f') && k[1..].parse::<u32>().is_ok()).collect();
         picked.sort_by_key(|(k, _)| k[1..].parse::<u32>().unwrap_or(0));
+        // One inside another sent folder is in it already (no script to grey it).
+        let all: Vec<&Path> = picked.iter().map(|(_, p)| Path::new(p.as_str())).collect();
+        picked.retain(|(_, p)| !all.iter().any(|q| *q != Path::new(p.as_str()) && Path::new(p.as_str()).starts_with(q)));
         let mut failed = Vec::new();
         for (_, p) in picked {
             if let Err(e) = autobackup::add_folder(&mut state, Path::new(p), Vec::new(), junk) {

@@ -734,6 +734,20 @@ async fn setup_resumes_at_its_step() {
     // Without `on` (an older link), the usual ticks as before.
     let page = r_body(&app, &cookie, &format!("/setup/folders?extra={}", urlencode(&shown_docs))).await;
     assert!(page.contains(&format!(r#"value="{shown_docs}" checked"#)), "{page}");
+    // A folder inside another listed one sits under it, whichever was picked
+    // first: ticked and greyed while the outer one is ticked, on its own when not.
+    let outer = tmp.path().join("Outer");
+    std::fs::create_dir_all(outer.join("Inner")).unwrap();
+    let (o, i) = (outer.canonicalize().unwrap().display().to_string(), outer.join("Inner").canonicalize().unwrap().display().to_string());
+    let row = |page: &str, v: &str| page.split(r#"<label class="pickrow""#).find(|r| r.contains(&format!(r#"value="{v}""#))).unwrap().split("</label>").next().unwrap().to_string();
+    let page = r_body(&app, &cookie, &format!("/setup/folders?extra={}&pick={}", urlencode(&i), urlencode(&o))).await;
+    assert!(page.find(&format!(r#"value="{o}""#)).unwrap() < page.find(&format!(r#"value="{i}""#)).unwrap(), "the outer one first: {page}");
+    let inner_row = row(&page, &i);
+    assert!(inner_row.contains("checked disabled") && inner_row.contains("data-parent=") && inner_row.contains("<span class=\"item-sub\" data-inside>Included in Outer</span>"), "{inner_row}");
+    let page = r_body(&app, &cookie, &format!("/setup/folders?extra={}&on={}", urlencode(&format!("{i}\n{o}")), urlencode(&i))).await;
+    let inner_row = row(&page, &i);
+    assert!(inner_row.contains(r#"" checked>"#) && !inner_row.contains("disabled") && inner_row.contains("data-inside hidden"), "{inner_row}");
+    assert!(!row(&page, &o).contains("checked"), "{page}");
     // A folder this computer won't let Sparepact read says so and isn't ticked
     // (macOS keeps Documents, Desktop and Pictures from agents without permission).
     #[cfg(unix)]
@@ -758,10 +772,14 @@ async fn setup_resumes_at_its_step() {
         assert!(page.contains(&format!(r#"value="{shown}">"#)) && !page.contains(&format!(r#"value="{shown}" checked"#)), "{page}");
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
-    let r = req(&app, "POST", "/setup/folders", HOST, Some(&cookie), &[("csrf", &csrf), ("f0", &docs.display().to_string()), ("junk", "1")]).await;
+    // Sent with one inside another (no script): only the outer one is added.
+    let r = req(&app, "POST", "/setup/folders", HOST, Some(&cookie), &[("csrf", &csrf), ("f0", &docs.display().to_string()), ("f1", &o), ("f2", &i), ("junk", "1")]).await;
     assert_eq!(r.location.as_deref(), Some("/setup/donate"));
     let st = State::load(&dir).unwrap();
     assert!(st.config.folders.iter().any(|f| f.path == docs.canonicalize().unwrap() && f.builtin_skips));
+    assert!(st.config.folders.iter().any(|f| f.path.display().to_string() == o));
+    assert!(!st.config.folders.iter().any(|f| f.path.display().to_string() == i), "{:?}", st.config.folders);
+    assert!(!r_body(&app, &cookie, "/setup/donate").await.contains("Not added"));
     // Donate: the slider and the number, then out of setup.
     let page = r_body(&app, &cookie, "/setup/donate").await;
     assert!(page.contains(r#"type="range""#) && page.contains("Start backing up"), "{page}");
