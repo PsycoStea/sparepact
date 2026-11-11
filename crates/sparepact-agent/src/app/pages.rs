@@ -3774,18 +3774,30 @@ pub async fn setup_folders(AxState(ctx): AxState<Ctx>, me: Me, Query(q): Query<F
     }
     let extra_now: Vec<String> = list.iter().filter(|r| !r.usual).map(|r| r.path.display().to_string()).collect();
     let then = format!("/setup/folders?extra={}&on={}", urlenc(&extra_now.join("\n")), urlenc(&on_now.join("\n")));
-    // Two or more rows side by side in a folder that isn't listed: offer that
-    // folder instead (picking it puts them under it, included). Not the home
+    // Two or more rows inside one folder that isn't listed (x1 and files in
+    // sp-lab, or x1 and files/Trip): offer that folder, the deepest one that
+    // holds them (picking it puts them under it, included). Not the home
     // folder (the usual ones all sit there), nor a drive or anything above home.
     let home = dirs::home_dir().and_then(|h| h.canonicalize().ok());
+    let top: Vec<&PickRow> = list.iter().filter(|r| r.parent.is_none()).collect();
     let mut parents: Vec<(PathBuf, Vec<String>)> = Vec::new();
-    for r in list.iter().filter(|r| r.parent.is_none()) {
-        let Some(up) = r.path.parent().filter(|u| u.parent().is_some() && !home.as_ref().is_some_and(|h| h.starts_with(u))) else { continue };
-        match parents.iter_mut().find(|(q, _)| q == up) {
-            Some((_, names)) => names.push(folder_name(&r.path)),
-            None => parents.push((up.to_path_buf(), vec![folder_name(&r.path)])),
+    for r in &top {
+        for up in r.path.ancestors().skip(1) {
+            if up.parent().is_none() || home.as_ref().is_some_and(|h| h.starts_with(up)) {
+                break;
+            }
+            let inside: Vec<String> = top.iter().filter(|t| t.path.starts_with(up)).map(|t| folder_name(&t.path)).collect();
+            if inside.len() > 1 {
+                if !parents.iter().any(|(q, _)| q == up) {
+                    parents.push((up.to_path_buf(), inside));
+                }
+                break;
+            }
         }
     }
+    // Only the deepest: a folder offered inside another offer's folder wins.
+    let deepest: Vec<(PathBuf, Vec<String>)> = parents.iter().filter(|(p, _)| !parents.iter().any(|(q, _)| q != p && q.starts_with(p))).cloned().collect();
+    let parents = deepest;
     let mut offers = String::new();
     for (up, names) in parents.iter().filter(|(_, n)| n.len() > 1) {
         let (last, rest) = names.split_last().unwrap();

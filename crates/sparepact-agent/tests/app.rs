@@ -767,6 +767,11 @@ async fn setup_resumes_at_its_step() {
     assert!(row(&page, &sp).contains(r#"" checked>"#), "the folder offered is ticked: {page}");
     assert!(row(&page, &sa).contains("checked disabled") && row(&page, &sb).contains("checked disabled") && row(&page, &sa).contains("Included in Side"), "{page}");
     assert!(!page.contains("are both in Side"), "no offer once it's taken: {page}");
+    // Not side by side: a and deep/c are still both in Side.
+    std::fs::create_dir_all(side.join("deep").join("c")).unwrap();
+    let sc = side.join("deep").join("c").canonicalize().unwrap().display().to_string();
+    let page = r_body(&app, &cookie, &format!("/setup/folders?extra={}&on=", urlencode(&format!("{sa}\n{sc}")))).await;
+    assert!(page.contains("a and c are both in Side.") && page.contains(&format!("pick={}", urlencode(&sp))), "{page}");
     // A folder this computer won't let Sparepact read says so and isn't ticked
     // (macOS keeps Documents, Desktop and Pictures from agents without permission).
     #[cfg(unix)]
