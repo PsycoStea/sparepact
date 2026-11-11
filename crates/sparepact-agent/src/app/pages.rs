@@ -3658,22 +3658,29 @@ fn count_text(c: &super::FolderCount) -> String {
 /// itself (some systems name it as Downloads or Desktop), and never one
 /// that overlaps an earlier one (a folder is backed up once).
 fn suggested_folders(extra: &[PathBuf]) -> Vec<(PathBuf, bool)> {
+    suggested_folders_but(extra, |_| false)
+}
+
+/// [`suggested_folders`] without the usual folders `drop` names (canonical
+/// paths), so a folder picked inside an unticked one gets its own row.
+fn suggested_folders_but(extra: &[PathBuf], drop: impl Fn(&Path) -> bool) -> Vec<(PathBuf, bool)> {
     let home = dirs::home_dir().and_then(|h| h.canonicalize().ok());
     let mut v: Vec<(PathBuf, bool)> = Vec::new();
-    let mut add = |p: Option<PathBuf>, on: bool| {
+    let mut add = |p: Option<PathBuf>, on: bool, usual: bool| {
         if let Some(p) = p.filter(|p| p.is_dir()).and_then(|p| p.canonicalize().ok())
             && home.as_ref() != Some(&p)
+            && !(usual && drop(&p))
             && !v.iter().any(|(q, _)| q.starts_with(&p) || p.starts_with(q))
         {
             v.push((p, on));
         }
     };
-    add(dirs::document_dir(), true);
-    add(dirs::picture_dir(), true);
-    add(dirs::desktop_dir(), true);
-    add(dirs::download_dir(), false);
+    add(dirs::document_dir(), true, true);
+    add(dirs::picture_dir(), true, true);
+    add(dirs::desktop_dir(), true, true);
+    add(dirs::download_dir(), false, true);
     for p in extra {
-        add(Some(p.clone()), true);
+        add(Some(p.clone()), true, false);
     }
     v
 }
@@ -3685,6 +3692,10 @@ pub struct FoldersQuery {
     extra: String,
     #[serde(default)]
     pick: String,
+    /// The folders ticked when Browse was opened, one per line: present
+    /// (even empty) means these replace the usual ticks, so going to Browse
+    /// and back keeps what was unticked (or ticked) by hand.
+    on: Option<String>,
 }
 
 pub async fn setup_folders(AxState(ctx): AxState<Ctx>, me: Me, Query(q): Query<FoldersQuery>) -> Response {
@@ -3694,11 +3705,21 @@ pub async fn setup_folders(AxState(ctx): AxState<Ctx>, me: Me, Query(q): Query<F
     };
     let mut extra: Vec<PathBuf> = q.extra.lines().chain(std::iter::once(q.pick.as_str())).map(str::trim).filter(|s| !s.is_empty()).map(PathBuf::from).collect();
     extra.dedup();
-    let list = suggested_folders(&extra);
+    let ticked: Option<Vec<PathBuf>> = q.on.as_ref().map(|on| on.lines().map(str::trim).filter(|s| !s.is_empty()).map(PathBuf::from).collect());
+    // An unticked usual folder with a picked folder inside it gives way to it.
+    let picked: Vec<PathBuf> = extra.iter().filter_map(|p| p.canonicalize().ok()).collect();
+    let list = suggested_folders_but(&extra, |u| ticked.as_ref().is_some_and(|t| !t.iter().any(|x| x == u)) && picked.iter().any(|e| e != u && e.starts_with(u)));
     let c = csrf_input(&me);
     let flash = me.flash.as_deref().map_or(String::new(), |f| format!(r#"<div class="flash">{f}</div>"#));
+    let pick = Some(q.pick.trim()).filter(|s| !s.is_empty()).map(|k| PathBuf::from(k).canonicalize().unwrap_or_else(|_| PathBuf::from(k)));
     let mut rows = String::new();
+    let mut on_now: Vec<String> = Vec::new();
     for (i, (p, on)) in list.iter().enumerate() {
+        // The folder just picked is ticked; the rest as they were left.
+        let on = match &ticked {
+            Some(t) => t.contains(p) || pick.as_ref() == Some(p),
+            None => *on,
+        };
         count_folder(&ctx, p);
         let now = ctx.sizes.lock().unwrap().get(p).cloned().unwrap_or_default();
         let val = match (now.done, &now.error) {
@@ -3707,7 +3728,10 @@ pub async fn setup_folders(AxState(ctx): AxState<Ctx>, me: Me, Query(q): Query<F
             (false, _) => r#"<span class="counting">counting</span>"#.to_string(),
         };
         // A folder this computer won't let Sparepact read isn't ticked.
-        let on = *on && now.error.is_none();
+        let on = on && now.error.is_none();
+        if on {
+            on_now.push(p.display().to_string());
+        }
         write!(
             rows,
             r#"<label class="pickrow"><input type="checkbox" name="f{i}" value="{}"{}><div class="item-main"><span class="item-title">{}</span><span class="item-sub">{}</span></div><div class="item-val" data-size="{}" data-bytes="{}" data-done="{}">{val}</div></label>"#,
@@ -3723,12 +3747,12 @@ pub async fn setup_folders(AxState(ctx): AxState<Ctx>, me: Me, Query(q): Query<F
     }
     let usual = suggested_folders(&[]);
     let extra_now: Vec<String> = list.iter().filter(|(p, _)| !usual.iter().any(|(q, _)| q == p)).map(|(p, _)| p.display().to_string()).collect();
-    let then = format!("/setup/folders?extra={}", urlenc(&extra_now.join("\n")));
+    let then = format!("/setup/folders?extra={}&on={}", urlenc(&extra_now.join("\n")), urlenc(&on_now.join("\n")));
     let inner = format!(
         r#"{flash}<h1>What should this computer back up?</h1>
 <p class="lead">Ticked folders are backed up now, then checked for changes every hour. You can change this any time on Folders.</p>
 <form method="post" action="/setup/folders">{c}<div class="formcard list" data-folders>{rows}
-<a class="item" href="/browse?then={}" style="color:var(--text)">{}<span>Another folder…</span></a>
+<a class="item" href="/browse?then={}" data-more style="color:var(--text)">{}<span>Another folder…</span></a>
 <div class="total"><span data-n></span><span class="num" data-total></span></div>
 <div style="padding:0 var(--row-x) var(--s3)"><label class="check"><input type="checkbox" name="junk" value="1" checked> <span class="hint">Leave out junk: caches, temp files, build output</span></label></div></div>
 <div class="formacts"><button>Next</button><button class="plain" name="skip" value="1" formnovalidate>Skip for now</button></div></form>{FOLDERS_JS}"#,
@@ -3756,7 +3780,16 @@ const FOLDERS_JS: &str = r#"<script>
     if (on.some(r => r.querySelector('[data-size]').dataset.done !== 'true')) t.innerHTML = '<span class="counting">counting</span>';
     else t.textContent = on.length ? fmt(on.reduce((s, r) => s + +r.querySelector('[data-size]').dataset.bytes, 0)) : '';
   };
-  box.addEventListener('change', total);
+  // Browse and back keeps the ticks as they are now (the page sends them along).
+  const more = box.querySelector('[data-more]');
+  const keep = () => {
+    const u = new URL(more.getAttribute('href'), location.origin);
+    const t = new URL(u.searchParams.get('then'), location.origin);
+    t.searchParams.set('on', [...box.querySelectorAll('.pickrow input:checked')].map(i => i.value).join('\n'));
+    u.searchParams.set('then', t.pathname + t.search);
+    more.setAttribute('href', u.pathname + u.search);
+  };
+  box.addEventListener('change', () => { total(); keep(); });
   total();
   const poll = async () => {
     const left = [...box.querySelectorAll('[data-size][data-done="false"]')];

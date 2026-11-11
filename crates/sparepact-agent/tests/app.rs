@@ -719,6 +719,21 @@ async fn setup_resumes_at_its_step() {
     std::fs::write(docs.join("a.txt"), vec![0u8; 5000]).unwrap();
     let page = r_body(&app, &cookie, &format!("/setup/folders?pick={}", docs.display())).await;
     assert!(page.contains("Docs") && page.contains("Another folder"), "{page}");
+    // Browse and back keeps the ticks: the page sends them along (`on`), and
+    // a folder unticked before browsing stays unticked; the new pick is ticked.
+    let shown_docs = docs.canonicalize().unwrap().display().to_string();
+    assert!(page.contains(&format!(r#"value="{shown_docs}" checked"#)), "{page}");
+    assert!(page.contains("%26on%3D"), "the Browse link carries the ticks: {page}");
+    let other = tmp.path().join("Other");
+    std::fs::create_dir_all(&other).unwrap();
+    let shown_other = other.canonicalize().unwrap().display().to_string();
+    let back = format!("/setup/folders?extra={}&on=&pick={}", urlencode(&shown_docs), urlencode(&other.display().to_string()));
+    let page = r_body(&app, &cookie, &back).await;
+    assert!(page.contains(&format!(r#"value="{shown_docs}">"#)), "Docs stays unticked: {page}");
+    assert!(page.contains(&format!(r#"value="{shown_other}" checked"#)), "the pick is ticked: {page}");
+    // Without `on` (an older link), the usual ticks as before.
+    let page = r_body(&app, &cookie, &format!("/setup/folders?extra={}", urlencode(&shown_docs))).await;
+    assert!(page.contains(&format!(r#"value="{shown_docs}" checked"#)), "{page}");
     // A folder this computer won't let Sparepact read says so and isn't ticked
     // (macOS keeps Documents, Desktop and Pictures from agents without permission).
     #[cfg(unix)]
