@@ -56,7 +56,8 @@ fn render(m: &Manifest, dir: &Path, key: &str) -> Result<String> {
             r#"<section id="windows"><h2>Windows</h2>
 <a class="button" href="{AT}{setup}">Download for Windows</a> <span class="muted">Windows 10 and 11, 64-bit · {}</span>
 <ol><li>Open the installer. Windows says it protected your PC, because the installer isn't signed yet: click <b>More info</b>, then <b>Run anyway</b>.</li>
-<li>Sparepact opens when it's done: enter your email and invite code.</li></ol>"#,
+<li>Sparepact opens when it's done: enter your email and invite code.</li></ol>
+<p class="muted">Later, open Sparepact from the Start menu.</p>"#,
             size(&setup)
         )?;
         if let Some(exe) = plain("x86_64-windows") {
@@ -75,6 +76,7 @@ fn render(m: &Manifest, dir: &Path, key: &str) -> Result<String> {
 <ol><li>Open the downloaded file. macOS says it can't check the file is free of malware: click <b>Done</b> (not Move to Bin).</li>
 <li>Open System Settings → Privacy &amp; Security, scroll down and click <b>Open Anyway</b>. You'll need an administrator password.</li>
 <li>Sparepact opens when it's done: enter your email and invite code.</li></ol>
+<p class="muted">Later, open Sparepact from Applications.</p>
 </section>
 "#,
             size(&pkg)
@@ -91,15 +93,32 @@ fn render(m: &Manifest, dir: &Path, key: &str) -> Result<String> {
         s.push_str(r#"<section id="linux"><h2>Linux</h2>"#);
         if !debs.is_empty() {
             s.push_str("<p>Debian, Ubuntu, Raspberry Pi OS and others based on them:</p>");
+            // The window (`sparepact`) is built for 64-bit PCs only; installed
+            // with the service in one apt run, the menu entry is there at once.
+            let app = format!("sparepact_{v}_amd64.deb");
             for (name, label) in &debs {
-                write!(s, r#"<a class="button" href="{AT}{name}">.deb for {label}</a> "#)?;
+                if name.ends_with("_amd64.deb") && have(&app) {
+                    write!(
+                        s,
+                        r#"<p><b>{label}:</b> download both packages.</p>
+<a class="button" href="{AT}{app}">Sparepact app (.deb)</a> <a class="button" href="{AT}{name}">Sparepact service (.deb)</a> <span class="muted">{} + {}</span>
+<ol><li>Install them together: <code>sudo apt install ./{name} ./{app}</code></li>
+<li>Open <b>Sparepact</b> from your apps menu and enter your email and invite code.</li></ol>
+<p class="muted">Later, open Sparepact from your apps menu.</p>"#,
+                        size(&app).replace(' ', "&nbsp;"),
+                        size(name).replace(' ', "&nbsp;")
+                    )?;
+                } else {
+                    write!(
+                        s,
+                        r#"<p><b>{label}:</b></p>
+<a class="button" href="{AT}{name}">.deb for {label}</a> <span class="muted">{}</span>
+<ol><li>Install it: <code>sudo apt install ./{name}</code></li>
+<li>Open it in your browser with <code>sparepact-agent app</code> and enter your email and invite code.</li></ol>"#,
+                        size(name)
+                    )?;
+                }
             }
-            let example = &debs[0].0;
-            write!(
-                s,
-                r#"<ol><li>Install it: <code>sudo apt install ./{example}</code></li>
-<li>Open <b>Sparepact</b> from your apps menu and enter your email and invite code.</li></ol>"#
-            )?;
         }
         let plains: Vec<String> = ["x86_64-linux", "aarch64-linux"].iter().filter_map(|p| plain(p)).collect();
         if !plains.is_empty() {
