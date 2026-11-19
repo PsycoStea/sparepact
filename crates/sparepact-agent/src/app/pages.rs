@@ -2954,7 +2954,7 @@ fn account_section(me: &Me, state: &State, list: Option<&DeviceList>, pending: &
     } else if state.config.can_backup {
         write!(
             h,
-            r#"<div class="card"><p class="card-t">Delete your account</p><p class="meta">Deletes your account and everything you have backed up, for good, after 7 days. Until then everything works as normal and any of your devices can cancel. Your donating devices start moving other people's pieces away now. <a href="/restore">Restore what you want to keep first</a>.</p>
+            r#"<div class="card"><p class="card-t">Delete your account</p><p class="meta">Deletes your account and everything you have backed up, for good, after 7 days. Until then everything works as normal and any of your devices can cancel. Your donating devices start moving other people's pieces away now. When the account is deleted, every one of its devices deletes the account's keys and any pieces it still holds for others (never your own files). <a href="/restore">Restore what you want to keep first</a>.</p>
 <form method="post" action="/delete-account">{c}<div class="field"><label>Type <b>{w}</b> to confirm <input class="short" name="word" pattern="{w}" required autocomplete="off"></label></div><div class="field"><label><input type="checkbox" name="understood" value="1" required> I understand my backups are deleted for good</label></div><div class="field"><button class="plain">Delete my account</button></div></form></div>"#,
             w = account_actions::DELETE_WORD
         )

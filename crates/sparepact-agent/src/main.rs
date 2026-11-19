@@ -921,6 +921,7 @@ async fn real_main() -> Result<()> {
             if !yes {
                 println!("This deletes your account and everything it has backed up, for good, after 7 days.");
                 println!("During those days everything keeps working, and any of your devices can cancel.");
+                println!("Then every device of the account deletes the account's keys and any pieces it holds for others (never your own files).");
                 println!("To go ahead: sparepact-agent delete-account --yes");
                 return Ok(());
             }
