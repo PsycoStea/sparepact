@@ -51,6 +51,36 @@ Creating an account, linking a device and recovering are signed by a key that is
 
 A device ID can be registered once: registering a key that is already known, removed or not, is 409. The exception is housekeeping's purge of accounts nobody can use again: every device removed more than a day ago, no recovery code, nothing stored or held, no penalty history and nothing pending. Such an account is deleted with its device rows, after which those keys could register again. An account deleted with `DELETE /v0/account` is kept as a record without personal data, so its keys stay used.
 
+### Signed replies (from agent 0.2.42)
+
+The coordinator signs its reply to every signed request (whatever the status, refusals included) with its own key (see "Tickets"), in `x-sparepact-response-signature`:
+
+```
+sparepact-v0-response
+{device_id from the request}
+{nonce from the request}
+{METHOD}
+{path including query string}
+{status}
+{BLAKE3 of the reply body, hex}
+```
+
+- The nonce binds the reply to one request, so a recorded reply can't answer another.
+- Agents from 0.2.42 use nothing from a reply that doesn't verify against the pinned key: no data, no refusal. Until the key is pinned (setup), they learn it from `GET /v0/health`, the one reply taken on trust.
+- Replies under `/v0/` carry `Cache-Control: no-store`.
+- Agents from 0.2.42 also send `x-sparepact-version` (not signed).
+
+**Removed devices.** A registered device that was removed by someone else (another device, an admin, a penalty, recovery) or whose account was deleted, and that sends `x-sparepact-version` ≥ 0.2.42, gets **410** with `{"error": "...", "removal": RemovalInstruction}`. `RemovalInstruction` = `{device_id, kind, removed_at, signature}`, where `kind` is `removed` or `account_deleted` and `signature` is over:
+
+```
+sparepact-removal-v1
+{device_id}
+{kind}
+{removed_at}
+```
+
+The device checks it against the pinned key and its own ID, deletes the pieces it holds for others, and acknowledges with `POST /v0/removal/ack` (204; the only call a removed device may make). On `account_deleted` it then also deletes the account's keys. Older agents, devices that removed themselves and devices that left properly get the plain 401 as before; no agent deletes anything on a plain 401.
+
 ### Piece receipts
 
 When a donor accepts a piece, it signs a receipt with its device key. The owner sends these to the coordinator when it commits the block, so the coordinator never takes the owner's word for where a piece went.

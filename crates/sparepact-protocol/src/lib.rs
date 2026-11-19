@@ -979,6 +979,41 @@ pub struct ErrorBody {
     pub error: String,
 }
 
+/// The first agent version that requires signed replies, sends
+/// [`auth::HDR_VERSION`] and obeys a [`RemovalInstruction`]
+/// (docs/research/account-control.md, P2a). A removed device below it gets
+/// the old plain refusal.
+pub const SIGNED_REPLIES_FROM: &str = "0.2.42";
+
+/// What a [`RemovalInstruction`] tells the device to delete.
+pub mod removal_kind {
+    /// The device was removed (by another device, an admin, or a penalty):
+    /// delete the pieces it holds for others; keep the account's keys.
+    pub const REMOVED: &str = "removed";
+    /// Its account was deleted: also delete the account's keys and data.
+    pub const ACCOUNT_DELETED: &str = "account_deleted";
+}
+
+/// The coordinator's signed instruction to a removed device (P2 design 3):
+/// verified on its own with [`auth::verify_removal`], so it can be kept in a
+/// file and checked again later (by the privileged uninstall helper, P3).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RemovalInstruction {
+    pub device_id: String,
+    /// See [`removal_kind`].
+    pub kind: String,
+    pub removed_at: i64,
+    pub signature: String,
+}
+
+/// Body of the 410 a removed device gets (agents from
+/// [`SIGNED_REPLIES_FROM`]). Acknowledge with `POST /v0/removal/ack`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RemovedBody {
+    pub error: String,
+    pub removal: RemovalInstruction,
+}
+
 /// True for lowercase hex of exactly `bytes` bytes.
 pub fn is_hex_id(s: &str, bytes: usize) -> bool {
     s.len() == bytes * 2 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))

@@ -71,7 +71,7 @@ pub async fn run(state: &State, opts: RunOptions) -> Result<()> {
     let alpns = if cfg.can_donate { vec![PIECE_ALPN.to_vec()] } else { vec![] };
     let ep = device_endpoint(&key, alpns).await?;
     let coord_key =
-        crate::pinned_coordinator_key(state, &crate::coord::Coordinator::new(&cfg.coordinator, state.device_key()?))
+        crate::pinned_coordinator_key(state, &crate::coord::Coordinator::for_state(state)?)
             .await;
     if coord_key.is_none() && cfg.can_donate {
         warn!("the coordinator's key isn't known yet: pieces are refused until it is (retried at every check-in)");
@@ -81,7 +81,7 @@ pub async fn run(state: &State, opts: RunOptions) -> Result<()> {
             .with_coordinator_key(coord_key)
             .requiring_tickets(),
     );
-    let coord = Arc::new(Coordinator::new(&cfg.coordinator, key));
+    let coord = Arc::new(Coordinator::for_state(state)?);
     // Backup devices repair their own blocks, donors on repair duty other
     // people's (no key is needed either way); the daemon's endpoint dials out.
     let duty = cfg.can_donate && cfg.repair_duty;
@@ -254,7 +254,29 @@ pub async fn run(state: &State, opts: RunOptions) -> Result<()> {
                 }
                 opts.checkin_secs.unwrap_or(u64::from(r.next_checkin_secs))
             }
-            Err(e) if format!("{e:#}").contains("unknown or removed device") => {
+            // Removed, with the coordinator's signed instruction to clean up
+            // (account-control.md P2a). The reply itself verified, so it is
+            // also good contact: a version just installed is confirmed
+            // rather than undone.
+            Err(e) if crate::coord::refused(&e, 410).is_some() => {
+                crate::update::after_checkin(&state.dir, None, now_secs());
+                let body = &crate::coord::refused(&e, 410).unwrap().body;
+                match crate::removal::check(body, coord.pinned().as_deref(), &cfg.device_id) {
+                    Ok(r) => match crate::removal::obey(state, &store, &coord, &r).await {
+                        Ok(()) => {
+                            state.mark_left(now_secs())?;
+                            info!(kind = %r.kind, "this device was removed by Sparepact and has cleaned up");
+                            break;
+                        }
+                        Err(e) => warn!("removal not finished, tried again at the next check-in: {e:#}"),
+                    },
+                    Err(e) => warn!("{e:#}"),
+                }
+                opts.checkin_secs.unwrap_or(60).min(60)
+            }
+            // Only a verified refusal counts: an unsigned or forged one is an
+            // `Unverified` error and falls through to "check-in failed".
+            Err(e) if crate::coord::refused(&e, 401).is_some_and(|r| r.msg.contains("unknown or removed device")) => {
                 rejected += 1;
                 warn!(rejected, "check-in refused: this device is unknown to the coordinator or was removed");
                 if rejected >= REMOVED_AFTER {

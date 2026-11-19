@@ -22,6 +22,7 @@ pub mod netstore;
 pub mod pieces;
 pub mod recovery;
 pub mod relays;
+pub mod removal;
 pub mod service;
 pub mod setup;
 pub mod standing;

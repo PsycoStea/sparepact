@@ -1129,7 +1129,7 @@ fn open_browser(url: &str) -> bool {
 }
 
 fn coordinator(state: &State) -> Result<Coordinator> {
-    Ok(Coordinator::new(&state.config.coordinator, state.device_key()?))
+    Coordinator::for_state(state)
 }
 
 fn read_master(path: &Path) -> Result<MasterKey> {

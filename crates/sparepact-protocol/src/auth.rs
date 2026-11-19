@@ -20,6 +20,14 @@ pub const HDR_DEVICE: &str = "x-sparepact-device";
 pub const HDR_TIMESTAMP: &str = "x-sparepact-timestamp";
 pub const HDR_NONCE: &str = "x-sparepact-nonce";
 pub const HDR_SIGNATURE: &str = "x-sparepact-signature";
+/// The coordinator's signature over its reply to a signed request
+/// (docs/research/account-control.md, P2 design 1): see [`response_message`].
+pub const HDR_RESPONSE_SIGNATURE: &str = "x-sparepact-response-signature";
+/// The agent's version, sent with every request from 0.2.42 on. Not signed:
+/// it only chooses between two refusals a removed device can get (the old
+/// plain one, or the signed removal instruction), and stripping it only
+/// gets the old one.
+pub const HDR_VERSION: &str = "x-sparepact-version";
 
 pub const MAX_CLOCK_SKEW_SECS: i64 = 300;
 
@@ -121,6 +129,78 @@ impl DeviceKey {
     pub fn sign_receipt(&self, block_id: &str, index: u8, piece_hash: &str, piece_len: u64) -> String {
         hex::encode(self.0.sign(&receipt_message(block_id, index, piece_hash, piece_len)).to_bytes())
     }
+
+    /// The coordinator's signature over its reply to one signed request
+    /// (the value of [`HDR_RESPONSE_SIGNATURE`]).
+    #[allow(clippy::too_many_arguments)] // one per field the signature covers
+    pub fn sign_response(
+        &self,
+        device_id: &str,
+        nonce: &str,
+        method: &str,
+        path: &str,
+        status: u16,
+        body: &[u8],
+    ) -> String {
+        hex::encode(self.0.sign(&response_message(device_id, nonce, method, path, status, body)).to_bytes())
+    }
+
+    /// The coordinator's instruction to a removed device to clean up
+    /// (account-control.md, P2 design 3).
+    pub fn sign_removal(&self, device_id: &str, kind: &str, removed_at: i64) -> crate::RemovalInstruction {
+        crate::RemovalInstruction {
+            device_id: device_id.to_string(),
+            kind: kind.to_string(),
+            removed_at,
+            signature: hex::encode(self.0.sign(&removal_message(device_id, kind, removed_at)).to_bytes()),
+        }
+    }
+}
+
+/// What the coordinator signs for each reply to a signed request: bound to
+/// the request's device and nonce, so a recorded reply can't answer another
+/// request, and to the status and exact body bytes.
+pub fn response_message(device_id: &str, nonce: &str, method: &str, path: &str, status: u16, body: &[u8]) -> Vec<u8> {
+    format!(
+        "sparepact-v0-response\n{device_id}\n{nonce}\n{}\n{path}\n{status}\n{}",
+        method.to_ascii_uppercase(),
+        blake3::hash(body).to_hex()
+    )
+    .into_bytes()
+}
+
+pub fn removal_message(device_id: &str, kind: &str, removed_at: i64) -> Vec<u8> {
+    format!("sparepact-removal-v1\n{device_id}\n{kind}\n{removed_at}").into_bytes()
+}
+
+/// Checks the coordinator's signature on a reply. `coordinator_key` is the
+/// pinned key (hex); the rest is the request as sent and the reply as received.
+#[allow(clippy::too_many_arguments)] // one per field the signature covers
+pub fn verify_response(
+    coordinator_key: &str,
+    device_id: &str,
+    nonce: &str,
+    method: &str,
+    path: &str,
+    status: u16,
+    body: &[u8],
+    signature: Option<&str>,
+) -> Result<(), AuthError> {
+    let key = parse_device_id(coordinator_key)?;
+    let sig = signature.and_then(parse_signature).ok_or(AuthError::Header(HDR_RESPONSE_SIGNATURE))?;
+    key.verify_strict(&response_message(device_id, nonce, method, path, status, body), &sig)
+        .map_err(|_| AuthError::BadSignature)
+}
+
+/// Checks a removal instruction: signed with `coordinator_key`, and naming
+/// `device_id` (this device). A known kind is the caller's check.
+pub fn verify_removal(coordinator_key: &str, device_id: &str, r: &crate::RemovalInstruction) -> Result<(), AuthError> {
+    if r.device_id != device_id {
+        return Err(AuthError::BadSignature);
+    }
+    let key = parse_device_id(coordinator_key)?;
+    let sig = parse_signature(&r.signature).ok_or(AuthError::BadSignature)?;
+    key.verify_strict(&removal_message(&r.device_id, &r.kind, r.removed_at), &sig).map_err(|_| AuthError::BadSignature)
 }
 
 impl std::fmt::Debug for DeviceKey {
@@ -420,5 +500,53 @@ mod tests {
         // not a range ticket.
         assert_eq!(verify_fetch_ticket(&k, &b, 3, "donor", "fetcher", &r, 400), Err(AuthError::BadSignature));
         assert_eq!(verify_fetch_range_ticket(&k, &b, 3, "donor", "fetcher", 0, 65536, &f, 400), Err(AuthError::BadSignature));
+    }
+
+    #[test]
+    fn response_signature_binds_request_and_reply() {
+        let coord = DeviceKey::generate();
+        let k = coord.device_id();
+        let sig = coord.sign_response("dev", "n1", "post", "/v0/checkin", 200, b"{}");
+        let ok = |d, n, m, p, st, b: &[u8], s: Option<&str>| verify_response(&k, d, n, m, p, st, b, s);
+        assert_eq!(ok("dev", "n1", "POST", "/v0/checkin", 200, b"{}", Some(&sig)), Ok(()));
+        // Missing, or any field different (another nonce = a replayed reply).
+        assert_eq!(
+            ok("dev", "n1", "POST", "/v0/checkin", 200, b"{}", None),
+            Err(AuthError::Header(HDR_RESPONSE_SIGNATURE))
+        );
+        for (d, n, m, p, st, b) in [
+            ("other", "n1", "POST", "/v0/checkin", 200, &b"{}"[..]),
+            ("dev", "n2", "POST", "/v0/checkin", 200, b"{}"),
+            ("dev", "n1", "GET", "/v0/checkin", 200, b"{}"),
+            ("dev", "n1", "POST", "/v0/reconcile", 200, b"{}"),
+            ("dev", "n1", "POST", "/v0/checkin", 401, b"{}"),
+            ("dev", "n1", "POST", "/v0/checkin", 200, b"{\"delete_pieces\":[]}"),
+        ] {
+            assert_eq!(ok(d, n, m, p, st, b, Some(&sig)), Err(AuthError::BadSignature), "{d} {n} {m} {p} {st}");
+        }
+        // Signed by another key.
+        let forged = DeviceKey::generate().sign_response("dev", "n1", "POST", "/v0/checkin", 200, b"{}");
+        assert_eq!(ok("dev", "n1", "POST", "/v0/checkin", 200, b"{}", Some(&forged)), Err(AuthError::BadSignature));
+    }
+
+    #[test]
+    fn removal_instruction_verifies_only_for_its_device_and_key() {
+        let coord = DeviceKey::generate();
+        let k = coord.device_id();
+        let r = coord.sign_removal("dev", crate::removal_kind::REMOVED, 1000);
+        assert_eq!(verify_removal(&k, "dev", &r), Ok(()));
+        assert_eq!(verify_removal(&k, "other", &r), Err(AuthError::BadSignature));
+        // Kind or time changed after signing: an instruction to keep the keys
+        // can't be turned into one to delete them.
+        let upgraded = crate::RemovalInstruction { kind: crate::removal_kind::ACCOUNT_DELETED.into(), ..r.clone() };
+        assert_eq!(verify_removal(&k, "dev", &upgraded), Err(AuthError::BadSignature));
+        let moved = crate::RemovalInstruction { removed_at: 1001, ..r.clone() };
+        assert_eq!(verify_removal(&k, "dev", &moved), Err(AuthError::BadSignature));
+        let forged = DeviceKey::generate().sign_removal("dev", crate::removal_kind::REMOVED, 1000);
+        assert_eq!(verify_removal(&k, "dev", &forged), Err(AuthError::BadSignature));
+        // Another device's genuine instruction, relabelled for this one.
+        let theirs = coord.sign_removal("other", crate::removal_kind::REMOVED, 1000);
+        let relabelled = crate::RemovalInstruction { device_id: "dev".into(), ..theirs };
+        assert_eq!(verify_removal(&k, "dev", &relabelled), Err(AuthError::BadSignature));
     }
 }

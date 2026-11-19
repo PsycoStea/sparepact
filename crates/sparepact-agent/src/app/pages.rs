@@ -90,7 +90,7 @@ fn load(ctx: &Ctx) -> Option<State> {
 }
 
 fn coordinator(state: &State) -> Result<Coordinator> {
-    Ok(Coordinator::new(&state.config.coordinator, state.device_key()?))
+    Coordinator::for_state(state)
 }
 
 async fn coord_get<T: DeserializeOwned>(state: &State, path: &str) -> Result<T> {
@@ -107,6 +107,30 @@ fn page(me: &Me, state: &State, title: &str, active: &str, inner: &str) -> Respo
 fn page_with(me: &Me, state: &State, standing: Option<&Standing>, title: &str, active: &str, inner: &str) -> Response {
     let standing = standing.filter(|_| state.config.left_at.is_none());
     html(shell(title, active, me, &state.config.name, state.config.can_backup, standing, inner))
+}
+
+/// Headline and text for a device that has left: on its own, or removed by
+/// Sparepact with a signed instruction (account-control.md P2a).
+fn removal_text(dir: &std::path::Path) -> (String, String) {
+    match crate::removal::load(dir) {
+        Some(r) if r.kind == sparepact_protocol::removal_kind::ACCOUNT_DELETED => (
+            "This device's account was deleted".into(),
+            format!(
+                "Sparepact deleted the pieces this device stored for other people, and this account's keys, on {} UTC. \
+                 Your own files were not touched. Uninstall Sparepact to finish.",
+                when(r.removed_at)
+            ),
+        ),
+        Some(r) => (
+            "This device was removed from its account".into(),
+            format!(
+                "Removed on {} UTC. Sparepact deleted the pieces this device stored for other people. \
+                 Your own files and this account's key folder were not touched. Uninstall Sparepact to finish.",
+                when(r.removed_at)
+            ),
+        ),
+        None => ("This device has left the network".into(), "You can turn Sparepact off or uninstall it.".into()),
+    }
 }
 
 /// A size as the app writes it (design/content.md): MB under a gigabyte, one
@@ -280,7 +304,8 @@ pub async fn home(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
     // verdict"); the first is the headline, the rest are cards.
     let mut bad: Vec<Problem> = Vec::new();
     if left {
-        bad.push(Problem::new("This device has left the network", "You can turn Sparepact off or uninstall it.", ""));
+        let (title, text) = removal_text(&state.dir);
+        bad.push(Problem::new(&title, &text, ""));
     }
     if let Some(p) = account.and_then(|a| a.pending.iter().find(|p| p.kind == change::DELETE_ACCOUNT)) {
         let title = format!("Account to be deleted on {}", local_when(p.effective_at));
@@ -2764,7 +2789,10 @@ pub async fn devices(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
         let h = format!(
             "{}{}",
             head("Devices", ""),
-            note(&format!("This device left the network on {} UTC. You can turn Sparepact off or uninstall it. Its pieces were moved to other donors first.", when(at)))
+            note(&match crate::removal::load(&state.dir) {
+                Some(_) => removal_text(&state.dir).1,
+                None => format!("This device left the network on {} UTC. You can turn Sparepact off or uninstall it. Its pieces were moved to other donors first.", when(at)),
+            })
         );
         return page(&me, &state, "Devices", "/devices", &h);
     }

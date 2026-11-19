@@ -1,25 +1,64 @@
 //! Signed HTTP calls to the coordinator (docs/PROTOCOL.md).
+//!
+//! Every reply must carry the coordinator's signature over this request's
+//! nonce and the reply itself (docs/research/account-control.md, P2 design
+//! 1-2), checked against the pinned coordinator key. A reply that doesn't
+//! verify is an [`Unverified`] error: neither a success nor a refusal. A
+//! device whose key isn't pinned yet (setup) learns it from `/v0/health`
+//! first, the one reply taken on trust.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    sync::RwLock,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use anyhow::{Context, Result};
 use serde::{Serialize, de::DeserializeOwned};
-use sparepact_protocol::{ErrorBody, auth::DeviceKey};
+use sparepact_protocol::{
+    ErrorBody,
+    auth::{DeviceKey, HDR_NONCE, HDR_RESPONSE_SIGNATURE, HDR_VERSION, verify_response},
+};
 
 const MAX_RATE_LIMIT_RETRIES: u32 = 5;
 /// Longer waits are reported as errors instead (the caller retries later).
 const MAX_RATE_LIMIT_WAIT_SECS: u64 = 300;
+const HEALTH: &str = "/v0/health";
 
 pub struct Coordinator {
     base: String,
     http: reqwest::Client,
     key: DeviceKey,
+    /// The coordinator key replies are checked against (hex).
+    pinned: RwLock<Option<String>>,
 }
 
 impl Coordinator {
+    /// Without a pinned key: the first call learns it from `/v0/health`.
+    /// Devices that are set up use [`Self::for_state`].
     pub fn new(base: &str, key: DeviceKey) -> Self {
         Self::install_tls();
-        Self { base: base.trim_end_matches('/').to_string(), http: reqwest::Client::new(), key }
+        Self {
+            base: base.trim_end_matches('/').to_string(),
+            http: reqwest::Client::new(),
+            key,
+            pinned: RwLock::new(None),
+        }
+    }
+
+    /// For a set-up device: its coordinator, its key, and the coordinator key
+    /// it pinned.
+    pub fn for_state(state: &crate::state::State) -> Result<Self> {
+        Ok(Self::new(&state.config.coordinator, state.device_key()?).with_pinned(state.config.coordinator_key.clone()))
+    }
+
+    pub fn with_pinned(self, key: Option<String>) -> Self {
+        *self.pinned.write().unwrap() = key;
+        self
+    }
+
+    /// The coordinator key replies are checked against, once known.
+    pub fn pinned(&self) -> Option<String> {
+        self.pinned.read().unwrap().clone()
     }
 
     /// reqwest needs a process-wide rustls provider; use ring, which iroh
@@ -36,14 +75,20 @@ impl Coordinator {
         self.key.device_id()
     }
 
-    /// Status, `Retry-After` seconds (if any) and body.
+    /// Status, `Retry-After` seconds (if any) and body, of a reply whose
+    /// signature checked out.
     async fn raw(&self, method: &str, path: &str, body: Vec<u8>) -> Result<(u16, Option<u64>, Vec<u8>)> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
         let mut req = self
             .http
             .request(reqwest::Method::from_bytes(method.as_bytes())?, format!("{}{path}", self.base))
-            .header("content-type", "application/json");
+            .header("content-type", "application/json")
+            .header(HDR_VERSION, crate::update::VERSION);
+        let mut nonce = String::new();
         for (k, v) in self.key.sign_request(method, path, &body, now) {
+            if k == HDR_NONCE {
+                nonce = v.clone();
+            }
             req = req.header(k, v);
         }
         let resp = req.body(body).send().await.with_context(|| format!("contacting coordinator {}", self.base))?;
@@ -53,7 +98,28 @@ impl Coordinator {
             .get(reqwest::header::RETRY_AFTER)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.trim().parse().ok());
-        Ok((status, retry_after, resp.bytes().await?.to_vec()))
+        let sig = resp.headers().get(HDR_RESPONSE_SIGNATURE).and_then(|v| v.to_str().ok()).map(str::to_string);
+        let bytes = resp.bytes().await?.to_vec();
+        self.verify(method, path, &nonce, status, &bytes, sig.as_deref()).await?;
+        Ok((status, retry_after, bytes))
+    }
+
+    async fn verify(&self, method: &str, path: &str, nonce: &str, status: u16, body: &[u8], sig: Option<&str>) -> Result<()> {
+        let key = match self.pinned() {
+            Some(k) => k,
+            // Learning the key: the one reply taken on trust.
+            None if path == HEALTH => return Ok(()),
+            None => {
+                // Boxed: health() comes back through raw().
+                let h = Box::pin(self.health()).await.context("learning the coordinator's key")?;
+                let k = h.coordinator_key.context("the coordinator publishes no key")?;
+                *self.pinned.write().unwrap() = Some(k.clone());
+                k
+            }
+        };
+        verify_response(&key, &self.key.device_id(), nonce, method, path, status, body, sig).map_err(|e| {
+            anyhow::Error::new(Unverified { method: method.into(), path: path.into(), status, why: e.to_string() })
+        })
     }
 
     async fn checked<B: Serialize>(&self, method: &str, path: &str, body: Option<&B>) -> Result<Vec<u8>> {
@@ -79,7 +145,7 @@ impl Coordinator {
             let msg = serde_json::from_slice::<ErrorBody>(&resp)
                 .map(|e| e.error)
                 .unwrap_or_else(|_| String::from_utf8_lossy(&resp).into_owned());
-            return Err(Refused { method: method.into(), path: path.into(), status, msg }.into());
+            return Err(Refused { method: method.into(), path: path.into(), status, msg, body: resp }.into());
         }
         Ok(resp)
     }
@@ -133,6 +199,8 @@ pub struct Refused {
     pub status: u16,
     /// The coordinator's reason, in plain words.
     pub msg: String,
+    /// The whole reply (a 410 carries the removal instruction).
+    pub body: Vec<u8>,
 }
 
 impl std::fmt::Display for Refused {
@@ -142,6 +210,34 @@ impl std::fmt::Display for Refused {
 }
 
 impl std::error::Error for Refused {}
+
+/// A reply without a valid coordinator signature: someone between this
+/// device and the coordinator may have changed it, so nothing in it is used.
+/// Its text is deliberately not shown, so it can never pass for a refusal.
+#[derive(Debug)]
+pub struct Unverified {
+    pub method: String,
+    pub path: String,
+    pub status: u16,
+    pub why: String,
+}
+
+impl std::fmt::Display for Unverified {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "coordinator: {} {} -> {}: the reply failed its signature check ({}), so it was ignored",
+            self.method, self.path, self.status, self.why
+        )
+    }
+}
+
+impl std::error::Error for Unverified {}
+
+/// The coordinator refused with this status (a verified reply).
+pub fn refused(e: &anyhow::Error, status: u16) -> Option<&Refused> {
+    e.chain().find_map(|c| c.downcast_ref::<Refused>()).filter(|r| r.status == status)
+}
 
 /// An error in plain words, for the app and the CLI: a refusal (4xx) is the
 /// coordinator's own reason, without the method and path; an unreachable
@@ -164,4 +260,139 @@ pub fn unreachable(e: &anyhow::Error) -> bool {
         c.downcast_ref::<reqwest::Error>().is_some_and(|r| r.is_connect() || r.is_timeout() || r.is_request())
             || c.is::<tokio::time::error::Elapsed>()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use axum::{
+        http::{HeaderMap, StatusCode},
+        response::IntoResponse,
+    };
+    use sparepact_protocol::auth::HDR_DEVICE;
+
+    use super::*;
+
+    /// How the fake coordinator signs its replies.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Sign {
+        Good,
+        Missing,
+        OtherKey,
+        /// A genuine signature, but for the previous request (a replay).
+        Previous,
+    }
+
+    struct Fake {
+        coord: DeviceKey,
+        mode: Mutex<Sign>,
+        status: Mutex<u16>,
+        body: Mutex<Vec<u8>>,
+        last: Mutex<Option<String>>,
+    }
+
+    async fn serve(fake: Arc<Fake>) -> String {
+        let handler = move |method: axum::http::Method, uri: axum::http::Uri, h: HeaderMap| {
+            let fake = fake.clone();
+            async move {
+                let get = |n: &str| h.get(n).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+                let (dev, nonce) = (get(HDR_DEVICE), get(HDR_NONCE));
+                let status = *fake.status.lock().unwrap();
+                let body = fake.body.lock().unwrap().clone();
+                let path = uri.path_and_query().unwrap().as_str().to_string();
+                let sig_for = |k: &DeviceKey, n: &str| k.sign_response(&dev, n, method.as_str(), &path, status, &body);
+                let prev = fake.last.lock().unwrap().replace(nonce.clone());
+                let sig = match *fake.mode.lock().unwrap() {
+                    Sign::Good => Some(sig_for(&fake.coord, &nonce)),
+                    Sign::Missing => None,
+                    Sign::OtherKey => Some(sig_for(&DeviceKey::generate(), &nonce)),
+                    Sign::Previous => Some(sig_for(&fake.coord, &prev.unwrap_or_default())),
+                };
+                let mut r = (StatusCode::from_u16(status).unwrap(), body).into_response();
+                if let Some(s) = sig {
+                    r.headers_mut().insert(HDR_RESPONSE_SIGNATURE, s.parse().unwrap());
+                }
+                r
+            }
+        };
+        let app = axum::Router::new().fallback(handler);
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        base
+    }
+
+    fn set(f: &Fake, mode: Sign, status: u16, body: &str) {
+        *f.mode.lock().unwrap() = mode;
+        *f.status.lock().unwrap() = status;
+        *f.body.lock().unwrap() = body.as_bytes().to_vec();
+    }
+
+    fn unverified(e: &anyhow::Error) -> bool {
+        e.chain().any(|c| c.is::<Unverified>())
+    }
+
+    #[tokio::test]
+    async fn only_replies_signed_for_this_request_are_used() {
+        let fake = Arc::new(Fake {
+            coord: DeviceKey::generate(),
+            mode: Mutex::new(Sign::Good),
+            status: Mutex::new(200),
+            body: Mutex::new(Vec::new()),
+            last: Mutex::new(None),
+        });
+        let base = serve(fake.clone()).await;
+        let c = Coordinator::new(&base, DeviceKey::generate()).with_pinned(Some(fake.coord.device_id()));
+        let deletes = r#"{"delete":[{"block_id":"aa","index":1}],"missing":0,"kept":0}"#;
+
+        // Positive control: a genuine reply is used.
+        set(&fake, Sign::Good, 200, deletes);
+        let r: sparepact_protocol::ReconcileResponse = c.send("POST", "/v0/reconcile", Some(&())).await.unwrap();
+        assert_eq!(r.delete.len(), 1);
+
+        // Missing, another key, a genuine reply to an earlier request: nothing
+        // in them is used.
+        for mode in [Sign::Missing, Sign::OtherKey, Sign::Previous] {
+            set(&fake, mode, 200, deletes);
+            let e = c.send::<_, sparepact_protocol::ReconcileResponse>("POST", "/v0/reconcile", Some(&())).await.unwrap_err();
+            assert!(unverified(&e), "{e:#}");
+        }
+
+        // A forged "removed" refusal is not a refusal, so it can't count
+        // towards giving up; a genuine one is.
+        let gone = r#"{"error":"unknown or removed device"}"#;
+        set(&fake, Sign::OtherKey, 401, gone);
+        let e = c.send_empty::<()>("POST", "/v0/checkin", None).await.unwrap_err();
+        assert!(unverified(&e) && refused(&e, 401).is_none());
+        assert!(!format!("{e:#}").contains("unknown or removed device"));
+        set(&fake, Sign::Good, 401, gone);
+        let e = c.send_empty::<()>("POST", "/v0/checkin", None).await.unwrap_err();
+        assert!(refused(&e, 401).is_some_and(|r| r.msg == "unknown or removed device"));
+    }
+
+    #[tokio::test]
+    async fn an_unpinned_device_learns_the_key_from_health_then_requires_it() {
+        let fake = Arc::new(Fake {
+            coord: DeviceKey::generate(),
+            mode: Mutex::new(Sign::Good),
+            status: Mutex::new(200),
+            body: Mutex::new(Vec::new()),
+            last: Mutex::new(None),
+        });
+        let base = serve(fake.clone()).await;
+        let health = format!(r#"{{"status":"ok","coordinator_key":"{}"}}"#, fake.coord.device_id());
+        set(&fake, Sign::Missing, 200, &health);
+        let c = Coordinator::new(&base, DeviceKey::generate());
+        // Health is taken on trust only while no key is known.
+        assert_eq!(c.health().await.unwrap().coordinator_key, Some(fake.coord.device_id()));
+        assert_eq!(c.pinned(), None);
+        // Any other call learns the key first (here the reply is signed with
+        // another key, so it fails), and from then on health must verify too.
+        set(&fake, Sign::OtherKey, 200, &health);
+        let e = c.get::<sparepact_protocol::Health>("/v0/account").await.unwrap_err();
+        assert!(unverified(&e), "{e:#}");
+        assert_eq!(c.pinned(), Some(fake.coord.device_id()));
+        assert!(unverified(&c.health().await.unwrap_err()));
+    }
 }

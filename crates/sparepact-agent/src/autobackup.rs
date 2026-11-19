@@ -252,7 +252,7 @@ pub fn repo_on(state: &State, ep: iroh::Endpoint, lane: Lane) -> Result<Repo<Net
     if !state.config.can_backup {
         bail!("this device is donate-only");
     }
-    let coord = Arc::new(Coordinator::new(&state.config.coordinator, state.device_key()?));
+    let coord = Arc::new(Coordinator::for_state(state)?);
     let rt = tokio::runtime::Handle::current();
     let cache = BlockCache::open(state.dir.join("cache"), TREE_CACHE_BYTES)?;
     // Everything this repository commits is journaled, so a restored
@@ -410,7 +410,7 @@ pub async fn run_or_hold(
     let (folder, mut opts) = (f.path.clone(), options(f));
     opts.dedup_also = dedup_also(&state.config.folders, &f.path);
     opts.device = Some(state.config.device_id.clone());
-    let recovery = (Journal::new(&state.dir), Coordinator::new(&state.config.coordinator, state.device_key()?));
+    let recovery = (Journal::new(&state.dir), Coordinator::for_state(state)?);
     let rt = tokio::runtime::Handle::current();
     let nth = state.config.folders.iter().position(|x| x.path == f.path).map_or(1, |i| i + 1);
     let of = state.config.folders.len().max(nth);
@@ -537,7 +537,7 @@ pub async fn account_devices(state: &State) -> Result<HashSet<String>> {
 }
 
 async fn device_list(state: &State) -> Result<sparepact_protocol::DeviceList> {
-    let coord = Coordinator::new(&state.config.coordinator, state.device_key()?);
+    let coord = Coordinator::for_state(state)?;
     coord.get("/v0/devices").await.context("listing the account's devices")
 }
 
@@ -757,7 +757,7 @@ pub fn repack_headroom(st: &sparepact_protocol::Standing) -> u64 {
 
 /// Why repack must wait for another device of the account, if it must.
 pub async fn repack_waits_for(state: &State) -> Result<Option<String>> {
-    let coord = crate::coord::Coordinator::new(&state.config.coordinator, state.device_key()?);
+    let coord = crate::coord::Coordinator::for_state(state)?;
     let list: sparepact_protocol::DeviceList = coord.get("/v0/devices").await?;
     Ok(peer_too_old(&list, &state.config.device_id, "repack"))
 }
@@ -923,7 +923,7 @@ async fn claim_if_recovering(dir: &Path) -> Result<()> {
     if !state.config.can_backup {
         return Ok(());
     }
-    let coord = Coordinator::new(&state.config.coordinator, state.device_key()?);
+    let coord = Coordinator::for_state(&state)?;
     if coord.health().await?.recovery_until.is_none_or(|u| u <= now()) || Journal::new(&state.dir).live().is_empty() {
         return Ok(());
     }
