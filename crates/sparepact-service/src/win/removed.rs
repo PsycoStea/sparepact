@@ -102,8 +102,11 @@ pub fn remove_own_files(paths: &[String]) -> Result<i32> {
         let path = Path::new(p);
         let r = match std::fs::symlink_metadata(path) {
             Err(_) => continue,
-            Ok(m) if m.is_dir() && !m.file_type().is_symlink() => std::fs::remove_dir_all(path),
-            Ok(m) if m.is_dir() => std::fs::remove_dir(path),
+            // A junction or link (Rust reports both as symlinks): the link
+            // goes, never what it points at. A directory link needs
+            // RemoveDirectory, a file link DeleteFile.
+            Ok(m) if m.file_type().is_symlink() => std::fs::remove_dir(path).or_else(|_| std::fs::remove_file(path)),
+            Ok(m) if m.is_dir() => std::fs::remove_dir_all(path),
             Ok(_) => std::fs::remove_file(path),
         };
         match r {
