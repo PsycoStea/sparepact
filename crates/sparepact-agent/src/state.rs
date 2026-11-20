@@ -132,7 +132,7 @@ impl State {
 
     /// Changes one thing in the config as saved now, not as loaded: the app
     /// edits folders and donated space while the service runs on its copy.
-    fn update_saved_config(&self, f: impl FnOnce(&mut Config)) -> Result<()> {
+    pub(crate) fn update_saved_config(&self, f: impl FnOnce(&mut Config)) -> Result<()> {
         let mut c = Self::load(&self.dir).map(|s| s.config).unwrap_or_else(|_| self.config.clone());
         f(&mut c);
         write_config(&self.dir, &c)

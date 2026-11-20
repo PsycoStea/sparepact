@@ -3,7 +3,7 @@
 
 use sparepact_protocol::Standing;
 
-fn days(secs: i64) -> String {
+pub(crate) fn days(secs: i64) -> String {
     let d = secs.max(0) as f64 / 86_400.0;
     if d >= 1.0 { format!("{d:.0} days") } else { format!("{:.0} hours", secs.max(0) as f64 / 3600.0) }
 }
@@ -31,6 +31,22 @@ fn short(id: &str) -> &str {
     id.get(..8).unwrap_or(id)
 }
 
+/// A warning in words, by where it comes from: an uptime one lifts if
+/// uptime recovers; one from Sparepact becomes a strike unless Sparepact
+/// clears it (account-control.md P1).
+pub fn warning_text(w: &sparepact_protocol::StarWarning, now: i64) -> String {
+    match (w.uptime(), w.by_sparepact()) {
+        (false, _) => format!("{}: a strike in {} (★{}) unless Sparepact clears it first", w.reason, days(w.at - now), w.drops_to),
+        (true, true) => format!(
+            "{}: drops to ★{} in {}; the uptime part lifts if it recovers, the warning from Sparepact only if Sparepact clears it",
+            w.reason,
+            w.drops_to,
+            days(w.at - now)
+        ),
+        (true, false) => format!("{}: drops to ★{} in {} unless it recovers", w.reason, w.drops_to, days(w.at - now)),
+    }
+}
+
 /// One headline plus the things holding the account back, each a line.
 pub fn describe(st: &Standing, this_device: &str, now: i64) -> Vec<String> {
     let stars = "★".repeat(usize::from(st.stars.clamp(1, 5)));
@@ -44,6 +60,10 @@ pub fn describe(st: &Standing, this_device: &str, now: i64) -> Vec<String> {
     } else {
         format!("{stars} (not donating: donate space to earn stars)")
     }];
+    if let Some(p) = &st.pinned {
+        let until = p.until.map_or(String::new(), |u| format!(" for {}", days(u - now)));
+        out.push(format!("stars set by Sparepact{until}: they don't grow or drop by themselves meanwhile (strikes still count)"));
+    }
     if st.used_bytes > 0 || st.allowance_bytes > 0 {
         let mut line = format!("Backups: {} of {}", size(st.used_bytes), size(st.allowance_bytes));
         if st.credited_bytes > 0 {
@@ -99,7 +119,12 @@ pub fn describe(st: &Standing, this_device: &str, now: i64) -> Vec<String> {
         out.push("! new backups are paused until the strike wears off (restores and donating carry on)".into());
     }
     if let Some(w) = &st.warning {
-        out.push(format!("! {}: drops to ★{} in {} unless it recovers", w.reason, w.drops_to, days(w.at - now)));
+        out.push(format!("! {}", warning_text(w, now)));
+    }
+    for p in &st.backups_paused {
+        let who = if p.device_id == this_device { "this device".to_string() } else { format!("device {}", short(&p.device_id)) };
+        let until = p.until.map_or(String::new(), |u| format!(" for {}", days(u - now)));
+        out.push(format!("! new backups from {who} are paused by Sparepact{until}: {} (restores carry on)", p.reason));
     }
     for p in &st.paused {
         let who = if p.device_id == this_device { "this device".to_string() } else { format!("device {}", short(&p.device_id)) };
@@ -234,5 +259,29 @@ mod tests {
         let lines = describe(&st, "me", 0);
         assert!(lines.iter().any(|l| l.ends_with("incl. 1.00 GB extra")));
         assert!(lines.iter().any(|l| l.starts_with("! download cap reached")));
+    }
+
+    #[test]
+    fn sparepacts_own_warnings_pins_and_backup_pauses_read_as_such() {
+        use sparepact_protocol::{PausedDevice, Pinned, StarWarning, WARNING_BOTH, WARNING_SPAREPACT};
+        let mut st: Standing = serde_json::from_value(serde_json::json!({
+            "stars": 3, "earned": 3, "donating": true, "donating_since": 0, "uptime_pct": 99, "strikes": [],
+            "strikes_clear_at": null, "warning": null, "frozen": false, "paused": [], "backup_device_limit": 4, "ratio": "2:1"
+        }))
+        .unwrap();
+        let day = 86_400;
+        st.warning = Some(StarWarning { drops_to: 2, at: 5 * day, reason: "Warning from Sparepact (AR-10)".into(), source: Some(WARNING_SPAREPACT.into()) });
+        let lines = describe(&st, "me", 0);
+        assert!(lines.iter().any(|l| l.contains("AR-10): a strike in") && !l.contains("unless it recovers")), "{lines:?}");
+        st.warning.as_mut().unwrap().source = Some(WARNING_BOTH.into());
+        assert!(describe(&st, "me", 0).iter().any(|l| l.contains("the uptime part lifts if it recovers")));
+        st.warning.as_mut().unwrap().source = None;
+        assert!(describe(&st, "me", 0).iter().any(|l| l.ends_with("unless it recovers")), "older coordinators: uptime");
+        st.warning = None;
+        st.pinned = Some(Pinned { until: Some(3 * day) });
+        st.backups_paused = vec![PausedDevice { device_id: "me".into(), until: Some(2 * day), reason: "AR-2".into() }];
+        let lines = describe(&st, "me", 0);
+        assert!(lines.iter().any(|l| l.starts_with("stars set by Sparepact for 3 days")), "{lines:?}");
+        assert!(lines.iter().any(|l| l == "! new backups from this device are paused by Sparepact for 2 days: AR-2 (restores carry on)"), "{lines:?}");
     }
 }

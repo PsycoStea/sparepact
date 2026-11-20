@@ -454,6 +454,34 @@ impl Default for Bucket {
 static UP: Bucket = Bucket::new();
 static DOWN: Bucket = Bucket::new();
 static CURRENT: Mutex<Option<(Limits, bool)>> = Mutex::new(None);
+/// A cap an admin set on this device (crate::controls), while it lasts.
+static CAP: Mutex<Option<Rate>> = Mutex::new(None);
+
+/// Sparepact's cap from now on (`None`: no cap).
+pub fn set_cap(cap: Option<Rate>) {
+    *CAP.lock().unwrap() = cap;
+    refresh();
+}
+
+/// Sparepact's cap in force in this process.
+pub fn cap() -> Option<Rate> {
+    *CAP.lock().unwrap()
+}
+
+/// The lower of two limits in each direction (`None`: unlimited).
+pub fn lower(a: Rate, b: Rate) -> Rate {
+    let low = |x: Option<u32>, y: Option<u32>| match (x, y) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (x, y) => x.or(y),
+    };
+    Rate { up_kbps: low(a.up_kbps, b.up_kbps), down_kbps: low(a.down_kbps, b.down_kbps) }
+}
+
+/// The rate in force: the user's limits, lowered by Sparepact's cap, never
+/// below the floor (a capped donor still serves restores).
+pub fn effective(own: Rate, cap: Option<Rate>, donating: bool) -> Rate {
+    with_floor(cap.map_or(own, |c| lower(own, c)), donating)
+}
 
 fn bucket(dir: Dir) -> &'static Bucket {
     match dir {
@@ -524,7 +552,8 @@ fn refresh() {
 /// The limits that apply in this process now (the floor included).
 pub fn now_rate() -> Rate {
     let current = CURRENT.lock().unwrap().clone();
-    current.map_or(Rate::default(), |(l, d)| with_floor(l.at(Local::now().naive_local()), d))
+    let cap = cap();
+    current.map_or_else(|| effective(Rate::default(), cap, false), |(l, d)| effective(l.at(Local::now().naive_local()), cap, d))
 }
 
 /// Keeps this process's limiter on the device's limits: re-reads them from
@@ -533,6 +562,7 @@ pub fn start(dir: PathBuf) {
     tokio::spawn(async move {
         loop {
             if let Ok(s) = State::load(&dir) {
+                *CAP.lock().unwrap() = crate::controls::Controls::load(&dir).cap_rate(chrono::Utc::now().timestamp());
                 apply(&s.config.limits, s.config.can_donate);
             }
             tokio::time::sleep(Duration::from_secs(15)).await;
@@ -644,5 +674,18 @@ mod tests {
         let t1 = tokio::time::Instant::now();
         b.take(Lane::Own, 1 << 30).await;
         assert!(t1.elapsed() < Duration::from_millis(1));
+    }
+
+    #[test]
+    fn sparepacts_cap_lowers_the_users_limit_but_never_below_the_floor() {
+        let r = |u: Option<u32>, d: Option<u32>| Rate { up_kbps: u, down_kbps: d };
+        // No cap: the user's limits.
+        assert_eq!(effective(r(Some(8_000), None), None, true), r(Some(8_000), None));
+        // The lower of the two, each way; unlimited loses to a cap.
+        assert_eq!(effective(r(Some(8_000), None), Some(r(Some(5_000), Some(20_000))), true), r(Some(5_000), Some(20_000)));
+        assert_eq!(effective(r(Some(3_000), None), Some(r(Some(5_000), None)), true), r(Some(3_000), None));
+        // A cap below the floor is raised to it: 2 Mbps donating, 1 otherwise.
+        assert_eq!(effective(r(None, None), Some(r(Some(500), Some(500))), true), r(Some(FLOOR_DONATING_KBPS), Some(FLOOR_DONATING_KBPS)));
+        assert_eq!(effective(r(None, None), Some(r(Some(500), None)), false), r(Some(FLOOR_KBPS), None));
     }
 }

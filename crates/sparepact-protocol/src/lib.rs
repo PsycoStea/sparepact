@@ -374,6 +374,34 @@ pub struct CheckinResponse {
     /// coordinators, and ones whose relays are open, send none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_token: Option<String>,
+    /// A speed cap an admin set on this device (account-control-p2b.md): the
+    /// device uses the lower of it and its user's own limit, never below
+    /// the floor. Absent: no cap (and from older coordinators).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed_cap: Option<SpeedCap>,
+    /// The coordinator's view of this device: its account and roles. A
+    /// device moved to another account by an admin learns it here (older
+    /// coordinators send none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<DeviceRoles>,
+}
+
+/// An admin's speed cap on one device.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SpeedCap {
+    pub up_kbps: Option<u32>,
+    pub down_kbps: Option<u32>,
+    /// When it ends by itself.
+    pub until: Option<i64>,
+    pub reason: String,
+}
+
+/// A device as the coordinator has it.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeviceRoles {
+    pub account_id: String,
+    pub can_backup: bool,
+    pub can_donate: bool,
 }
 
 /// A storage check (DESIGN.md §5): prove this device still holds a piece by
@@ -517,6 +545,21 @@ pub struct Standing {
     /// Older coordinators don't send it.
     #[serde(default)]
     pub levels: Option<StarTable>,
+    /// Stars set by hand by an admin (account-control.md P1): `stars` and
+    /// `earned` are that level until then (older coordinators: none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned: Option<Pinned>,
+    /// The account's devices whose new backups an admin paused
+    /// (account-control-p2b.md). Older coordinators send none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backups_paused: Vec<PausedDevice>,
+}
+
+/// Stars pinned by an admin.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Pinned {
+    /// `None`: until an admin changes it.
+    pub until: Option<i64>,
 }
 
 /// The stars as the coordinator applies them (DESIGN.md §6; every number
@@ -559,6 +602,27 @@ pub struct StarWarning {
     pub drops_to: u8,
     pub at: i64,
     pub reason: String,
+    /// Where it comes from: [`WARNING_UPTIME`] (older coordinators send
+    /// none, and mean this), [`WARNING_SPAREPACT`] (given by an admin: a
+    /// strike when it's due, whatever the uptime), or [`WARNING_BOTH`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+pub const WARNING_UPTIME: &str = "uptime";
+pub const WARNING_SPAREPACT: &str = "sparepact";
+pub const WARNING_BOTH: &str = "both";
+
+impl StarWarning {
+    /// Whether keeping devices online can lift it (an uptime warning).
+    pub fn uptime(&self) -> bool {
+        self.source.as_deref().is_none_or(|s| s != WARNING_SPAREPACT)
+    }
+
+    /// Whether an admin gave it (it ends in a strike unless cleared).
+    pub fn by_sparepact(&self) -> bool {
+        matches!(self.source.as_deref(), Some(WARNING_SPAREPACT | WARNING_BOTH))
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -1188,5 +1252,25 @@ mod tests {
         };
         let back: ClaimRequest = serde_json::from_str(&serde_json::to_string(&claim).unwrap()).unwrap();
         assert_eq!(back, claim);
+    }
+
+    #[test]
+    fn account_control_p2b_fields_are_optional() {
+        // A reply from a coordinator before P2b-2: no cap, no roles, no pin.
+        let r: CheckinResponse = serde_json::from_str(
+            r#"{"server_time":1,"observed_ip":"x","delete_pieces":[],"next_checkin_secs":300}"#,
+        )
+        .unwrap();
+        assert_eq!((&r.speed_cap, &r.device), (&None, &None));
+        let w: StarWarning = serde_json::from_str(r#"{"drops_to":2,"at":5,"reason":"uptime 80%"}"#).unwrap();
+        assert!(w.uptime() && !w.by_sparepact(), "no source: an uptime warning");
+        let src = |s: &str| StarWarning { drops_to: 1, at: 0, reason: String::new(), source: Some(s.into()) };
+        assert!(!src(WARNING_SPAREPACT).uptime() && src(WARNING_SPAREPACT).by_sparepact());
+        assert!(src(WARNING_BOTH).uptime() && src(WARNING_BOTH).by_sparepact());
+        // Not sent when empty, so older agents see the replies they know.
+        let st = serde_json::to_value(SpeedCap::default()).unwrap();
+        assert!(st.get("up_kbps").is_some());
+        let none = serde_json::to_string(&r).unwrap();
+        assert!(!none.contains("speed_cap") && !none.contains("\"device\""), "{none}");
     }
 }

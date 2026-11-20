@@ -340,10 +340,18 @@ pub async fn home(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
 
     // Needs attention, never the headline.
     let mut warn = String::new();
+    // Moved to another account by Sparepact: said for 30 days.
+    if let Some(m) = crate::controls::Controls::load(&state.dir).moved.filter(|m| t - m.at < 30 * 86_400) {
+        warn.push_str(&attention("warn", "Moved to another account", &esc(&crate::controls::moved_line(&m)), ""));
+    }
     if let Some(st) = &standing {
         if let Some(w) = &st.warning {
-            let meta = format!("{}: the account drops to {} {} unless it recovers. Keep your donating devices on and connected.", capital(&w.reason), level_name(w.drops_to), in_days(w.at - t));
-            warn.push_str(&attention("warn", "A star is at risk", &esc(&meta), &link_button("/stars", "Details")));
+            warn.push_str(&attention("warn", "A star is at risk", &esc(&warning_meta(w, t)), &link_button("/stars", "Details")));
+        }
+        for p in st.backups_paused.iter().filter(|p| p.device_id == cfg.device_id) {
+            let until = p.until.map_or(String::new(), |u| format!(" for {}", in_days(u - t).trim_start_matches("in ")));
+            let meta = format!("New backups from this device are paused by Sparepact{until}: {}. Restores carry on.", p.reason);
+            warn.push_str(&attention("warn", "Backups paused by Sparepact", &esc(&meta), ""));
         }
         if !st.strikes.is_empty() && !st.frozen {
             let clear = st.strikes_clear_at.map_or(String::new(), |c| format!(" It wears off {} if no new one comes.", in_days(c - t)));
@@ -694,6 +702,32 @@ impl Problem {
 }
 
 /// "in 6 days", "in 5 hours".
+/// A warning in words by where it comes from (account-control-p2b.md): an
+/// uptime one lifts with uptime; one from Sparepact ends in a strike unless
+/// Sparepact clears it, whatever the uptime.
+fn warning_meta(w: &sparepact_protocol::StarWarning, t: i64) -> String {
+    match (w.uptime(), w.by_sparepact()) {
+        (false, _) => format!(
+            "{}: it becomes a strike {} (one star less, {}) unless Sparepact clears it first.",
+            capital(&w.reason),
+            in_days(w.at - t),
+            level_name(w.drops_to)
+        ),
+        (true, true) => format!(
+            "{}: the account drops to {} {}. Keeping your donating devices on and connected lifts the uptime part; the warning from Sparepact stays until Sparepact clears it.",
+            capital(&w.reason),
+            level_name(w.drops_to),
+            in_days(w.at - t)
+        ),
+        (true, false) => format!(
+            "{}: the account drops to {} {} unless it recovers. Keep your donating devices on and connected.",
+            capital(&w.reason),
+            level_name(w.drops_to),
+            in_days(w.at - t)
+        ),
+    }
+}
+
 fn in_days(secs: i64) -> String {
     let s = secs.max(0);
     if s >= 86_400 { format!("in {} days", (s + 43_200) / 86_400) } else { format!("in {} hours", (s + 1800) / 3600) }
@@ -715,8 +749,7 @@ pub async fn stars(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
     };
     let n = st.stars.clamp(1, 5);
     if let Some(w) = &st.warning {
-        let meta = format!("{}: the account drops to {} {} unless it recovers. Keep your donating devices on and connected.", capital(&w.reason), level_name(w.drops_to), in_days(w.at - t));
-        h.push_str(&attention("warn", "A star is at risk", &esc(&meta), ""));
+        h.push_str(&attention("warn", "A star is at risk", &esc(&warning_meta(w, t)), ""));
     }
     let table = st.levels.as_ref().filter(|tb| tb.levels.len() == 5 && tb.day_secs > 0);
     let day = table.map_or(86_400, |tb| tb.day_secs);
@@ -737,7 +770,17 @@ pub async fn stars(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
     } else {
         String::new()
     };
-    if !st.donating {
+    if let Some(p) = &st.pinned {
+        let until = p.until.map_or("until Sparepact changes it".to_string(), |u| format!("until {}", local_when(u)));
+        write!(
+            h,
+            r#"<div class="card"><div class="card-h"><p class="card-t"><span class="lvl">{}</span></p>{}</div><p class="meta">Set by Sparepact {}. Stars don't grow or drop by themselves meanwhile; strikes still count.</p>{strike_note}{now_list}</div>"#,
+            level_name(n),
+            star_row(n),
+            esc(&until)
+        )
+        .unwrap();
+    } else if !st.donating {
         write!(
             h,
             r#"<div class="card"><div class="card-h"><p class="card-t"><span class="lvl">{}</span></p>{}</div><p class="meta">No device on this account donates space, so stars can't grow. <a href="/donating">Donate space</a> to start.</p>{now_list}</div>"#,
@@ -2641,6 +2684,10 @@ pub async fn speed(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
     let c = csrf_input(&me);
     let (l, donating) = (&state.config.limits, state.config.can_donate);
     let mut h = head("Speed", "");
+    // A cap set by Sparepact (account-control-p2b.md): it lowers the limits below.
+    if let Some(line) = crate::controls::cap_line(&crate::controls::Controls::load(&state.dir), now()) {
+        h.push_str(&attention("warn", &esc(&line), "Your own limits below still apply when they are lower. Restores you start run at full speed.", ""));
+    }
     write!(
         h,
         r#"<div class="card"><p class="card-t">Now: {}</p><p class="meta">{}</p></div>"#,

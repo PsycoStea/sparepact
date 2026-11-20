@@ -716,7 +716,7 @@ impl Drop for JobGuard {
 
 /// The backup lock, if nothing is running that an update would cut off (no
 /// app job, no backup or prune here or in another process).
-fn idle_lock(dir: &Path) -> Option<crate::state::Lock> {
+pub(crate) fn idle_lock(dir: &Path) -> Option<crate::state::Lock> {
     idle_lock_with(APP_JOBS.load(Ordering::SeqCst), dir)
 }
 

@@ -182,6 +182,24 @@ pub async fn run(state: &State, opts: RunOptions) -> Result<()> {
                 }
                 info!(used = store.used(), free = store.free(), deleted = acks.len(), ip = %r.observed_ip, "checked in");
                 crate::relays::apply(&ep, &state.dir, &r.relays, r.relay_token.as_deref()).await;
+                // A speed cap or a move to another account, set by an admin
+                // (account-control-p2b.md). A move restarts the service on the
+                // new config, but not in the middle of a backup or restore:
+                // the account still differs at the next check-in.
+                crate::controls::after_checkin(&state.dir, r.speed_cap.as_ref(), r.device.as_ref(), r.server_time);
+                // Started on another account than the one saved now: moved.
+                if crate::state::State::load(&state.dir).is_ok_and(|s| s.config.account_id != cfg.account_id) {
+                    match crate::update::idle_lock(&state.dir) {
+                        Some(lock) => {
+                            drop(lock);
+                            info!("restarting on the new account's settings");
+                            if let Err(e) = crate::update::restart() {
+                                warn!("{e:#}");
+                            }
+                        }
+                        None => info!("a backup or restore is running: restarting on the new account's settings afterwards"),
+                    }
+                }
                 // Confirms a just-installed version; below the network's
                 // minimum, checks for an update.
                 crate::update::after_checkin(&state.dir, r.min_agent_version.as_deref(), r.server_time);

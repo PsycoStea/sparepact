@@ -492,6 +492,14 @@ async fn real_main() -> Result<()> {
             for line in sparepact_agent::update::describe(&dir, &state.config.updates, &c.coordinator, now()) {
                 println!("{line}");
             }
+            // Set by an admin (account-control-p2b.md).
+            let controls = sparepact_agent::controls::Controls::load(&dir);
+            if let Some(line) = sparepact_agent::controls::cap_line(&controls, now()) {
+                println!("{line}");
+            }
+            if let Some(m) = controls.moved.as_ref().filter(|m| now() - m.at < 30 * 86_400) {
+                println!("{}", sparepact_agent::controls::moved_line(m));
+            }
             match coordinator(&state)?.get::<AccountStatus>("/v0/account").await {
                 Err(e) => println!("! couldn't get this account's standing: {}", sparepact_agent::coord::plain(&e)),
                 Ok(acct) => {

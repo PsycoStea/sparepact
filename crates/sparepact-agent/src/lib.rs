@@ -13,6 +13,7 @@ pub mod coord;
 pub mod daemon;
 pub mod donate;
 pub mod claim;
+pub mod controls;
 pub mod journal;
 pub mod limits;
 pub mod locations;
