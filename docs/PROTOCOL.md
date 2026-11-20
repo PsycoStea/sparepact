@@ -192,14 +192,18 @@ Every device checks in every `next_checkin_secs` (300 s). Placement only uses do
   - `delete_pieces` (at most 1,000 at a time);
   - `challenges`, `repairs`, `reconcile`, `moves`, `pending` and `standing` (see the flows below);
   - `min_agent_version`: the oldest agent version the coordinator wants. An older agent checks for an update now; it isn't enforced;
-  - `relays`, Sparepact's own iroh relays to use next to iroh's, and `relay_token`, the token they want (sent only with relays).
+  - `relays`, Sparepact's own iroh relays to use next to iroh's, and `relay_token`, the token they want (sent only with relays);
+  - `device` (`DeviceRoles`: `account_id`, `can_backup`, `can_donate`): the device as the coordinator has it. A device moved to another account by an admin learns it here. From agent 0.2.43 the agent then takes the new account and turns its own backups off (its backups are encrypted with the old account's key and stay there), and restarts on it;
+  - `speed_cap` (`SpeedCap`: `up_kbps`, `down_kbps`, `until`, `reason`), only while an admin's cap runs. From agent 0.2.43 the device uses the lower of it and its user's own limit, never below the floor (2 Mbps while donating, 1 Mbps otherwise); its user's own restores stay uncapped. Its reported `limits` show the result.
+
+  All of them are signed with the reply (see "Signed replies"). Older agents ignore fields they don't know.
 
 ### Storing a block
 
 1. The owner encodes the block into 16 pieces (`sparepact-core`).
 2. `POST /v0/placements` with the block ID, kind (`data` / `tree`), piece length (1 GiB at most), and `piece_hashes`: the 16 piece hashes in index order. The coordinator signs them into the store tickets, so donors accept only these pieces. Sent at all, they must be exactly 16 valid hashes (400 otherwise). Without them the targets carry no tickets and donors refuse the pieces.
    - The response gives 16 targets: device ID, dial info and ticket per piece index.
-   - Refused: 403 from a donate-only device, while the account is frozen, or over the allowance (see "Standing"); 409 if the block is already committed; 503 if not enough donors are eligible.
+   - Refused: 403 from a donate-only device, while the account is frozen, while an admin paused this device's backups, or over the allowance (see "Standing"); 409 if the block is already committed; 503 if not enough donors are eligible.
    - `repack: true` marks a block written by repack, which frees older blocks soon after: it may take the account up to 80 MiB (`used` as counted under "Standing") over its allowance.
 3. The owner sends each piece to its target over iroh (piece protocol STORE). The donor checks the ticket and the piece, stores it, and replies with a signed receipt.
    - **A target that can't be reached:** `POST /v0/placements` again with `replace` (the indices that couldn't be sent) and `exclude` (devices this run couldn't reach). Only those indices get new targets and tickets; the others keep theirs, and count against the placement limits. The freeze and the allowance aren't checked again. 409 if the block has no current placement or is already committed, 400 for duplicate or out-of-range indices or all 16, 503 if no eligible donor is left. `exclude` (at most 256 devices) also works on a block's first placement.
@@ -217,6 +221,10 @@ Every device checks in every `next_checkin_secs` (300 s). Placement only uses do
   - `download_cap_bytes`: 1.5 × `used_bytes`, at least 5 GB, plus `download_extra_bytes` granted by an admin;
   - `download_frees_at`, when the oldest counted download stops counting.
 - **Speed hints:** each piece may carry `speed_kbps`, how fast its holder served the fetching device in the last 30 days (median of that device's own transfer reports), or, without those, the holder's typical serving speed. Absent when nothing was measured. The agent fetches the 10 it expects to arrive first, starts a spare from another holder when a piece fails or is late, and keeps the first 10 verified pieces.
+
+### Who may change the backups
+
+`POST /v0/blocks/{id}`, `DELETE /v0/blocks/{id}`, `POST /v0/pins` and `POST`/`PUT`/`DELETE` on `/v0/snapshots` answer **403** to a donate-only device (from coordinator `14652e6`, 2026-11-20). A donate-only device never holds the account's key, so it has no reason to, and a device moved between accounts can't touch the new account's backups. Reading (`GET /v0/blocks`, `GET /v0/blocks/{id}`, `GET /v0/snapshots`) stays open to the account's devices.
 
 ### Deleting
 
@@ -252,9 +260,11 @@ Each result has a **class** (`ChallengeResult.class`), which is what counts (doc
 **Standing** (`CheckinResponse.standing`, `GET /v0/account`):
 - **Stars:** earned from days donating and 30-day uptime, minus active strikes, minimum ★1.
 - **Strikes** wear off together after a clean period.
-- **Warnings:** a star doesn't drop for low uptime until a warning period has passed.
+- **Warnings:** a star doesn't drop for low uptime until a warning period has passed. `source` says where a warning comes from: `uptime` (absent from older coordinators, and meaning the same), `sparepact` (given by an admin: it becomes a strike when due, whatever the uptime, unless an admin clears it) or `both`.
+- **Pinned:** `pinned` (`{until}`) while an admin has set the stars by hand; `stars` and `earned` are that level, and the automatic rules don't move it until then.
 - **Frozen:** a strike with no star left to take refuses new placements (403). Restores, repair and donating carry on.
-- **Paused devices** get no new pieces, either for missed checks (until they're answered again) or for self-reported losses (for a while).
+- **Paused devices** get no new pieces, either for missed checks (until they're answered again), for self-reported losses (for a while), or because an admin paused their donating (`reason` starts "paused by Sparepact:", always with an `until`).
+- **Backups paused:** `backups_paused` lists the account's devices whose new backups an admin paused (`device_id`, `until`, the admin's `reason`); their placements answer 403 until then.
 - **Unlocks:** the backup-device limit (enforced when linking) and the ratio.
 - **Credit** (docs/research/credit.md):
   - `used_bytes` is the download size of the account's backups (piece length × 10 per block);

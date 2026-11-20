@@ -49,6 +49,11 @@ Thank you. The network runs on people like you. Here is what donating means:
 - **Be aware:** if a law enforcement investigation involved data on the network, devices that store pieces could in principle be examined or seized, even though donors have done nothing wrong. We think this is unlikely, and we'll be open with donors about any request that affects them, as far as the law allows. We'd rather tell you than have you find out later.
 - You can stop at any time. Use **"Leave properly"** and your pieces are moved elsewhere before you go.
 - **If your device is removed, or its account is deleted,** Sparepact on that device deletes the pieces it stores for others and gives the space back. A device is removed by another device of the account, by us, or for losing other people's data. When the account is deleted, it also deletes the account's keys on the device. It only does this on an instruction signed by Sparepact's server, and it never touches your own files.
+- **What we can do to a device from our side,** each shown to you in the app with the reason and, where it has one, the end date:
+  - pause its donating (it keeps the pieces it has and keeps serving them, so nobody's backups get weaker) or its new backups (restores carry on);
+  - ask it to update now, unless you set updates to "notify";
+  - limit its upload and download speed, never below 2 Mbps while it donates; your own restores stay at full speed;
+  - move it to another account, for example when it was set up in the wrong one. A device that backed up only donates in the new account: its earlier backups stay with the old account, encrypted with that account's key, which the device keeps.
 
 ## What's not allowed
 

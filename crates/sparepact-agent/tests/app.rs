@@ -813,3 +813,49 @@ async fn setup_resumes_at_its_step() {
     assert_eq!(State::load(&dir).unwrap().config.offered_bytes, 2_000_000);
     assert_eq!(req(&app, "GET", "/", HOST, Some(&cookie), &[]).await.status, StatusCode::OK);
 }
+
+/// What an admin set from the coordinator (account-control-p2b.md, agent
+/// 0.2.43): a speed cap and a move (from `controls.json`), pinned stars, a
+/// backup pause and a warning from Sparepact (from the standing), each
+/// shown where the user looks.
+#[tokio::test]
+async fn sparepacts_own_controls_show_on_home_stars_and_speed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("state");
+    set_up(&dir, true);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    let day = 86_400;
+    let controls = serde_json::json!({
+        "speed_cap": { "up_kbps": 2000, "down_kbps": null, "until": now + day, "reason": "AR-1" },
+        "moved": { "at": now, "from_account": "a".repeat(32), "to_account": "b".repeat(32), "had_backups": true }
+    });
+    std::fs::write(dir.join("controls.json"), serde_json::to_vec(&controls).unwrap()).unwrap();
+    let standing: sparepact_protocol::Standing = serde_json::from_value(serde_json::json!({
+        "stars": 4, "earned": 4, "donating": true, "donating_since": now - 40 * day, "uptime_pct": 99, "strikes": [],
+        "strikes_clear_at": null, "frozen": false, "paused": [], "backup_device_limit": 5, "ratio": "1.75:1",
+        "warning": { "drops_to": 3, "at": now + 5 * day, "reason": "Warning from Sparepact (AR-3)", "source": "sparepact" },
+        "pinned": { "until": now + 3 * day },
+        "backups_paused": [{ "device_id": "d".repeat(64), "until": now + 2 * day, "reason": "AR-2" }],
+        "levels": { "levels": [
+            { "stars": 1, "days": 0, "uptime_pct": 0, "backup_devices": 3, "ratio": "2:1" },
+            { "stars": 2, "days": 30, "uptime_pct": 90, "backup_devices": 4, "ratio": "2:1" },
+            { "stars": 3, "days": 60, "uptime_pct": 93, "backup_devices": 4, "ratio": "2:1" },
+            { "stars": 4, "days": 120, "uptime_pct": 95, "backup_devices": 5, "ratio": "1.75:1" },
+            { "stars": 5, "days": 180, "uptime_pct": 97, "backup_devices": 5, "ratio": "1.5:1" }
+        ], "day_secs": 86400, "warning_days": 7, "strike_days": 30, "donating_gap_days": 30 }
+    }))
+    .unwrap();
+    let (ctl, _rx) = ServiceCtl::channel();
+    let (app, secret, ctx) = sparepact_agent::app::test_router_ctx(dir.clone(), ctl, PORT).unwrap();
+    *ctx.standing.lock().unwrap() = Some(standing);
+    let cookie = login(&app, &secret).await;
+
+    let speed = r_body(&app, &cookie, "/speed").await;
+    assert!(speed.contains("Limited by Sparepact to upload 2 Mbps") && speed.contains("AR-1"), "{speed}");
+    let home = r_body(&app, &cookie, "/").await;
+    assert!(home.contains("Moved to another account") && home.contains("Backups are off"), "the move: {home}");
+    assert!(home.contains("Backups paused by Sparepact") && home.contains("AR-2"), "the backup pause: {home}");
+    assert!(home.contains("unless Sparepact clears it first") && !home.contains("Keep your donating devices on"), "a warning from Sparepact: {home}");
+    let stars = r_body(&app, &cookie, "/stars").await;
+    assert!(stars.contains("Set by Sparepact until") && !stars.contains("Next star"), "pinned: {stars}");
+}
