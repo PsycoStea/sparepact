@@ -85,6 +85,10 @@ as_user sh -c 'cat > "$1.new" && mv -f "$1.new" "$1"' sh "$plist" <<PLIST || exi
 ${state_args}    <string>run</string>
     <string>--log-file</string>
   </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>SPAREPACT_UNINSTALL_HELPER</key><string>1</string>
+  </dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>ProcessType</key><string>Background</string>
@@ -96,6 +100,44 @@ ${state_args}    <string>run</string>
 </dict>
 </plist>
 PLIST
+
+# 5b. The removal helper (docs/research/account-control-p3.md): a root
+# LaunchDaemon, one per user, woken when the agent writes uninstall.request
+# (only after Sparepact removed this device and the agent acknowledged). It
+# runs the root-owned agent inside the app, never the user's copy, and that
+# checks the request's signature itself before it uninstalls anything.
+helper_label="org.sparepact.uninstall.$uid"
+helper_plist="/Library/LaunchDaemons/$helper_label.plist"
+request="${state:-$home/Library/Application Support/sparepact}/uninstall.request"
+helper_state_args=""
+[ -n "$state" ] && helper_state_args="    <string>--agent-state</string>
+    <string>$(xml "$state")</string>
+"
+launchctl bootout "system/$helper_label" 2>/dev/null
+cat > "$helper_plist.new" <<HELPER || exit 1
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$helper_label</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>$(xml "$SEED")</string>
+    <string>removed-helper</string>
+    <string>--user</string>
+    <string>$(xml "$user")</string>
+${helper_state_args}  </array>
+  <key>WatchPaths</key>
+  <array>
+    <string>$(xml "$request")</string>
+  </array>
+  <key>StandardOutPath</key><string>/Library/Logs/Sparepact-uninstall.log</string>
+  <key>StandardErrorPath</key><string>/Library/Logs/Sparepact-uninstall.log</string>
+</dict>
+</plist>
+HELPER
+chown root:wheel "$helper_plist.new" && chmod 644 "$helper_plist.new" && mv -f "$helper_plist.new" "$helper_plist" || exit 1
+launchctl bootstrap system "$helper_plist" || echo "Sparepact: the removal helper didn't start ($helper_plist)" >&2
 
 # A page file left from an earlier run would make `app --wait` open a dead
 # address. (Everything in the user's folders is done as the user: nothing

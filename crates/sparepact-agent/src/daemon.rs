@@ -59,6 +59,10 @@ const REMOVED_AFTER: u32 = 3;
 pub async fn run(state: &State, opts: RunOptions) -> Result<()> {
     let cfg = &state.config;
     if let Some(at) = cfg.left_at {
+        // Removed and cleaned up: hand over to the uninstall helper if one
+        // supervises this agent (exits on Windows and Linux; again at every
+        // start, so a helper that failed is woken again).
+        crate::removal::hand_to_helper(&state.dir);
         // Idle rather than exit, so a service manager doesn't restart it in a loop.
         info!(left_at = at, "this device has left the network; nothing to do (the service can be disabled)");
         tokio::select! {
@@ -284,6 +288,7 @@ pub async fn run(state: &State, opts: RunOptions) -> Result<()> {
                         Ok(()) => {
                             state.mark_left(now_secs())?;
                             info!(kind = %r.kind, "this device was removed by Sparepact and has cleaned up");
+                            crate::removal::hand_to_helper(&state.dir);
                             break;
                         }
                         Err(e) => warn!("removal not finished, tried again at the next check-in: {e:#}"),

@@ -57,6 +57,9 @@ Var AgentDir
 Var StateDir
 Var AppDataDir
 Var RemoveData
+; 1: started by the service's removal helper (account-control-p3.md), which
+; has already deleted the user's folders as the user. Leave them alone.
+Var ByHelper
 
 !define MUI_ABORTWARNING
 !define MUI_FINISHPAGE_TITLE "Sparepact is installed"
@@ -224,9 +227,18 @@ FunctionEnd
 Function un.onInit
   SetRegView 64
   StrCpy $RemoveData 0
+  StrCpy $ByHelper 0
   ReadRegStr $AgentDir HKLM "${OWN}" "AgentDir"
   ReadRegStr $StateDir HKLM "${OWN}" "StateDir"
   ReadRegStr $AppDataDir HKLM "${OWN}" "AppDataDir"
+  ${un.GetParameters} $R0
+  ClearErrors
+  ${un.GetOptions} $R0 "/HELPER" $R1
+  ${IfNot} ${Errors}
+    ; Removed by Sparepact: no questions, and nothing of the user's.
+    StrCpy $ByHelper 1
+    Return
+  ${EndIf}
   ${If} $StateDir != ""
     nsExec::ExecToStack '"$INSTDIR\sparepact-service.exe" is-donor --state "$StateDir"'
     Pop $0
@@ -251,6 +263,7 @@ Section "Uninstall"
   Pop $0
   ReadRegStr $R0 HKLM "${OWN}" "Shortcut"
   ${If} $R0 != ""
+  ${AndIf} $ByHelper == 0
     Delete "$R0"
   ${EndIf}
   nsExec::ExecToLog 'taskkill /f /im sparepact-desktop.exe'
@@ -259,16 +272,25 @@ Section "Uninstall"
   Delete "$INSTDIR\WebView2Loader.dll"
   ; WebView2's helper processes let go of the profile a moment after.
   ${If} $AppDataDir != ""
+  ${AndIf} $ByHelper == 0
     Sleep 2000
     RMDir /r "$AppDataDir"
   ${EndIf}
   ; Ours alone: the agent and its .prev.exe, .bad.exe and staged downloads.
   ${If} $AgentDir != ""
+  ${AndIf} $ByHelper == 0
     RMDir /r "$AgentDir"
   ${EndIf}
   ReadEnvStr $R0 ProgramData
   ${If} $R0 != ""
-    RMDir /r "$R0\Sparepact"
+    ${If} $ByHelper == 0
+      RMDir /r "$R0\Sparepact"
+    ${Else}
+      ; Not recursive: only the service's own log files, then the folder if empty.
+      Delete "$R0\Sparepact\service.log"
+      Delete "$R0\Sparepact\service.log.1"
+      RMDir "$R0\Sparepact"
+    ${EndIf}
   ${EndIf}
   ${If} $RemoveData == 1
     RMDir /r "$StateDir"

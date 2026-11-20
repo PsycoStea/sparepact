@@ -15,6 +15,7 @@ path = "src/main.rs"
 # (no tokio, iroh or reqwest).
 [dependencies]
 serde_json = "1"
+sparepact-protocol = { path = "../sparepact-protocol" }
 
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.8"

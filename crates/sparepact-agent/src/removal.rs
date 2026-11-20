@@ -23,7 +23,7 @@
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
-use sparepact_protocol::{RemovalInstruction, RemovedBody, auth::verify_removal, removal_kind};
+use sparepact_protocol::{RemovalInstruction, RemovedBody, auth::verify_removal, removal_kind, uninstall};
 use tracing::{info, warn};
 
 use crate::{coord::Coordinator, pieces::PieceStore, state::State};
@@ -79,6 +79,40 @@ pub async fn obey(state: &State, store: &PieceStore, coord: &Coordinator, r: &Re
     if r.kind == removal_kind::ACCOUNT_DELETED {
         delete_account_data(&state.dir);
     }
+    Ok(())
+}
+
+/// Hands a finished removal to the uninstall helper (account-control-p3.md),
+/// when one supervises this agent ([`uninstall::HELPER_ENV`]): writes the
+/// instruction to [`uninstall::REQUEST_FILE`], which the helper checks itself
+/// against the key it trusts. On Windows and Linux the agent then exits with
+/// [`uninstall::EXIT_REMOVED`] (the service or unit wakes the helper); on
+/// macOS a LaunchDaemon watches the file, so it returns and idles.
+///
+/// Call only once the removal is acknowledged: the helper takes the program
+/// and, for a deleted account, the state folder. Without a helper (an older
+/// installer, a hand install, Docker) it does nothing and the app shows how
+/// to remove Sparepact.
+pub fn hand_to_helper(dir: &Path) -> bool {
+    if !std::env::var_os(uninstall::HELPER_ENV).is_some_and(|v| v == "1") {
+        return false;
+    }
+    let Some(r) = load(dir) else { return false };
+    if let Err(e) = write_request(dir, &r) {
+        warn!("couldn't hand the removal to Sparepact's uninstaller: {e:#}");
+        return false;
+    }
+    info!(kind = %r.kind, "handing over to Sparepact's uninstaller");
+    if cfg!(target_os = "macos") {
+        return true;
+    }
+    std::process::exit(uninstall::EXIT_REMOVED)
+}
+
+fn write_request(dir: &Path, r: &RemovalInstruction) -> Result<()> {
+    let tmp = dir.join(format!("{}.tmp", uninstall::REQUEST_FILE));
+    std::fs::write(&tmp, serde_json::to_vec_pretty(r)?)?;
+    std::fs::rename(&tmp, dir.join(uninstall::REQUEST_FILE))?;
     Ok(())
 }
 
@@ -181,6 +215,19 @@ mod tests {
         obey(&state, &store, &up, &r).await.unwrap();
         assert!(!t.path().join("device.key").exists() && !t.path().join("master.key").exists());
         assert!(t.path().join("config.json").exists() && load(t.path()).is_some());
+    }
+
+    #[test]
+    fn the_request_the_helper_reads_is_the_signed_instruction() {
+        let coord = DeviceKey::generate();
+        let me = DeviceKey::generate().device_id();
+        let d = tempfile::tempdir().unwrap();
+        let r = coord.sign_removal(&me, removal_kind::ACCOUNT_DELETED, 9);
+        write_request(d.path(), &r).unwrap();
+        let bytes = std::fs::read(d.path().join(uninstall::REQUEST_FILE)).unwrap();
+        assert_eq!(uninstall::check_request(&bytes, &me, &coord.device_id()).unwrap(), r);
+        // Without a helper (the variable unset in tests) nothing is handed over.
+        assert!(!hand_to_helper(d.path()));
     }
 
     #[tokio::test]

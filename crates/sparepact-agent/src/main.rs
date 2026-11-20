@@ -226,6 +226,31 @@ enum Cmd {
     /// settings, keys and donated pieces stay in the state folder; to leave
     /// the network properly first, use `leave`.
     Uninstall,
+    /// Internal (account control P3): the root side of a removal's
+    /// uninstall, run by the deb unit (`<user>`) or the Mac LaunchDaemon
+    /// (`--user U [--state S]`). Does nothing unless the user's
+    /// uninstall.request verifies against the key it trusts.
+    #[command(hide = true)]
+    RemovedHelper {
+        /// The user (deb: the unit's instance name).
+        user: Option<String>,
+        #[arg(long = "user")]
+        user_flag: Option<String>,
+        /// macOS: the state folder the LaunchAgent uses, if not the default.
+        #[arg(long = "agent-state")]
+        agent_state: Option<PathBuf>,
+    },
+    /// Internal (account control P3): run as the user by `removed-helper`
+    /// to delete what Sparepact keeps in their folders.
+    #[command(hide = true)]
+    RemoveOwnFiles {
+        #[arg(long)]
+        kind: String,
+        #[arg(long)]
+        home: PathBuf,
+        #[arg(long = "agent-state")]
+        agent_state: PathBuf,
+    },
     /// Internal (Windows updates): run by the previous version to start the
     /// new one, and put itself back if the new one stops before checking in.
     #[command(hide = true)]
@@ -406,6 +431,25 @@ async fn real_main() -> Result<()> {
         .clone()
         .or_else(|| std::env::var_os("SPAREPACT_STATE").filter(|v| !v.is_empty()).map(PathBuf::from))
         .unwrap_or_else(State::default_dir);
+    // The uninstall helper's commands run before anything else (no log
+    // file, no limiter, no state folder of root's).
+    #[cfg(unix)]
+    match &cli.cmd {
+        Cmd::RemovedHelper { user, user_flag, agent_state } => {
+            let user = user.as_deref().or(user_flag.as_deref()).context("which user?")?;
+            return if cfg!(target_os = "macos") {
+                sparepact_agent::helper::run_mac(user, agent_state.as_deref(), std::path::Path::new(sparepact_agent::helper::MAC_OVERRIDE))
+            } else {
+                sparepact_agent::helper::run_deb(user, std::path::Path::new(sparepact_agent::helper::DEB_OVERRIDE))
+            };
+        }
+        Cmd::RemoveOwnFiles { kind, home, agent_state } => return sparepact_agent::helper::remove_own_files(kind, home, agent_state),
+        _ => {}
+    }
+    #[cfg(not(unix))]
+    if matches!(cli.cmd, Cmd::RemovedHelper { .. } | Cmd::RemoveOwnFiles { .. }) {
+        anyhow::bail!("on Windows the Sparepact service does this");
+    }
     let filter = || EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info,iroh=warn,noq=warn"));
     if matches!(cli.cmd, Cmd::Run { log_file: true, .. }) {
         let log = sparepact_agent::logfile::LogFile::open(&dir.join("agent.log"), sparepact_agent::logfile::MAX_BYTES)
@@ -857,6 +901,7 @@ async fn real_main() -> Result<()> {
             }
         }
         Cmd::Uninstall => sparepact_agent::uninstall::run(&dir)?,
+        Cmd::RemovedHelper { .. } | Cmd::RemoveOwnFiles { .. } => unreachable!("handled first"),
         Cmd::UpdateWatch { exe, to, args } => sparepact_agent::update::watch(&dir, &exe, &to, &args)?,
         Cmd::RecoveryKit => {
             let state = State::load(&dir)?;

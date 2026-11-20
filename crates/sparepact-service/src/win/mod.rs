@@ -2,6 +2,7 @@
 //! (`launch`) and the installer's helper commands (`setup`).
 
 mod launch;
+mod removed;
 mod setup;
 mod svc;
 
@@ -51,6 +52,14 @@ pub fn main() -> i32 {
             }
         },
         "check-user" | "stop" | "keep-agent" | "install" | "wait-page" | "is-donor" | "uninstall" => setup::run(cmd, rest),
+        // Run as the user by the service during a removal (removed.rs).
+        "remove-own-files" => {
+            let paths: Vec<String> = rest.chunks(2).filter(|c| c.len() == 2 && c[0] == "--path").map(|c| c[1].clone()).collect();
+            removed::remove_own_files(&paths).unwrap_or_else(|e| {
+                eprintln!("{e}");
+                1
+            })
+        }
         _ => {
             eprintln!("usage: sparepact-service run | check-user | stop | keep-agent | install | wait-page | is-donor | uninstall (see the source)");
             2
@@ -222,12 +231,17 @@ pub fn default_state_dir() -> PathBuf {
 }
 
 fn reg_get(name: &str) -> Result<Option<String>> {
+    reg_get_in(PARAMS_KEY, name)
+}
+
+/// A string value under `HKLM\{key}` (64-bit view), if it exists.
+pub fn reg_get_in(key: &str, name: &str) -> Result<Option<String>> {
     unsafe {
         let mut buf = vec![0u16; 2048];
         let mut len = (buf.len() * 2) as u32;
         let e = RegGetValueW(
             HKEY_LOCAL_MACHINE,
-            wide(PARAMS_KEY).as_ptr(),
+            wide(key).as_ptr(),
             wide(name).as_ptr(),
             RRF_RT_REG_SZ,
             null_mut(),
@@ -239,6 +253,22 @@ fn reg_get(name: &str) -> Result<Option<String>> {
             2 => Ok(None), // ERROR_FILE_NOT_FOUND
             e => Err(format!("reading the service's {name} setting: Windows error {e}")),
         }
+    }
+}
+
+/// The SID of the user this process runs as.
+pub fn process_user_sid() -> Result<String> {
+    use windows_sys::Win32::{
+        Security::TOKEN_QUERY,
+        System::Threading::{GetCurrentProcess, OpenProcessToken},
+    };
+    unsafe {
+        let mut raw = null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw) == 0 {
+            return Err(last_error("OpenProcessToken"));
+        }
+        let h = Handle(raw);
+        token_user_sid(h.0)
     }
 }
 

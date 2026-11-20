@@ -124,6 +124,17 @@ fn supervise(log: &Log, stop: HANDLE) {
                 None
             }
         };
+        // Removed by Sparepact and done: uninstall (removed.rs). Either way
+        // the agent isn't started again; the uninstaller stops this service,
+        // or, if the request didn't check out, it waits for a stop.
+        if code == Some(sparepact_protocol::uninstall::EXIT_REMOVED as u32) {
+            match Params::load().and_then(|p| super::removed::handle(log, &p)) {
+                Ok(()) => {}
+                Err(e) => log.say(&format!("the removal wasn't carried out: {e}")),
+            }
+            unsafe { WaitForSingleObject(stop, INFINITE) };
+            return;
+        }
         let ran = begun.elapsed();
         let wait = backoff.after_exit(code, ran);
         if let Some(code) = code {
@@ -153,6 +164,8 @@ fn start_agent<'a>(log: &Log, token: &'a mut Option<Handle>) -> Result<Agent<'a>
     drop(full);
     let profile = Profile::load(token, &user)?;
     let env = env_block_with(&launch::environment(token)?, SUPERVISED_ENV, "1");
+    // This service can uninstall on a removal (account-control-p3.md).
+    let env = env_block_with(&env, sparepact_protocol::uninstall::HELPER_ENV, "1");
     let state = (!p.state_path.is_empty()).then_some(p.state_path.as_str());
     let line = command_line(&p.agent_path, &agent_args(state));
     let started = launch::start(token, &line, StartOptions { env: Some(&env), own_desktop: true, job: true, stdout: None })?;

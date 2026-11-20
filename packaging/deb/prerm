@@ -11,6 +11,8 @@ if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
     systemctl disable --now "$(basename "$f")" || true
   done
   systemctl stop "$unit@*.service" || true
+  # Removed by Sparepact (its uninstall helper purges): nothing to advise.
+  [ -n "${SPAREPACT_REMOVED:-}" ] && exit 0
   cat <<'MSG'
 Sparepact has stopped. Each person's Sparepact folder (~/.local/share/sparepact:
 device keys and settings) is kept, so reinstalling carries on where it left off.

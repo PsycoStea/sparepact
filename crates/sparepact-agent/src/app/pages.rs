@@ -117,19 +117,31 @@ fn removal_text(dir: &std::path::Path) -> (String, String) {
             "This device's account was deleted".into(),
             format!(
                 "Sparepact deleted the pieces this device stored for other people, and this account's keys, on {} UTC. \
-                 Your own files were not touched. Uninstall Sparepact to finish.",
-                when(r.removed_at)
+                 Your own files were not touched. {}",
+                when(r.removed_at),
+                finish(dir)
             ),
         ),
         Some(r) => (
             "This device was removed from its account".into(),
             format!(
                 "Removed on {} UTC. Sparepact deleted the pieces this device stored for other people. \
-                 Your own files and this account's key folder were not touched. Uninstall Sparepact to finish.",
-                when(r.removed_at)
+                 Your own files and this account's key folder were not touched. {}",
+                when(r.removed_at),
+                finish(dir)
             ),
         ),
         None => ("This device has left the network".into(), "You can turn Sparepact off or uninstall it.".into()),
+    }
+}
+
+/// The removal notice's last sentence: Sparepact's uninstaller is on it
+/// (it was handed the request), or how to remove this setup (P3 D3).
+fn finish(dir: &std::path::Path) -> String {
+    if dir.join(sparepact_protocol::uninstall::REQUEST_FILE).exists() {
+        "Sparepact is removing itself from this device.".into()
+    } else {
+        format!("Uninstall Sparepact to finish. {}", crate::uninstall::how_to_remove())
     }
 }
 
@@ -349,7 +361,7 @@ pub async fn home(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
             warn.push_str(&attention("warn", "A star is at risk", &esc(&warning_meta(w, t)), &link_button("/stars", "Details")));
         }
         for p in st.backups_paused.iter().filter(|p| p.device_id == cfg.device_id) {
-            let until = p.until.map_or(String::new(), |u| format!(" for {}", in_days(u - t).trim_start_matches("in ")));
+            let until = p.until.map_or(" until it's lifted".to_string(), |u| format!(" for {}", in_days(u - t).trim_start_matches("in ")));
             let meta = format!("New backups from this device are paused by Sparepact{until}: {}. Restores carry on.", p.reason);
             warn.push_str(&attention("warn", "Backups paused by Sparepact", &esc(&meta), ""));
         }
@@ -359,7 +371,7 @@ pub async fn home(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
         }
         for p in &st.paused {
             let who = if p.device_id == cfg.device_id { "This device".to_string() } else { format!("Device {}", p.device_id.get(..8).unwrap_or(&p.device_id)) };
-            let until = p.until.map_or("until its checks are answered again".to_string(), |u| format!("for {}", in_days(u - t).trim_start_matches("in ")));
+            let until = p.until.map_or_else(|| crate::standing::open_pause(p).to_string(), |u| format!("for {}", in_days(u - t).trim_start_matches("in ")));
             warn.push_str(&attention("warn", &format!("{who} gets no new pieces"), &esc(&format!("{} {until}.", capital(&p.reason))), ""));
         }
         if let Some(w) = crate::standing::download_warning(st, t) {
@@ -2957,7 +2969,18 @@ fn account_section(me: &Me, state: &State, list: Option<&DeviceList>, pending: &
     let this = &state.config.device_id;
     let mut h = String::from(r#"<section class="sec"><h2>Leave or delete</h2>"#);
     // Leave properly.
-    if let Some(s) = leaving {
+    let deletion = pending.iter().find(|p| p.kind == sparepact_protocol::change::DELETE_ACCOUNT);
+    if let Some(d) = deletion.filter(|_| leaving.is_some_and(|s| s.pieces_left == 0)) {
+        // Emptied by the account's deletion: it waits for the deletion to
+        // reach it (account-control-p3.md, the gap fix), not for pieces.
+        write!(
+            h,
+            r#"<div class="card attn"><p class="card-t">{warn}Waiting for the account's deletion</p><p class="meta">This device holds nothing for others any more. The account is deleted on {} UTC; Sparepact then removes this device's keys and settings. Cancelling the deletion keeps it as a donor.</p></div>"#,
+            when(d.effective_at),
+            warn = mark("warn")
+        )
+        .unwrap();
+    } else if let Some(s) = leaving {
         write!(
             h,
             r#"<div class="card attn"><p class="card-t">{warn}This device is leaving</p><p class="meta"><span class="num">{}</span> pieces ({}) still to move. Keep this computer on and Sparepact running while its pieces move to other donors. This page refreshes itself.</p><meta http-equiv="refresh" content="30"><div class="card-act"><form method="post" action="/leave/cancel">{c}<button class="plain">Stay on as a donor</button></form></div></div>"#,

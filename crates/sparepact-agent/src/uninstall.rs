@@ -37,6 +37,51 @@ pub fn desktop_leftovers(home: &Path) -> Vec<std::path::PathBuf> {
     v
 }
 
+/// What Sparepact keeps in the user's own folders, besides the state folder
+/// (account-control-p3.md): the uninstall helper deletes these as the user.
+/// macOS: the LaunchAgent, the agent and its logs, the window's data. Not
+/// `Application Support/Sparepact` itself: on a case-insensitive disk it is
+/// the same folder as the state folder (`…/sparepact`).
+pub fn own_files(home: &Path) -> Vec<std::path::PathBuf> {
+    if cfg!(target_os = "macos") {
+        let mut v = vec![
+            home.join("Library/LaunchAgents").join(format!("{LABEL}.plist")),
+            home.join("Library/Application Support/Sparepact/bin"),
+            home.join("Library/Logs/Sparepact"),
+        ];
+        v.extend(desktop_leftovers(home));
+        v
+    } else {
+        // The desktop app's folders (Tauri: data, cache, config).
+        [".local/share", ".cache", ".config"].iter().map(|d| home.join(d).join(DESKTOP_ID)).collect()
+    }
+}
+
+/// How this setup is removed, for a device whose removal no helper can
+/// carry out (decision D3): one line with the exact command where we know
+/// it, for the app's Home and `status`.
+pub fn how_to_remove() -> String {
+    let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "sparepact-agent".into());
+    let package = std::env::var("SPAREPACT_PACKAGE").unwrap_or_default();
+    if package == "docker" {
+        return "Remove this container and its volume (docker rm -f <container>, then docker volume rm <volume>).".into();
+    }
+    if package == "deb" {
+        return "Remove it with: sudo apt purge sparepact-agent sparepact".into();
+    }
+    if cfg!(windows) {
+        return "Remove it in Settings → Apps → Installed apps → Sparepact → Uninstall.".into();
+    }
+    if cfg!(target_os = "macos") && exe.contains("/Library/Application Support/Sparepact/bin/") {
+        return format!("Remove it with: \"{exe}\" uninstall");
+    }
+    let unit = dirs::config_dir().map(|c| c.join("systemd/user/sparepact-agent.service"));
+    if cfg!(target_os = "linux") && unit.as_ref().is_some_and(|u| u.exists()) {
+        return format!("Remove it with: systemctl --user disable --now sparepact-agent && rm \"{exe}\"");
+    }
+    format!("Stop the service you set up for it, then delete {exe}.")
+}
+
 #[cfg(target_os = "macos")]
 pub fn run(state: &Path) -> Result<()> {
     use std::{
@@ -105,8 +150,10 @@ pub fn run(state: &Path) -> Result<()> {
         // name and password, so it works from a standard account too (sudo
         // only takes this account's password, and only if it's an admin).
         println!("removing {APP} needs an administrator: macOS asks for an admin's name and password");
+        // And this account's removal helper (account-control-p3.md).
+        let helper = format!("org.sparepact.uninstall.{uid}");
         let script = format!(
-            "do shell script \"/bin/rm -rf '{APP}'; /usr/sbin/pkgutil --forget {PKG_ID} >/dev/null 2>&1; exit 0\" with administrator privileges"
+            "do shell script \"/bin/launchctl bootout system/{helper} >/dev/null 2>&1; /bin/rm -f '/Library/LaunchDaemons/{helper}.plist'; /bin/rm -rf '{APP}'; /usr/sbin/pkgutil --forget {PKG_ID} >/dev/null 2>&1; exit 0\" with administrator privileges"
         );
         // Its own error text ("execution error: User cancelled. (-128)") stays
         // out of the output; the line below says what happened.

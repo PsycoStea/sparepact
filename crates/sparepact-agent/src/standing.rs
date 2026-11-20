@@ -123,15 +123,22 @@ pub fn describe(st: &Standing, this_device: &str, now: i64) -> Vec<String> {
     }
     for p in &st.backups_paused {
         let who = if p.device_id == this_device { "this device".to_string() } else { format!("device {}", short(&p.device_id)) };
-        let until = p.until.map_or(String::new(), |u| format!(" for {}", days(u - now)));
+        let until = p.until.map_or(" until it's lifted".to_string(), |u| format!(" for {}", days(u - now)));
         out.push(format!("! new backups from {who} are paused by Sparepact{until}: {} (restores carry on)", p.reason));
     }
     for p in &st.paused {
         let who = if p.device_id == this_device { "this device".to_string() } else { format!("device {}", short(&p.device_id)) };
-        let until = p.until.map_or("until its checks are answered again".to_string(), |u| format!("for {}", days(u - now)));
+        let until = p.until.map_or_else(|| open_pause(p).to_string(), |u| format!("for {}", days(u - now)));
         out.push(format!("! {who} gets no new pieces {until}: {}", p.reason));
     }
     out
+}
+
+/// A donating pause with no end, in words: one Sparepact set lasts until
+/// it's lifted (account-control-p3.md D4), the checks' own until they're
+/// answered again.
+pub(crate) fn open_pause(p: &sparepact_protocol::PausedDevice) -> &'static str {
+    if p.by_sparepact { "until Sparepact lifts it" } else { "until its checks are answered again" }
 }
 
 /// At 80% of the download cap or more: a warning in plain words
@@ -164,7 +171,7 @@ mod tests {
             strikes: vec![Strike { device_id: "aaaaaaaabbbb".into(), at: 0, reason: "lost data (2 of 6 extra checks missing)".into() }],
             strikes_clear_at: Some(30 * 86_400),
             frozen: true,
-            paused: vec![PausedDevice { device_id: "me".into(), until: None, reason: "missed or late storage checks".into() }],
+            paused: vec![PausedDevice { device_id: "me".into(), until: None, reason: "missed or late storage checks".into(), by_sparepact: false }],
             backup_device_limit: 3,
             ratio: "2:1".into(),
             ..Default::default()
@@ -279,9 +286,17 @@ mod tests {
         assert!(describe(&st, "me", 0).iter().any(|l| l.ends_with("unless it recovers")), "older coordinators: uptime");
         st.warning = None;
         st.pinned = Some(Pinned { until: Some(3 * day) });
-        st.backups_paused = vec![PausedDevice { device_id: "me".into(), until: Some(2 * day), reason: "AR-2".into() }];
+        st.backups_paused = vec![PausedDevice { device_id: "me".into(), until: Some(2 * day), reason: "AR-2".into(), by_sparepact: true }];
         let lines = describe(&st, "me", 0);
         assert!(lines.iter().any(|l| l.starts_with("stars set by Sparepact for 3 days")), "{lines:?}");
         assert!(lines.iter().any(|l| l == "! new backups from this device are paused by Sparepact for 2 days: AR-2 (restores carry on)"), "{lines:?}");
+        // Open-ended (from 0.2.44): until it's lifted, never "its checks".
+        st.backups_paused[0].until = None;
+        st.paused = vec![PausedDevice { device_id: "me".into(), until: None, reason: "paused by Sparepact: AR-3".into(), by_sparepact: true }];
+        let lines = describe(&st, "me", 0);
+        assert!(lines.iter().any(|l| l == "! new backups from this device are paused by Sparepact until it's lifted: AR-2 (restores carry on)"), "{lines:?}");
+        assert!(lines.iter().any(|l| l == "! this device gets no new pieces until Sparepact lifts it: paused by Sparepact: AR-3"), "{lines:?}");
+        st.paused[0].by_sparepact = false;
+        assert!(describe(&st, "me", 0).iter().any(|l| l.ends_with("until its checks are answered again: paused by Sparepact: AR-3")));
     }
 }

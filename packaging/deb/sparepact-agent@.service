@@ -15,7 +15,14 @@ ExecStart=/usr/bin/sparepact-agent run
 # apt owns the binary: the agent announces new versions instead of
 # installing them, with the apt command.
 Environment=SPAREPACT_PACKAGE=deb
+# Removed by Sparepact (account-control-p3.md): once the removal is done the
+# agent exits 76 with uninstall.request written; the helper (as root, `+`)
+# checks the request's signature itself and uninstalls. Any other stop: the
+# helper sees another exit status and does nothing.
+Environment=SPAREPACT_UNINSTALL_HELPER=1
+ExecStopPost=+/usr/bin/sparepact-agent removed-helper %i
 Restart=always
+RestartPreventExitStatus=76
 RestartSec=10
 Nice=10
 

@@ -9,6 +9,7 @@
 //! storage-check root).
 
 pub mod auth;
+pub mod uninstall;
 
 use serde::{Deserialize, Serialize};
 
@@ -628,10 +629,20 @@ impl StarWarning {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PausedDevice {
     pub device_id: String,
-    /// `None`: until its checks are clean again.
+    /// `None`: until its checks are clean again, or for a pause Sparepact
+    /// set ([`Self::by_sparepact`]), until Sparepact lifts it.
     pub until: Option<i64>,
     pub reason: String,
+    /// Set by Sparepact (an admin), not by the device's checks. Coordinators
+    /// from P3 send it; open-ended ones only to agents from
+    /// [`OPEN_PAUSES_FROM`] (older ones word `until: None` as the checks).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_sparepact: bool,
 }
+
+/// The first agent version that words a pause Sparepact set with no end
+/// (account-control-p3.md D4).
+pub const OPEN_PAUSES_FROM: &str = "0.2.44";
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]

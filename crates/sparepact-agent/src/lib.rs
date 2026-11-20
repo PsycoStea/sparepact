@@ -11,6 +11,8 @@ pub mod autobackup;
 pub mod cache;
 pub mod coord;
 pub mod daemon;
+#[cfg(unix)]
+pub mod helper;
 pub mod donate;
 pub mod claim;
 pub mod controls;
