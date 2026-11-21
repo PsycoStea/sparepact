@@ -3146,7 +3146,7 @@ dependencies = [
 
 [[package]]
 name = "sparepact-desktop"
-version = "0.2.44"
+version = "0.2.45"
 dependencies = [
  "dirs 6.0.0",
  "plist",

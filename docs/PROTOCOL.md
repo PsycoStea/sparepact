@@ -153,6 +153,7 @@ sparepact-v0-fetch-range-ticket
 | `GET /v0/devices/{device_id}/leave` | any account device | → `LeaveStatus` | How far a leave has got |
 | `DELETE /v0/devices/{device_id}/leave` | any account device | → `LeaveStatus` | Cancel a leave; the device carries on as a donor |
 | `POST /v0/checkin` | any device | `CheckinRequest` → `CheckinResponse` | Every few minutes (see "Check-in") |
+| `POST /v0/wait` | any device | → 200 `WaitReply` or 204 | Held open until an admin changes something for the device, else empty after the hold time (see "Instant push") |
 | `POST /v0/challenges/{id}` | the challenged device | `ChallengeAnswer` → `ChallengeResult` | Answer a storage check from `CheckinResponse.challenges` |
 | `POST /v0/reconcile` | donor device | `ReconcileRequest` → `ReconcileResponse` | What the donor actually holds, one page of block IDs at a time; the reply says what to delete |
 | `POST /v0/placements` | backup device | `PlacementRequest` → `Placement` | Choose 16 targets for a block, with store tickets. 403 from a donate-only device |
@@ -199,6 +200,17 @@ Every device checks in every `next_checkin_secs` (300 s). Placement only uses do
   - `speed_cap` (`SpeedCap`: `up_kbps`, `down_kbps`, `until`, `reason`), only while an admin's cap runs. From agent 0.2.43 the device uses the lower of it and its user's own limit, never below the floor (2 Mbps while donating, 1 Mbps otherwise); its user's own restores stay uncapped. Its reported `limits` show the result.
 
   All of them are signed with the reply (see "Signed replies"). Older agents ignore fields they don't know.
+
+### Instant push (from agent 0.2.45)
+
+Between check-ins a device keeps one signed `POST /v0/wait` open, so an admin's change reaches it within seconds instead of at the next check-in.
+- **The answer carries no instruction.** 200 `WaitReply { checkin: true }` only means "check in now"; the change itself comes in the signed check-in reply. A forged or replayed answer can at worst cause one extra check-in, and the agent leaves at least 10 s between an early check-in and the one before.
+- **204** after the hold time (`SPAREPACT_WAIT_SECS`, default 50 s) with nothing new: the device opens the next wait at once.
+- **No change is lost:** a change made while no wait is open is kept until the device's next check-in, and the next wait it opens answers 200 at once.
+- **One wait per device:** a newer wait answers the older one **409**. A removed device's wait is refused like its check-in (401, or 410 with the signed removal).
+- **A wait is not being online.** Only check-ins count for presence, stars and uptime.
+- **What wakes it:** the admin changes that check-in replies carry (pauses, speed caps, update now, moves, removal, stars, allowances, grants, strikes, warnings, storage checks, suspension and deletion). An account-wide change wakes every device of the account.
+- **Failures are harmless:** check-ins keep their own schedule. The agent backs off 5, 30, then 60 s (up to a fifth more), waits an hour after a 404 (a coordinator without `/v0/wait`), and logs failures only at debug level. Waits draw from their own rate budget.
 
 ### Storing a block
 
@@ -366,7 +378,7 @@ After an admin restores the coordinator's database from an older dump, they swit
 
 ### Rate limits
 
-Every call by a registered device draws from a per-device budget for its kind: check-ins, placements, commits, reconcile, deletes, snapshots, link codes, account changes, reads.
+Every call by a registered device draws from a per-device budget for its kind: check-ins, waits, placements, commits, reconcile, deletes, snapshots, link codes, account changes, reads.
 - Pins, recovery claims and snapshot swaps count as commits.
 - Storage-check answers are never limited.
 - Sign-up, linking and recovery draw from a per-address budget.
