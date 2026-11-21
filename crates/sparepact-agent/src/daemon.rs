@@ -134,6 +134,9 @@ pub async fn run(state: &State, opts: RunOptions) -> Result<()> {
     });
 
     let mut acks: Vec<PieceAddr> = Vec::new();
+    // Instant push (docs/research/instant-push.md): one held wait at a time,
+    // ended with this function however it returns.
+    let push = crate::push::Push::start(coord.clone());
     loop {
         for event in store.refresh() {
             warn!("storage location: {event}");
@@ -174,6 +177,8 @@ pub async fn run(state: &State, opts: RunOptions) -> Result<()> {
         } else {
             coord.send::<_, CheckinResponse>("POST", "/v0/checkin", Some(&req)).await
         };
+        let last_checkin = Instant::now();
+        push.checked_in();
         let wait = match sent {
             Ok(r) => {
                 rejected = 0;
@@ -325,6 +330,14 @@ pub async fn run(state: &State, opts: RunOptions) -> Result<()> {
             _ = tokio::time::sleep(Duration::from_secs(wait)) => {}
             // Leaving: a move batch finished, so check in for the next one now.
             _ = batch_done.notified() => {}
+            // The coordinator has news for this device: check in now, but
+            // never sooner than MIN_EARLY_GAP after the last check-in.
+            _ = push.wake.notified() => {
+                let hold = crate::push::hold_early(last_checkin.elapsed());
+                if !hold.is_zero() {
+                    tokio::time::sleep(hold).await;
+                }
+            }
             _ = crate::shutdown_signal() => {
                 info!("shutting down");
                 break;

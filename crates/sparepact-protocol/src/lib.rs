@@ -330,6 +330,19 @@ pub struct CheckinRequest {
     pub net: Option<NetInfo>,
 }
 
+/// `POST /v0/wait` (docs/research/instant-push.md): the coordinator holds the
+/// request until something changed for this device, or it times out. A
+/// timeout is an empty `204`; news is `200` with this body. It carries no
+/// instruction: the device checks in, and the change comes in that reply.
+pub const WAIT_PATH: &str = "/v0/wait";
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WaitReply {
+    /// Check in now.
+    #[serde(default)]
+    pub checkin: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CheckinResponse {
     pub server_time: i64,

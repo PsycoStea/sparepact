@@ -23,6 +23,7 @@ pub mod logfile;
 pub mod moves;
 pub mod netstore;
 pub mod pieces;
+pub mod push;
 pub mod recovery;
 pub mod relays;
 pub mod removal;
