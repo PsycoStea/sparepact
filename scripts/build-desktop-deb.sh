@@ -10,8 +10,13 @@
 # (decision B).
 #
 # The package brings the app, the menu entry (moved here from
-# sparepact-agent, which no longer ships it, hence Replaces/Breaks) and its
-# icon, and depends on the agent of the same version or newer (the app
+# sparepact-agent, which no longer ships it, hence Replaces/Breaks), its
+# icon in every hicolor size, and the sign-in entry for the tray icon
+# (/etc/xdg/autostart, a conffile; `sparepact-desktop --tray` stops by
+# itself when there's no tray, Sparepact isn't set up for that account, or
+# its user turned "Start at sign-in" off). It recommends the indicator
+# library the tray needs and gdbus (it asks the session bus whether a tray
+# exists); without them the app works as before, with no icon. It depends on the agent of the same version or newer (the app
 # relies on its /login next=) and on the libraries the binary links,
 # measured with dpkg-shlibdeps in the Debian 12 build image (the oldest
 # release it supports), not written by hand.
@@ -37,9 +42,15 @@ trap 'rm -rf "$root"' EXIT
 chmod 755 "$root"
 install -Dm755 "$bin" "$root/usr/bin/sparepact-desktop"
 install -Dm644 "$repo/packaging/desktop/sparepact.desktop" "$root/usr/share/applications/sparepact.desktop"
-install -Dm644 "$repo/crates/sparepact-desktop/icons/icon.png" "$root/usr/share/icons/hicolor/256x256/apps/sparepact.png"
+for png in "$repo"/crates/sparepact-desktop/icons/hicolor/*.png; do
+  n="$(basename "$png" .png)"
+  install -Dm644 "$png" "$root/usr/share/icons/hicolor/$n/apps/sparepact.png"
+done
+install -Dm644 "$repo/crates/sparepact-desktop/icons/sparepact.svg" "$root/usr/share/icons/hicolor/scalable/apps/sparepact.svg"
+install -Dm644 "$repo/packaging/desktop/sparepact-autostart.desktop" "$root/etc/xdg/autostart/sparepact-desktop.desktop"
 install -Dm644 "$repo/packaging/deb/copyright" "$root/usr/share/doc/sparepact/copyright"
 install -d "$root/DEBIAN"
+echo /etc/xdg/autostart/sparepact-desktop.desktop > "$root/DEBIAN/conffiles"
 
 size="$(du -sk --exclude=DEBIAN "$root" | cut -f1)"
 cat > "$root/DEBIAN/control" <<EOF
@@ -49,6 +60,7 @@ Architecture: amd64
 Maintainer: Sparepact <sparepact@psyconet.co.za>
 Installed-Size: $size
 Depends: sparepact-agent (>= $version), $libs
+Recommends: libayatana-appindicator3-1, libglib2.0-bin
 Replaces: sparepact-agent (<< $version)
 Breaks: sparepact-agent (<< $version)
 Section: utils
@@ -58,7 +70,8 @@ Description: Sparepact desktop app
  Sparepact backs up your folders to other people's computers, encrypted on
  yours first, in exchange for donating spare space on your own. This package
  is the Sparepact app for your desktop: a window for the Sparepact service
- (package sparepact-agent), in your applications menu.
+ (package sparepact-agent), in your applications menu, and its icon in the
+ tray with the backup status.
 EOF
 
 mkdir -p "$out"

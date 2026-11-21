@@ -63,7 +63,7 @@ pub fn handle(log: &Log, p: &Params) -> Result<()> {
     let r = check_request(&request, &device, &key)?;
     log.say(&format!("this device was removed by Sparepact ({}): uninstalling", r.kind));
 
-    let paths = own_paths(&r.kind, &own("AgentDir")?, &own("AppDataDir")?, &own("Shortcut")?, &state.to_string_lossy());
+    let paths = own_paths(&r.kind, &own("AgentDir")?, &own("AppDataDir")?, &own("Shortcut")?, &own("StartupShortcut")?, &state.to_string_lossy());
     if !paths.is_empty() {
         let (domain, user) = account_of(&p.user_sid)?;
         let full = launch::s4u_logon(&domain, &user).map_err(|e| e.to_string())?;

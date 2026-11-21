@@ -21,6 +21,9 @@ const LSREGISTER: &str =
 pub const DESKTOP_ID: &str = "org.sparepact.desktop";
 /// The desktop app's process name (`Contents/MacOS/sparepact-desktop`).
 pub const DESKTOP_EXE: &str = "sparepact-desktop";
+/// The LaunchAgent that starts the app's menu-bar icon at login
+/// (`sparepact-desktop --tray`, written by the `.pkg` from 0.2.46).
+pub const DESKTOP_LABEL: &str = "org.sparepact.desktop";
 
 /// What the desktop app's window leaves in an account's Library: its log,
 /// the WebKit data (the agent's login cookie), caches, saved window state.
@@ -46,6 +49,7 @@ pub fn own_files(home: &Path) -> Vec<std::path::PathBuf> {
     if cfg!(target_os = "macos") {
         let mut v = vec![
             home.join("Library/LaunchAgents").join(format!("{LABEL}.plist")),
+            home.join("Library/LaunchAgents").join(format!("{DESKTOP_LABEL}.plist")),
             home.join("Library/Application Support/Sparepact/bin"),
             home.join("Library/Logs/Sparepact"),
         ];
@@ -126,6 +130,11 @@ pub fn run(state: &Path) -> Result<()> {
         .status();
     if plist.exists() {
         fs::remove_file(&plist).with_context(|| format!("removing {}", plist.display()))?;
+    }
+    // The menu-bar icon's login item (not kept alive, so no boot-out needed).
+    let icon_plist = home.join("Library/LaunchAgents").join(format!("{DESKTOP_LABEL}.plist"));
+    if icon_plist.exists() {
+        fs::remove_file(&icon_plist).with_context(|| format!("removing {}", icon_plist.display()))?;
     }
     for d in [&bin, &logs] {
         if d.exists() {

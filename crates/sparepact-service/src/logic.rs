@@ -185,11 +185,12 @@ pub fn donates(config_json: &[u8]) -> bool {
 
 /// What the removal helper deletes as the user (account-control-p3.md):
 /// the agent's folder (it updates itself there), the window's data, the
-/// Start menu shortcut, and for a deleted account the state folder. Every
+/// Start menu shortcut, the Startup folder's (the tray icon at sign-in),
+/// and for a deleted account the state folder. Every
 /// one is the user's to write, so it is deleted with the user's token, never
 /// as SYSTEM (a junction would only lead the user to their own files).
-pub fn own_paths(kind: &str, agent_dir: &str, app_data_dir: &str, shortcut: &str, state_dir: &str) -> Vec<String> {
-    let mut v = vec![agent_dir, app_data_dir, shortcut];
+pub fn own_paths(kind: &str, agent_dir: &str, app_data_dir: &str, shortcut: &str, startup: &str, state_dir: &str) -> Vec<String> {
+    let mut v = vec![agent_dir, app_data_dir, shortcut, startup];
     if kind == sparepact_protocol::removal_kind::ACCOUNT_DELETED {
         v.push(state_dir);
     }
@@ -318,8 +319,10 @@ mod tests {
     #[test]
     fn the_user_side_of_a_removal() {
         use sparepact_protocol::removal_kind::{ACCOUNT_DELETED, REMOVED};
-        let p = |k| own_paths(k, r"C:\U\a\Programs\Sparepact", r"C:\U\a\org.sparepact.desktop", "", r"C:\U\a\sparepact");
-        assert_eq!(p(REMOVED), [r"C:\U\a\Programs\Sparepact", r"C:\U\a\org.sparepact.desktop"], "the state folder stays");
+        let p = |k| own_paths(k, r"C:\U\a\Programs\Sparepact", r"C:\U\a\org.sparepact.desktop", "", r"C:\U\a\Startup\Sparepact.lnk", r"C:\U\a\sparepact");
+        assert_eq!(p(REMOVED), [r"C:\U\a\Programs\Sparepact", r"C:\U\a\org.sparepact.desktop", r"C:\U\a\Startup\Sparepact.lnk"], "the state folder stays");
+        // An install from before the tray icon has no Startup shortcut recorded.
+        assert_eq!(own_paths(REMOVED, "A", "B", "C", "", "S"), ["A", "B", "C"]);
         assert_eq!(p(ACCOUNT_DELETED).last().unwrap(), r"C:\U\a\sparepact");
         assert_eq!(UNINSTALL_ARGS, ["/S", "/HELPER"]);
     }

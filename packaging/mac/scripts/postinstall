@@ -101,6 +101,29 @@ ${state_args}    <string>run</string>
 </plist>
 PLIST
 
+# 5a. The menu-bar icon at login (docs/research/tray-and-icon.md): the app
+# with --tray, which stops by itself when its user turned "Start at
+# sign-in" off. Not loaded now: the window opened below already shows the
+# icon; launchd starts it at the next login. Not fatal.
+icon_plist="$home/Library/LaunchAgents/org.sparepact.desktop.plist"
+as_user sh -c 'cat > "$1.new" && mv -f "$1.new" "$1"' sh "$icon_plist" <<ICON || echo "Sparepact: the menu-bar icon's login item wasn't written ($icon_plist)" >&2
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>org.sparepact.desktop</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Applications/Sparepact.app/Contents/MacOS/sparepact-desktop</string>
+    <string>--tray</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>LimitLoadToSessionType</key><string>Aqua</string>
+  <key>ProcessType</key><string>Interactive</string>
+</dict>
+</plist>
+ICON
+
 # 5b. The removal helper (docs/research/account-control-p3.md): a root
 # LaunchDaemon, one per user, woken when the agent writes uninstall.request
 # (only after Sparepact removed this device and the agent acknowledged). It

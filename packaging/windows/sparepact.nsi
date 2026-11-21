@@ -171,6 +171,10 @@ Section "Sparepact"
   ; The app, told this account's agent folder (it can't read the service's
   ; settings). `sparepact-agent app` still opens the browser (support).
   CreateShortCut "$SMPROGRAMS\Sparepact.lnk" "$INSTDIR\sparepact-desktop.exe" '--state "$StateDir"' "$INSTDIR\sparepact-desktop.exe" 0
+  ; The tray icon at sign-in (the app stops by itself when its user turned
+  ; "Start at sign-in" off). A shortcut, not a Run value: the removal
+  ; helper deletes it as the user like the Start menu one.
+  CreateShortCut "$SMSTARTUP\Sparepact.lnk" "$INSTDIR\sparepact-desktop.exe" '--tray --state "$StateDir"' "$INSTDIR\sparepact-desktop.exe" 0
   ; The window's own data (WebView2's profile, the app's log).
   StrCpy $AppDataDir "$LOCALAPPDATA\org.sparepact.desktop"
 
@@ -178,6 +182,7 @@ Section "Sparepact"
   WriteRegStr HKLM "${OWN}" "AgentDir" "$AgentDir"
   WriteRegStr HKLM "${OWN}" "StateDir" "$StateDir"
   WriteRegStr HKLM "${OWN}" "Shortcut" "$SMPROGRAMS\Sparepact.lnk"
+  WriteRegStr HKLM "${OWN}" "StartupShortcut" "$SMSTARTUP\Sparepact.lnk"
   WriteRegStr HKLM "${OWN}" "AppDataDir" "$AppDataDir"
   WriteRegStr HKLM "${ARP}" "DisplayName" "Sparepact"
   WriteRegStr HKLM "${ARP}" "DisplayVersion" "${VERSION}"
@@ -262,6 +267,11 @@ Section "Uninstall"
   nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="Sparepact"'
   Pop $0
   ReadRegStr $R0 HKLM "${OWN}" "Shortcut"
+  ${If} $R0 != ""
+  ${AndIf} $ByHelper == 0
+    Delete "$R0"
+  ${EndIf}
+  ReadRegStr $R0 HKLM "${OWN}" "StartupShortcut"
   ${If} $R0 != ""
   ${AndIf} $ByHelper == 0
     Delete "$R0"

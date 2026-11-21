@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Sparepact
+Comment=Sparepact's icon in the tray, with the backup status
+Exec=sparepact-desktop --tray
+Icon=sparepact
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true
+X-GNOME-Autostart-Delay=5
