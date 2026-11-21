@@ -81,6 +81,8 @@ sparepact-removal-v1
 
 The device checks it against the pinned key and its own ID, deletes the pieces it holds for others, and acknowledges with `POST /v0/removal/ack` (204; the only call a removed device may make). On `account_deleted` it then also deletes the account's keys. Older agents, devices that removed themselves and devices that left properly get the plain 401 as before; no agent deletes anything on a plain 401.
 
+**Uninstalling (agents from 0.2.44, installer installs).** Once acknowledged, an agent started with `SPAREPACT_UNINSTALL_HELPER=1` (set by the Windows service, the deb unit and the Mac LaunchAgent) writes the instruction to `uninstall.request` in its state folder and exits with code 76 (macOS: stays idle; a LaunchDaemon watches the file). The privileged helper (the Windows service, `removed-helper` as root) checks it again against the coordinator key built into it, or an override only root or an administrator can write, never the key in `config.json`, then deletes the user's own Sparepact folders as that user and uninstalls (keeping the package or app if another user of the computer runs Sparepact). A device whose account is being deleted and that empties itself by leaving stays registered until the deletion is due, so it hears `account_deleted` too.
+
 ### Piece receipts
 
 When a donor accepts a piece, it signs a receipt with its device key. The owner sends these to the coordinator when it commits the block, so the coordinator never takes the owner's word for where a piece went.
@@ -263,7 +265,7 @@ Each result has a **class** (`ChallengeResult.class`), which is what counts (doc
 - **Warnings:** a star doesn't drop for low uptime until a warning period has passed. `source` says where a warning comes from: `uptime` (absent from older coordinators, and meaning the same), `sparepact` (given by an admin: it becomes a strike when due, whatever the uptime, unless an admin clears it) or `both`.
 - **Pinned:** `pinned` (`{until}`) while an admin has set the stars by hand; `stars` and `earned` are that level, and the automatic rules don't move it until then.
 - **Frozen:** a strike with no star left to take refuses new placements (403). Restores, repair and donating carry on.
-- **Paused devices** get no new pieces, either for missed checks (until they're answered again), for self-reported losses (for a while), or because an admin paused their donating (`reason` starts "paused by Sparepact:", always with an `until`).
+- **Paused devices** get no new pieces, either for missed checks (until they're answered again), for self-reported losses (for a while), or because an admin paused their donating (`reason` starts "paused by Sparepact:", and `by_sparepact: true` from coordinators with P3). An admin's pause has an `until`, or none ("until Sparepact lifts it") only when every device of the account reports 0.2.44 or later.
 - **Backups paused:** `backups_paused` lists the account's devices whose new backups an admin paused (`device_id`, `until`, the admin's `reason`); their placements answer 403 until then.
 - **Unlocks:** the backup-device limit (enforced when linking) and the ratio.
 - **Credit** (docs/research/credit.md):

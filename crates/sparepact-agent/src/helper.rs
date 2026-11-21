@@ -238,7 +238,8 @@ pub fn run_mac(user: &str, state: Option<&Path>, override_key: &Path) -> Result<
     println!("Sparepact: {user}'s device was removed ({}): uninstalling", r.kind);
     let uid = t.uid.to_string();
     // The service first (as root: no file of the user's is touched).
-    let _ = Command::new("launchctl").args(["bootout", &format!("gui/{uid}/{}", crate::uninstall::LABEL)]).status();
+    // (Fails harmlessly when the user isn't signed in: no session to stop.)
+    let _ = Command::new("launchctl").args(["bootout", &format!("gui/{uid}/{}", crate::uninstall::LABEL)]).output();
     remove_own_files_as_user(&t, &r.kind)?;
     let others = other_mac_users(Path::new("/Users"), &t.home);
     if others.is_empty() {
