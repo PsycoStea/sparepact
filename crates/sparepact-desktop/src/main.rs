@@ -138,7 +138,12 @@ fn main() {
     let built = tauri::Builder::default()
         // Opening Sparepact again (the Start menu, Applications, the app
         // menu) shows the window, made now if only the icon was running.
-        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
+        .plugin(tauri_plugin_single_instance::init(|app, argv, _| {
+            // A second sign-in start (session restore plus autostart) leaves
+            // the window alone.
+            if logic::tray_arg(&argv) {
+                return;
+            }
             if let Some(sh) = app.try_state::<Arc<Shared>>() {
                 sh.log.line("opened again: the window comes forward");
             }
@@ -181,12 +186,15 @@ fn main() {
     match built {
         // With the icon, closing the window (or the last one) doesn't end
         // the app: Quit in the icon's menu does.
-        Ok(app) => app.run(|app, ev| {
-            if let RunEvent::ExitRequested { api, code: None, .. } = ev
-                && app.try_state::<Arc<Shared>>().is_some_and(|sh| sh.tray.load(Ordering::SeqCst))
-            {
+        Ok(app) => app.run(|app, ev| match ev {
+            RunEvent::ExitRequested { api, code: None, .. } if app.try_state::<Arc<Shared>>().is_some_and(|sh| sh.tray.load(Ordering::SeqCst)) => {
                 api.prevent_exit();
             }
+            // macOS hands opening Sparepact again (Applications, the Dock,
+            // Spotlight) to this process instead of starting a second one.
+            #[cfg(target_os = "macos")]
+            RunEvent::Reopen { .. } => open_window(app),
+            _ => {}
         }),
         Err(e) => in_the_browser(&fallback_state, &e.to_string()),
     }
@@ -205,27 +213,33 @@ fn wait_for_tray_host() -> bool {
 }
 
 /// Shows the window, making it first when only the icon was running (it
-/// then logs in to the agent). macOS: its Dock icon comes with it.
+/// then logs in to the agent). macOS: its Dock icon comes with it. Called
+/// from event handlers (the tray's menu and click, a second launch), where
+/// building a window deadlocks on Windows (WebView2): a new one is built on
+/// a thread of its own.
 pub(crate) fn open_window(app: &AppHandle) {
     let Some(sh) = app.try_state::<Arc<Shared>>().map(|s| s.inner().clone()) else { return };
     #[cfg(target_os = "macos")]
     let _ = app.set_activation_policy(tauri::ActivationPolicy::Regular);
-    let w = match app.get_webview_window("main") {
-        Some(w) => w,
-        None => match window(app, &sh) {
-            Ok(w) => {
-                sh.fresh.store(true, Ordering::SeqCst);
-                w
-            }
-            Err(e) => {
-                sh.log.line(format!("couldn't open the window: {e}"));
-                return;
-            }
-        },
+    let show = |w: &WebviewWindow| {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
     };
-    let _ = w.unminimize();
-    let _ = w.show();
-    let _ = w.set_focus();
+    if let Some(w) = app.get_webview_window("main") {
+        show(&w);
+        return;
+    }
+    let app = app.clone();
+    std::thread::spawn(move || match window(&app, &sh) {
+        Ok(w) => {
+            sh.fresh.store(true, Ordering::SeqCst);
+            show(&w);
+        }
+        // Two quick opens: the other one made it.
+        Err(_) if app.get_webview_window("main").is_some() => {}
+        Err(e) => sh.log.line(format!("couldn't open the window: {e}")),
+    });
 }
 
 /// The window couldn't start (on Windows: no WebView2): open the agent's

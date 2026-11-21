@@ -254,7 +254,8 @@ pub fn parse_http(raw: &[u8]) -> Option<(u16, Vec<u8>)> {
 
 /// The XDG settings portal's `color-scheme` from `gdbus call ... ReadOne`
 /// ("(<<uint32 1>>,)"): `Some(true)` dark, `Some(false)` light, `None` no
-/// preference or not understood.
+/// preference or not understood. (Only Linux asks the portal.)
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn portal_dark(out: &str) -> Option<bool> {
     let n: u32 = out.rsplit("uint32").next()?.trim_start().split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()?;
     match n {
