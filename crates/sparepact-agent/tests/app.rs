@@ -859,3 +859,87 @@ async fn sparepacts_own_controls_show_on_home_stars_and_speed() {
     let stars = r_body(&app, &cookie, "/stars").await;
     assert!(stars.contains("Set by Sparepact until") && !stars.contains("Next star"), "pinned: {stars}");
 }
+
+/// A request from the desktop app's tray: `Authorization: Bearer <secret>`.
+async fn tray_req(app: &Router, method: &str, path: &str, host: &str, bearer: Option<&str>) -> Resp {
+    let mut r = Request::builder().method(method).uri(path).header("host", host);
+    if let Some(b) = bearer {
+        r = r.header("authorization", format!("Bearer {b}"));
+    }
+    let resp = app.clone().oneshot(r.body(Body::empty()).unwrap()).await.unwrap();
+    let status = resp.status();
+    let body = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    Resp { status, location: None, cookie: None, body }
+}
+
+/// Home's headline, unescaped the way the page escapes it.
+fn headline(home: &str) -> String {
+    let i = home.find("<h1>").expect("a headline") + 4;
+    home[i..i + home[i..].find("</h1>").unwrap()].replace("&#39;", "'").replace("&amp;", "&")
+}
+
+#[tokio::test]
+async fn the_tray_reads_homes_verdict_with_the_apps_secret_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("state");
+    set_up(&dir, true);
+    let (ctl, _rx) = ServiceCtl::channel();
+    let (app, secret, ctx) = sparepact_agent::app::test_router_ctx(dir.clone(), ctl, PORT).unwrap();
+    // Only the secret, in the header, on this computer's own address.
+    assert_eq!(tray_req(&app, "GET", "/tray.json", HOST, None).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(tray_req(&app, "GET", "/tray.json", HOST, Some("wrong")).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(tray_req(&app, "GET", "/tray.json", HOST, Some(&secret[..secret.len() - 1])).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(tray_req(&app, "GET", "/tray.json", "evil.example:7999", Some(&secret)).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(tray_req(&app, "POST", "/tray/backup-now", HOST, Some("wrong")).await.status, StatusCode::FORBIDDEN);
+    // A page session isn't enough either.
+    let cookie = login(&app, &secret).await;
+    assert_eq!(req(&app, "GET", "/tray.json", HOST, Some(&cookie), &[]).await.status, StatusCode::FORBIDDEN);
+    let tray = |b: String| serde_json::from_str::<serde_json::Value>(&b).unwrap();
+
+    // No folders yet: the same words as Home, nothing to back up.
+    let r = tray_req(&app, "GET", "/tray.json", HOST, Some(&secret)).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let j = tray(r.body);
+    let home = r_body(&app, &cookie, "/").await;
+    assert_eq!(j["line"], headline(&home), "{home}");
+    assert_eq!((j["kind"].as_str(), j["backup_now"].as_bool()), (Some("none"), Some(false)));
+    assert_eq!(tray_req(&app, "POST", "/tray/backup-now", HOST, Some(&secret)).await.status, StatusCode::CONFLICT);
+
+    // A folder never backed up: still Home's words; Back up now offered.
+    let docs = tmp.path().join("Documents");
+    std::fs::create_dir_all(&docs).unwrap();
+    let csrf = csrf_of(&r_body(&app, &cookie, "/folders").await);
+    req(&app, "POST", "/folders/add", HOST, Some(&cookie), &[("csrf", &csrf), ("path", &docs.display().to_string()), ("builtin", "1")]).await;
+    let j = tray(tray_req(&app, "GET", "/tray.json", HOST, Some(&secret)).await.body);
+    assert_eq!(j["line"], headline(&r_body(&app, &cookie, "/").await));
+    assert_eq!(j["backup_now"], true);
+
+    // New backups refused (a strike at one star): a problem, the same headline, no Back up now.
+    *ctx.standing.lock().unwrap() = Some(sparepact_protocol::Standing { stars: 1, frozen: true, ..Default::default() });
+    let j = tray(tray_req(&app, "GET", "/tray.json", HOST, Some(&secret)).await.body);
+    let home = r_body(&app, &cookie, "/").await;
+    assert_eq!(j["line"], headline(&home), "{home}");
+    assert_eq!((j["kind"].as_str(), j["backup_now"].as_bool()), (Some("bad"), Some(false)));
+    assert_eq!(tray_req(&app, "POST", "/tray/backup-now", HOST, Some(&secret)).await.status, StatusCode::CONFLICT);
+    *ctx.standing.lock().unwrap() = None;
+
+    // The account's deletion, known from the last check-in: it outranks
+    // everything (the tray never says "all fine" while it's due).
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    sparepact_agent::standing::remember_pending(&[sparepact_protocol::PendingChange {
+        id: "p1".into(),
+        kind: sparepact_protocol::change::DELETE_ACCOUNT.into(),
+        device_id: None,
+        requested_by: "d".repeat(64),
+        requested_at: now,
+        effective_at: now + 7 * 86_400,
+    }]);
+    let j = tray(tray_req(&app, "GET", "/tray.json", HOST, Some(&secret)).await.body);
+    sparepact_agent::standing::remember_pending(&[]);
+    assert_eq!(j["kind"], "bad");
+    assert!(j["line"].as_str().unwrap().starts_with("Account to be deleted on "), "{j}");
+
+    // Back up now from the tray starts the app's own task, as the page's button does.
+    assert_eq!(tray_req(&app, "POST", "/tray/backup-now", HOST, Some(&secret)).await.status, StatusCode::ACCEPTED);
+    assert_eq!(ctx.job.lock().unwrap().as_ref().map(|j| j.title.clone()).as_deref(), Some("Back up now"));
+}

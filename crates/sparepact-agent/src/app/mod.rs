@@ -247,6 +247,8 @@ fn router(ctx: Ctx) -> Router {
         .route("/fonts/{name}", get(font))
         .route("/stars", get(pages::stars))
         .route("/live", get(pages::live))
+        .route("/tray.json", get(pages::tray))
+        .route("/tray/backup-now", post(pages::tray_backup_now))
         .route("/", get(pages::home))
         .route("/backup-now", post(pages::backup_now))
         .route("/job", get(pages::job))
@@ -317,6 +319,15 @@ fn cookie_name(port: u16) -> String {
 
 fn eq(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(true, |ok, (x, y)| ok & (x == y))
+}
+
+/// The desktop app's own calls (its tray): `Authorization: Bearer
+/// <app.secret>`, the secret it logs in with, so they give nothing that
+/// reading `app.secret` wouldn't. A browser can't send this header to
+/// another origin without a CORS answer, which the agent never gives.
+pub(crate) fn app_bearer_ok(ctx: &AppCtx, headers: &HeaderMap) -> bool {
+    let sent = headers.get(header::AUTHORIZATION).and_then(|h| h.to_str().ok()).and_then(|h| h.strip_prefix("Bearer ")).unwrap_or("");
+    host_ok(headers, ctx.port) && !ctx.secret.is_empty() && eq(sent, &ctx.secret)
 }
 
 /// Only requests naming this computer as the host (DNS rebinding).

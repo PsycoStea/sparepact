@@ -230,6 +230,7 @@ pub async fn run(state: &State, opts: RunOptions) -> Result<()> {
                 for p in &r.pending {
                     warn!("pending account change: {}", crate::recovery::describe(p, &coord.device_id(), r.server_time));
                 }
+                crate::standing::remember_pending(&r.pending);
                 for c in r.challenges {
                     let s = store.clone();
                     let (b, i, o, l) = (c.block_id.clone(), c.index, c.offset, c.len);

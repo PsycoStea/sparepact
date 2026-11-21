@@ -13,7 +13,8 @@ use anyhow::{Context, Result, bail};
 use axum::{
     Form,
     extract::{Path as UrlPath, Query, State as AxState},
-    response::Response,
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use sparepact_backup::{Conflict, Entry, Keep, Kind, Node, RestoreProgress, SnapshotHeader, TreeReader, restore_choosing_watched, scan};
@@ -289,6 +290,113 @@ fn pending_rows(me: &Me, list: &[PendingChange], this: &str, t: i64) -> String {
 
 // ------------------------------------------------------------------ home
 
+/// Refused by the coordinator: offering "Back up now" would only fail.
+fn refused(standing: Option<&Standing>) -> bool {
+    standing.is_some_and(|st| st.frozen || (st.credit_enforced != Some(false) && (st.over_since.is_some() || st.grace_ends.is_some())))
+}
+
+/// What decides Home's verdict, none of it asked of the coordinator, so
+/// the tray (`/tray.json`) builds the same verdict the page does.
+struct VerdictIn<'a> {
+    state: &'a State,
+    standing: Option<&'a Standing>,
+    /// The account's pending deletion (the page: from the coordinator; the
+    /// tray: from the last check-in).
+    deleting: Option<&'a PendingChange>,
+    statuses: &'a autobackup::Statuses,
+    locs: Option<&'a Locations>,
+    /// A backup going on right now (none on a device that doesn't back up).
+    live: Option<&'a autobackup::Running>,
+    /// A task the app started that hasn't finished.
+    running: Option<&'a Job>,
+    t: i64,
+}
+
+impl VerdictIn<'_> {
+    fn folder(&self, f: &autobackup::FolderConfig) -> autobackup::FolderStatus {
+        self.statuses.folders.get(&autobackup::folder_key(&f.path)).cloned().unwrap_or_default()
+    }
+}
+
+/// Problems, most serious first (design/content.md "Home: what wins the
+/// verdict"); the first is the headline, the rest are cards.
+fn problems(v: &VerdictIn<'_>) -> Vec<Problem> {
+    let (state, cfg, t) = (v.state, &v.state.config, v.t);
+    let mut bad: Vec<Problem> = Vec::new();
+    if cfg.left_at.is_some() {
+        let (title, text) = removal_text(&state.dir);
+        bad.push(Problem::new(&title, &text, ""));
+    }
+    if let Some(p) = v.deleting {
+        let title = format!("Account to be deleted on {}", local_when(p.effective_at));
+        bad.push(Problem::new(&title, "Everything backed up is deleted then. Any of your devices can cancel it.", &link_button("/devices", "Cancel it")));
+    }
+    if let Some(st) = v.standing {
+        if st.frozen {
+            let title = "New backups are paused";
+            bad.push(Problem::new(title, "A storage check failed with only one star left. Backups resume when the strike wears off; restores and donating carry on.", &link_button("/stars", "Details")));
+        } else if let Some(g) = st.grace_ends {
+            let title = "Over the backup allowance";
+            let forget = forget_pointer(autobackup::load_forgettable(&state.dir));
+            let meta = if g > t {
+                format!("New backups are paused. Old versions and deleted files are trimmed {} unless you donate more or free some up.", in_days(g - t))
+            } else {
+                "Old versions and deleted files are being trimmed; every folder's latest backup is kept.".into()
+            };
+            bad.push(Problem { verdict: "New backups are paused".into(), ..Problem::new(title, &format!("{}{forget}", esc(&meta)), &link_button("/donating", "Donate more")) });
+        }
+    }
+    let failed: Vec<_> = cfg.folders.iter().filter(|f| v.folder(f).last_error.is_some()).collect();
+    for f in &failed {
+        let st = v.folder(f);
+        let title = format!("{} couldn't back up", folder_name(&f.path));
+        let verdict = if failed.len() > 1 { format!("{} folders couldn't back up", failed.len()) } else { title.clone() };
+        bad.push(Problem { verdict, ..Problem::new(&title, &esc(&capital(st.last_error.as_deref().unwrap_or(""))), &link_button("/folders", "Folders")) });
+    }
+    for l in v.locs.iter().flat_map(|l| l.locations()).filter(|l| !l.online) {
+        let title = format!("Donating paused: {} is offline", l.dir.display());
+        bad.push(Problem::new(&title, &esc(&capital(l.problem.as_deref().unwrap_or(""))), &link_button("/donating", "Donating")));
+    }
+    bad
+}
+
+/// The verdict: its kind (ok, live, bad, none), the headline, and the line
+/// under it (HTML).
+fn verdict(v: &VerdictIn<'_>, bad: &[Problem]) -> (&'static str, String, String) {
+    let (cfg, t) = (&v.state.config, v.t);
+    let backups = cfg.can_backup && cfg.left_at.is_none();
+    let never: Vec<_> = cfg.folders.iter().filter(|f| v.folder(f).last_ok.is_none()).collect();
+    let last_ok = cfg.folders.iter().filter_map(|f| v.folder(f).last_ok).max();
+    let next_run = cfg.folders.iter().filter_map(|f| v.folder(f).next_run).min();
+    let next_text = next_run.map(|n| if n <= t { "next one now".to_string() } else { format!("next in {}\u{a0}min", (n - t + 59) / 60) });
+    let lead = bad.first().filter(|p| p.verdict == p.title);
+    if let Some(p) = bad.first() {
+        ("bad", p.verdict.clone(), lead.map(|p| p.meta.clone()).unwrap_or_default())
+    } else if let Some(r) = v.live {
+        let place = if r.of > 1 { format!("Folder {} of {} · started {}", r.nth, r.of, ago(t, r.started)) } else { format!("Started {}", ago(t, r.started)) };
+        ("live", format!("Backing up {}", folder_name(&r.folder)), place)
+    } else if let Some(j) = v.running {
+        let v = if j.title == "Back up now" { "Backing up now".to_string() } else { format!("{}: running", j.title) };
+        ("live", v, format!(r#"Started {}. <a href="/job">See progress</a>"#, ago(t, j.started)))
+    } else if backups && cfg.folders.is_empty() {
+        ("none", "Choose what to back up".into(), "Add a folder and its first backup starts right away.".into())
+    } else if backups && !never.is_empty() {
+        let names: Vec<_> = never.iter().map(|f| folder_name(&f.path)).collect();
+        ("none", format!("First backup of {} on its way", names.join(", ")), next_text.as_deref().map(capital).unwrap_or_default())
+    } else if backups {
+        let v = match cfg.folders.as_slice() {
+            [one] => format!("{} backed up", folder_name(&one.path)),
+            all => format!("All {} folders backed up", all.len()),
+        };
+        let sub = [last_ok.map(|l| format!("Last backup {}", ago(t, l))), next_text.clone()].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+        ("ok", v, sub)
+    } else if let Some(l) = v.locs {
+        ("ok", format!("Donating {}", size_text(l.offered())), format!("Holding {} of other people's pieces", size_like(l.used(), l.offered())))
+    } else {
+        ("ok", "Sparepact is running".into(), String::new())
+    }
+}
+
 pub async fn home(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
     let Some(state) = load(&ctx) else { return see_other("/setup") };
     let t = now();
@@ -311,44 +419,9 @@ pub async fn home(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
     let running = job.as_ref().filter(|j| j.finished.is_none());
     // A backup going on right now, automatic or from the app.
     let live = autobackup::running().filter(|_| cfg.can_backup && !left);
-
-    // Problems, most serious first (design/content.md "Home: what wins the
-    // verdict"); the first is the headline, the rest are cards.
-    let mut bad: Vec<Problem> = Vec::new();
-    if left {
-        let (title, text) = removal_text(&state.dir);
-        bad.push(Problem::new(&title, &text, ""));
-    }
-    if let Some(p) = account.and_then(|a| a.pending.iter().find(|p| p.kind == change::DELETE_ACCOUNT)) {
-        let title = format!("Account to be deleted on {}", local_when(p.effective_at));
-        bad.push(Problem::new(&title, "Everything backed up is deleted then. Any of your devices can cancel it.", &link_button("/devices", "Cancel it")));
-    }
-    if let Some(st) = &standing {
-        if st.frozen {
-            let title = "New backups are paused";
-            bad.push(Problem::new(title, "A storage check failed with only one star left. Backups resume when the strike wears off; restores and donating carry on.", &link_button("/stars", "Details")));
-        } else if let Some(g) = st.grace_ends {
-            let title = "Over the backup allowance";
-            let forget = forget_pointer(autobackup::load_forgettable(&state.dir));
-            let meta = if g > t {
-                format!("New backups are paused. Old versions and deleted files are trimmed {} unless you donate more or free some up.", in_days(g - t))
-            } else {
-                "Old versions and deleted files are being trimmed; every folder's latest backup is kept.".into()
-            };
-            bad.push(Problem { verdict: "New backups are paused".into(), ..Problem::new(title, &format!("{}{forget}", esc(&meta)), &link_button("/donating", "Donate more")) });
-        }
-    }
-    let failed: Vec<_> = cfg.folders.iter().filter(|f| folder(f).last_error.is_some()).collect();
-    for f in &failed {
-        let st = folder(f);
-        let title = format!("{} couldn't back up", folder_name(&f.path));
-        let verdict = if failed.len() > 1 { format!("{} folders couldn't back up", failed.len()) } else { title.clone() };
-        bad.push(Problem { verdict, ..Problem::new(&title, &esc(&capital(st.last_error.as_deref().unwrap_or(""))), &link_button("/folders", "Folders")) });
-    }
-    for l in locs.iter().flat_map(|l| l.locations()).filter(|l| !l.online) {
-        let title = format!("Donating paused: {} is offline", l.dir.display());
-        bad.push(Problem::new(&title, &esc(&capital(l.problem.as_deref().unwrap_or(""))), &link_button("/donating", "Donating")));
-    }
+    let deleting = account.and_then(|a| a.pending.iter().find(|p| p.kind == change::DELETE_ACCOUNT));
+    let vin = VerdictIn { state: &state, standing: standing.as_ref(), deleting, statuses: &statuses, locs: locs.as_ref(), live: live.as_ref(), running, t };
+    let bad = problems(&vin);
 
     // Needs attention, never the headline.
     let mut warn = String::new();
@@ -423,41 +496,11 @@ pub async fn home(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
     // The verdict.
     let backups = cfg.can_backup && !left;
     // Refused by the coordinator: offering "Back up now" would only fail.
-    let refused = standing
-        .as_ref()
-        .is_some_and(|st| st.frozen || (st.credit_enforced != Some(false) && (st.over_since.is_some() || st.grace_ends.is_some())));
-    let never: Vec<_> = cfg.folders.iter().filter(|f| folder(f).last_ok.is_none()).collect();
-    let last_ok = cfg.folders.iter().filter_map(|f| folder(f).last_ok).max();
-    let next_run = cfg.folders.iter().filter_map(|f| folder(f).next_run).min();
-    let next_text = next_run.map(|n| if n <= t { "next one now".to_string() } else { format!("next in {}\u{a0}min", (n - t + 59) / 60) });
+    let refused = refused(standing.as_ref());
     // A headline naming one problem takes its explanation and button; one
     // summing up several ("2 folders couldn't back up") leaves them the cards.
     let lead = bad.first().filter(|p| p.verdict == p.title);
-    let (kind, headline, sub) = if let Some(p) = bad.first() {
-        ("bad", p.verdict.clone(), lead.map(|p| p.meta.clone()).unwrap_or_default())
-    } else if let Some(r) = &live {
-        let place = if r.of > 1 { format!("Folder {} of {} · started {}", r.nth, r.of, ago(t, r.started)) } else { format!("Started {}", ago(t, r.started)) };
-        ("live", format!("Backing up {}", folder_name(&r.folder)), place)
-    } else if let Some(j) = running {
-        let v = if j.title == "Back up now" { "Backing up now".to_string() } else { format!("{}: running", j.title) };
-        ("live", v, format!(r#"Started {}. <a href="/job">See progress</a>"#, ago(t, j.started)))
-    } else if backups && cfg.folders.is_empty() {
-        ("none", "Choose what to back up".into(), "Add a folder and its first backup starts right away.".into())
-    } else if backups && !never.is_empty() {
-        let names: Vec<_> = never.iter().map(|f| folder_name(&f.path)).collect();
-        ("none", format!("First backup of {} on its way", names.join(", ")), next_text.as_deref().map(capital).unwrap_or_default())
-    } else if backups {
-        let v = match cfg.folders.as_slice() {
-            [one] => format!("{} backed up", folder_name(&one.path)),
-            all => format!("All {} folders backed up", all.len()),
-        };
-        let sub = [last_ok.map(|l| format!("Last backup {}", ago(t, l))), next_text.clone()].into_iter().flatten().collect::<Vec<_>>().join(" · ");
-        ("ok", v, sub)
-    } else if let Some(l) = &locs {
-        ("ok", format!("Donating {}", size_text(l.offered())), format!("Holding {} of other people's pieces", size_like(l.used(), l.offered())))
-    } else {
-        ("ok", "Sparepact is running".into(), String::new())
-    };
+    let (kind, headline, sub) = verdict(&vin, &bad);
     let mut acts = String::new();
     if backups && cfg.folders.is_empty() {
         acts.push_str(r#"<a class="button" href="/folders">Add folder</a>"#);
@@ -939,9 +982,17 @@ fn start_job(ctx: &Ctx, title: &str, restore: Option<RestoreJob>, fut: impl std:
 pub async fn backup_now(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<CsrfOnly>) -> Response {
     checked!(ctx, me, f.csrf);
     let Some(state) = load(&ctx) else { return see_other("/setup") };
+    if !start_backup_now(&ctx, state) {
+        ctx.flash(&me, "A task is already running.".into());
+    }
+    see_other("/job")
+}
+
+/// Starts "Back up now" as the app's task; false while another one runs.
+fn start_backup_now(ctx: &Ctx, state: State) -> bool {
     let folders = state.config.folders.clone();
     let job = ctx.clone();
-    let started = start_job(&ctx, "Back up now", None, async move {
+    start_job(ctx, "Back up now", None, async move {
         let mut ok = true;
         let mut lines = Vec::new();
         // Shown while the task runs; the results replace it.
@@ -970,11 +1021,67 @@ pub async fn backup_now(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<CsrfOn
             }
         }
         (ok, lines)
-    });
-    if !started {
-        ctx.flash(&me, "A task is already running.".into());
+    })
+}
+
+/// `GET /tray.json`, for the desktop app's tray (docs/research/tray-and-icon.md):
+/// Home's verdict as one plain line, built from this device's own state and
+/// the last check-in, never asking the coordinator (it's polled every few
+/// seconds). `kind`: ok, live, bad or none; `pct` while a backup sends;
+/// `backup_now`: whether the menu may offer it.
+pub async fn tray(AxState(ctx): AxState<Ctx>, headers: HeaderMap) -> Response {
+    if !super::app_bearer_ok(&ctx, &headers) {
+        return (StatusCode::FORBIDDEN, "").into_response();
     }
-    see_other("/job")
+    let body = match load(&ctx) {
+        None => serde_json::json!({ "kind": "none", "line": "Finish setting up Sparepact", "backup_now": false }),
+        Some(state) => {
+            let t = now();
+            let cfg = &state.config;
+            let backups = cfg.can_backup && cfg.left_at.is_none();
+            let standing = ctx.standing.lock().unwrap().clone();
+            let deleting = crate::standing::pending_deletion();
+            let statuses = autobackup::Statuses::load(&state);
+            let locs = cfg.can_donate.then(|| Locations::open(&state.donation_locations()));
+            let job = ctx.job.lock().unwrap().clone();
+            let running = job.as_ref().filter(|j| j.finished.is_none());
+            let live = autobackup::running().filter(|_| backups);
+            let v = VerdictIn { state: &state, standing: standing.as_ref(), deleting: deleting.as_ref(), statuses: &statuses, locs: locs.as_ref(), live: live.as_ref(), running, t };
+            let bad = problems(&v);
+            let (kind, headline, _) = verdict(&v, &bad);
+            let pct = live.as_ref().and_then(|r| live_now(r).pct);
+            let line = tray_line(kind, &headline, pct, cfg.folders.iter().filter_map(|f| v.folder(f).last_ok).max().filter(|_| backups && kind == "ok"), t);
+            // As Home offers it, and not while something already runs.
+            let offer = backups && !cfg.folders.is_empty() && !refused(standing.as_ref()) && running.is_none() && live.is_none();
+            serde_json::json!({ "kind": kind, "line": line, "pct": pct, "backup_now": offer })
+        }
+    };
+    ([(header::CONTENT_TYPE, "application/json"), (header::CACHE_CONTROL, "no-store")], body.to_string()).into_response()
+}
+
+/// The tray's one line: the headline, with the last backup's age when all
+/// is backed up, or how far a running backup has got. Plain text (a menu
+/// item), the no-break spaces kept.
+fn tray_line(kind: &str, headline: &str, pct: Option<u64>, last_ok: Option<i64>, t: i64) -> String {
+    match (kind, pct, last_ok) {
+        ("live", Some(p), _) => format!("{headline} · {p}%"),
+        ("ok", _, Some(l)) => format!("{headline} · {}", ago(t, l)),
+        _ => headline.to_string(),
+    }
+}
+
+/// `POST /tray/backup-now`: the tray menu's Back up now. 202 when it
+/// started, 409 while another task runs, 409 when there's nothing to start.
+pub async fn tray_backup_now(AxState(ctx): AxState<Ctx>, headers: HeaderMap) -> Response {
+    if !super::app_bearer_ok(&ctx, &headers) {
+        return (StatusCode::FORBIDDEN, "").into_response();
+    }
+    let Some(state) = load(&ctx) else { return (StatusCode::CONFLICT, "not set up").into_response() };
+    let cfg = &state.config;
+    if !cfg.can_backup || cfg.left_at.is_some() || cfg.folders.is_empty() || refused(ctx.standing.lock().unwrap().as_ref()) {
+        return (StatusCode::CONFLICT, "nothing to back up").into_response();
+    }
+    if start_backup_now(&ctx, state) { (StatusCode::ACCEPTED, "").into_response() } else { (StatusCode::CONFLICT, "a task is already running").into_response() }
 }
 
 pub async fn job(AxState(ctx): AxState<Ctx>, me: Me) -> Response {

@@ -3,6 +3,21 @@
 
 use sparepact_protocol::Standing;
 
+/// The account's pending changes from the service's last check-in (the
+/// check-in reply carries them). This process's memory only: the tray's
+/// status reads the pending deletion from here instead of asking the
+/// coordinator every few seconds. `None` before the first check-in.
+static LAST_PENDING: std::sync::Mutex<Option<Vec<sparepact_protocol::PendingChange>>> = std::sync::Mutex::new(None);
+
+pub fn remember_pending(list: &[sparepact_protocol::PendingChange]) {
+    *LAST_PENDING.lock().unwrap() = Some(list.to_vec());
+}
+
+/// The account's deletion, if the last check-in said one is pending.
+pub fn pending_deletion() -> Option<sparepact_protocol::PendingChange> {
+    LAST_PENDING.lock().unwrap().as_ref()?.iter().find(|p| p.kind == sparepact_protocol::change::DELETE_ACCOUNT).cloned()
+}
+
 pub(crate) fn days(secs: i64) -> String {
     let d = secs.max(0) as f64 / 86_400.0;
     if d >= 1.0 { format!("{d:.0} days") } else { format!("{:.0} hours", secs.max(0) as f64 / 3600.0) }
