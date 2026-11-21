@@ -58,6 +58,10 @@ const MAC: &[(&str, &[u8])] = icon_set!("mac/", "");
 /// (one round of five frames in 1.2 s, as tuned).
 const POLL: Duration = Duration::from_secs(5);
 const FRAME: Duration = Duration::from_millis(240);
+/// While backing up, the reduced-motion setting is asked again this often
+/// (a process on macOS and Linux), so switching it either way takes effect
+/// within that time.
+const MOTION_EVERY: Duration = Duration::from_secs(10);
 /// Linux asks the settings portal (a process) for light or dark this often.
 #[cfg(target_os = "linux")]
 const THEME_EVERY: Duration = Duration::from_secs(60);
@@ -210,21 +214,21 @@ fn ask(t: &Tray, sh: &Shared, state: &Path) {
 /// light's next frame (not when the system asks for reduced motion).
 fn animate(t: &Tray) {
     let (mut frame, mut on_icon) = (0usize, String::new());
-    let mut motion: Option<bool> = None;
+    let mut motion: Option<(bool, Instant)> = None;
     loop {
         let (kind, white) = {
             let s = t.shown.lock().unwrap();
             (s.status.kind, s.white)
         };
-        // Asked once per backing-up spell (a process on macOS and Linux).
+        // Asked when backing up starts, then every MOTION_EVERY while it runs.
         if kind == TrayKind::Busy {
-            if motion.is_none() {
-                motion = Some(crate::platform::motion_ok());
+            if motion.is_none_or(|(_, at)| at.elapsed() >= MOTION_EVERY) {
+                motion = Some((crate::platform::motion_ok(), Instant::now()));
             }
         } else {
             motion = None;
         }
-        let name = logic::tray_icon_name(kind, frame, motion.unwrap_or(false));
+        let name = logic::tray_icon_name(kind, frame, motion.is_some_and(|(ok, _)| ok));
         let key = format!("{name}/{white}");
         if key != on_icon {
             if let Some(i) = icon(&name, white) {
