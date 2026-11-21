@@ -1,6 +1,6 @@
 //! The app's decisions, apart from the window so they can be tested:
 //! what may open in the window, what a download is called and where it
-//! goes, and the addresses the app builds.
+//! goes, the addresses the app builds, and what the tray shows.
 
 use std::path::{Path, PathBuf};
 
@@ -142,6 +142,128 @@ pub fn state_arg(args: &[String]) -> Option<PathBuf> {
     args.iter().position(|a| a == "--state").and_then(|i| args.get(i + 1)).filter(|s| !s.is_empty()).map(PathBuf::from)
 }
 
+/// `--tray`: started at sign-in, the icon only, no window.
+pub fn tray_arg(args: &[String]) -> bool {
+    args.iter().any(|a| a == "--tray")
+}
+
+/// Whether a `--tray` start carries on: the user hasn't turned "Start at
+/// sign-in" off, and Sparepact is set up for this account (an account that
+/// doesn't use it gets nothing at sign-in).
+pub fn tray_start_goes_on(sign_in_off: bool, set_up: bool) -> bool {
+    !sign_in_off && set_up
+}
+
+/// What the tray shows (from the agent's `/tray.json`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrayStatus {
+    pub kind: TrayKind,
+    /// The menu's status line.
+    pub line: String,
+    /// The menu may offer Back up now.
+    pub backup_now: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayKind {
+    /// All is well, or nothing to report: the plain icon.
+    Normal,
+    /// Backing up: the running light.
+    Busy,
+    /// Something needs attention: the "!" badge.
+    Attention,
+}
+
+/// The longest status line a menu shows; longer ones end in "…".
+const LINE_MAX: usize = 60;
+
+impl TrayStatus {
+    /// The agent's answer. `None` when it isn't the expected JSON.
+    pub fn from_json(body: &[u8]) -> Option<TrayStatus> {
+        let v: serde_json::Value = serde_json::from_slice(body).ok()?;
+        let kind = match v.get("kind")?.as_str()? {
+            "live" => TrayKind::Busy,
+            "bad" => TrayKind::Attention,
+            _ => TrayKind::Normal,
+        };
+        let mut line: String = v.get("line")?.as_str()?.chars().filter(|c| !c.is_control()).collect();
+        if line.chars().count() > LINE_MAX {
+            line = line.chars().take(LINE_MAX - 1).collect::<String>().trim_end().to_string() + "…";
+        }
+        Some(TrayStatus { kind, line, backup_now: v.get("backup_now").and_then(|b| b.as_bool()).unwrap_or(false) })
+    }
+
+    /// The agent doesn't answer (stopped, restarting, updating).
+    pub fn not_running() -> TrayStatus {
+        TrayStatus { kind: TrayKind::Normal, line: "Sparepact isn't running".into(), backup_now: false }
+    }
+
+    /// An agent older than 0.2.46 (no `/tray.json`): no status to show.
+    pub fn old_agent() -> TrayStatus {
+        TrayStatus { kind: TrayKind::Normal, line: "Sparepact".into(), backup_now: false }
+    }
+
+    /// From an HTTP answer to `GET /tray.json`.
+    pub fn from_answer(answer: Option<(u16, Vec<u8>)>) -> TrayStatus {
+        match answer {
+            None => TrayStatus::not_running(),
+            Some((200, body)) => TrayStatus::from_json(&body).unwrap_or_else(TrayStatus::old_agent),
+            Some(_) => TrayStatus::old_agent(),
+        }
+    }
+}
+
+/// How many frames the running light has (one per device in the logo).
+pub const BUSY_FRAMES: usize = 5;
+
+/// The icon to show: its file name in `icons/tray/` (`normal`, `attn`,
+/// `busy-<frame>`). Without motion, backing up shows the plain icon (the
+/// status line still says so).
+pub fn tray_icon_name(kind: TrayKind, frame: usize, motion: bool) -> String {
+    match kind {
+        TrayKind::Attention => "attn".into(),
+        TrayKind::Busy if motion => format!("busy-{}", frame % BUSY_FRAMES),
+        _ => "normal".into(),
+    }
+}
+
+/// The status code and body of an HTTP/1.1 answer (`Connection: close`),
+/// chunked or not. `None` when it isn't one.
+pub fn parse_http(raw: &[u8]) -> Option<(u16, Vec<u8>)> {
+    let end = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head = std::str::from_utf8(&raw[..end]).ok()?;
+    let mut lines = head.split("\r\n");
+    let status: u16 = lines.next()?.strip_prefix("HTTP/1.")?.get(2..)?.split(' ').next()?.parse().ok()?;
+    let chunked = lines.any(|l| l.split_once(':').is_some_and(|(k, v)| k.trim().eq_ignore_ascii_case("transfer-encoding") && v.trim().eq_ignore_ascii_case("chunked")));
+    let mut body = &raw[end + 4..];
+    if !chunked {
+        return Some((status, body.to_vec()));
+    }
+    let mut out = Vec::new();
+    loop {
+        let nl = body.windows(2).position(|w| w == b"\r\n")?;
+        let size = usize::from_str_radix(std::str::from_utf8(&body[..nl]).ok()?.split(';').next()?.trim(), 16).ok()?;
+        body = &body[nl + 2..];
+        if size == 0 {
+            return Some((status, out));
+        }
+        out.extend_from_slice(body.get(..size)?);
+        body = body.get(size + 2..)?;
+    }
+}
+
+/// The XDG settings portal's `color-scheme` from `gdbus call ... ReadOne`
+/// ("(<<uint32 1>>,)"): `Some(true)` dark, `Some(false)` light, `None` no
+/// preference or not understood.
+pub fn portal_dark(out: &str) -> Option<bool> {
+    let n: u32 = out.rsplit("uint32").next()?.trim_start().split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()?;
+    match n {
+        1 => Some(true),
+        2 => Some(false),
+        _ => None,
+    }
+}
+
 /// An address for the log: without its query (the login secret) or fragment.
 pub fn bare(u: &Url) -> String {
     let mut c = u.clone();
@@ -156,6 +278,63 @@ mod tests {
 
     fn url(s: &str) -> Url {
         Url::parse(s).unwrap()
+    }
+
+    #[test]
+    fn the_tray_starts_at_sign_in_only_when_wanted_and_set_up() {
+        assert!(tray_arg(&["--tray".into()]) && !tray_arg(&["--state".into(), "x".into()]));
+        assert!(tray_start_goes_on(false, true));
+        assert!(!tray_start_goes_on(true, true), "Start at sign-in turned off");
+        assert!(!tray_start_goes_on(false, false), "an account that doesn't use Sparepact");
+    }
+
+    #[test]
+    fn the_tray_status_comes_from_the_agents_answer() {
+        let s = TrayStatus::from_answer(Some((200, br#"{"kind":"live","line":"Backing up Documents \u00b7 42%","pct":42,"backup_now":false}"#.to_vec())));
+        assert_eq!(s, TrayStatus { kind: TrayKind::Busy, line: "Backing up Documents · 42%".into(), backup_now: false });
+        let s = TrayStatus::from_answer(Some((200, br#"{"kind":"bad","line":"Pictures couldn't back up","backup_now":true}"#.to_vec())));
+        assert_eq!((s.kind, s.backup_now), (TrayKind::Attention, true));
+        assert_eq!(TrayStatus::from_answer(Some((200, br#"{"kind":"ok","line":"x"}"#.to_vec()))).kind, TrayKind::Normal);
+        assert_eq!(TrayStatus::from_answer(Some((200, br#"{"kind":"none","line":"x"}"#.to_vec()))).kind, TrayKind::Normal);
+        assert!(!TrayStatus::from_json(br#"{"kind":"ok","line":"x"}"#).unwrap().backup_now, "Back up now only when the agent offers it");
+        // An agent without /tray.json, a refusal, or something else: no status, no Back up now.
+        assert_eq!(TrayStatus::from_answer(Some((404, vec![]))), TrayStatus::old_agent());
+        assert_eq!(TrayStatus::from_answer(Some((403, vec![]))), TrayStatus::old_agent());
+        assert_eq!(TrayStatus::from_answer(Some((200, b"<html>".to_vec()))), TrayStatus::old_agent());
+        assert_eq!(TrayStatus::from_answer(None), TrayStatus::not_running());
+        // A menu never gets a huge or multi-line item.
+        let long = format!(r#"{{"kind":"bad","line":"{}\nx"}}"#, "a".repeat(200));
+        let s = TrayStatus::from_json(long.as_bytes()).unwrap();
+        assert!(s.line.chars().count() == LINE_MAX && s.line.ends_with('…') && !s.line.contains('\n'));
+        assert_eq!(TrayStatus::from_json(br#"{"kind":"ok","line":"a\nb\tc"}"#).unwrap().line, "abc", "no line breaks in a menu item");
+    }
+
+    #[test]
+    fn the_icon_follows_the_state_and_the_motion_setting() {
+        assert_eq!(tray_icon_name(TrayKind::Normal, 3, true), "normal");
+        assert_eq!(tray_icon_name(TrayKind::Attention, 3, true), "attn");
+        assert_eq!(tray_icon_name(TrayKind::Busy, 0, true), "busy-0");
+        assert_eq!(tray_icon_name(TrayKind::Busy, 7, true), "busy-2", "frames go round");
+        assert_eq!(tray_icon_name(TrayKind::Busy, 7, false), "normal", "reduced motion: no running light");
+    }
+
+    #[test]
+    fn http_answers_are_read_plain_or_chunked() {
+        assert_eq!(parse_http(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}"), Some((200, b"{}".to_vec())));
+        assert_eq!(parse_http(b"HTTP/1.1 404 Not Found\r\n\r\n"), Some((404, vec![])));
+        assert_eq!(parse_http(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n"), Some((200, b"abcde".to_vec())));
+        assert_eq!(parse_http(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nab"), None, "cut short");
+        assert_eq!(parse_http(b"garbage"), None);
+        assert_eq!(parse_http(b"SSH-2.0\r\n\r\n"), None);
+    }
+
+    #[test]
+    fn the_portal_colour_scheme_is_read() {
+        assert_eq!(portal_dark("(<<uint32 1>>,)\n"), Some(true));
+        assert_eq!(portal_dark("(<<uint32 2>>,)"), Some(false));
+        assert_eq!(portal_dark("(<<uint32 0>>,)"), None);
+        assert_eq!(portal_dark("Error: GDBus.Error:org.freedesktop.portal.Error.NotFound"), None);
+        assert_eq!(portal_dark(""), None);
     }
 
     const OWN_MAC_LINUX: &str = "tauri://localhost/index.html";
