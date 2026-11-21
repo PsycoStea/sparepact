@@ -239,6 +239,10 @@ enum Cmd {
         /// macOS: the state folder the LaunchAgent uses, if not the default.
         #[arg(long = "agent-state")]
         agent_state: Option<PathBuf>,
+        /// Labs: the key file to trust instead of the default override path
+        /// (it must still be root's alone).
+        #[arg(long)]
+        r#override: Option<PathBuf>,
     },
     /// Internal (account control P3): run as the user by `removed-helper`
     /// to delete what Sparepact keeps in their folders.
@@ -435,12 +439,14 @@ async fn real_main() -> Result<()> {
     // file, no limiter, no state folder of root's).
     #[cfg(unix)]
     match &cli.cmd {
-        Cmd::RemovedHelper { user, user_flag, agent_state } => {
+        Cmd::RemovedHelper { user, user_flag, agent_state, r#override } => {
             let user = user.as_deref().or(user_flag.as_deref()).context("which user?")?;
+            let default = if cfg!(target_os = "macos") { sparepact_agent::helper::MAC_OVERRIDE } else { sparepact_agent::helper::DEB_OVERRIDE };
+            let key = r#override.clone().unwrap_or_else(|| PathBuf::from(default));
             return if cfg!(target_os = "macos") {
-                sparepact_agent::helper::run_mac(user, agent_state.as_deref(), std::path::Path::new(sparepact_agent::helper::MAC_OVERRIDE))
+                sparepact_agent::helper::run_mac(user, agent_state.as_deref(), &key)
             } else {
-                sparepact_agent::helper::run_deb(user, std::path::Path::new(sparepact_agent::helper::DEB_OVERRIDE))
+                sparepact_agent::helper::run_deb(user, &key)
             };
         }
         Cmd::RemoveOwnFiles { kind, home, agent_state } => return sparepact_agent::helper::remove_own_files(kind, home, agent_state),

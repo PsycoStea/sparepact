@@ -114,7 +114,9 @@ helper_state_args=""
     <string>$(xml "$state")</string>
 "
 launchctl bootout "system/$helper_label" 2>/dev/null
-cat > "$helper_plist.new" <<HELPER || exit 1
+# Not fatal: without it a removed Mac shows the notice and how to remove
+# Sparepact instead (the rest of the install still matters).
+cat > "$helper_plist.new" <<HELPER
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -136,8 +138,12 @@ ${helper_state_args}  </array>
 </dict>
 </plist>
 HELPER
-chown root:wheel "$helper_plist.new" && chmod 644 "$helper_plist.new" && mv -f "$helper_plist.new" "$helper_plist" || exit 1
-launchctl bootstrap system "$helper_plist" || echo "Sparepact: the removal helper didn't start ($helper_plist)" >&2
+if chown root:wheel "$helper_plist.new" && chmod 644 "$helper_plist.new" && mv -f "$helper_plist.new" "$helper_plist"; then
+  launchctl bootstrap system "$helper_plist" || echo "Sparepact: the removal helper didn't start ($helper_plist)" >&2
+else
+  rm -f "$helper_plist.new"
+  echo "Sparepact: the removal helper wasn't installed ($helper_plist)" >&2
+fi
 
 # A page file left from an earlier run would make `app --wait` open a dead
 # address. (Everything in the user's folders is done as the user: nothing

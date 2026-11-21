@@ -254,14 +254,22 @@ pub fn run_mac(user: &str, state: Option<&Path>, override_key: &Path) -> Result<
     Ok(())
 }
 
-/// Other accounts on this Mac with Sparepact's LaunchAgent.
+/// Other accounts on this Mac that may use Sparepact (its LaunchAgent is
+/// there). In doubt (a folder that can't be read), an account counts as
+/// using it: the shared app is kept rather than taken from someone.
 pub fn other_mac_users(users: &Path, my_home: &Path) -> Vec<PathBuf> {
-    let Ok(rd) = std::fs::read_dir(users) else { return vec![] };
+    let Ok(rd) = std::fs::read_dir(users) else { return vec![users.to_path_buf()] };
     rd.flatten()
         .map(|e| e.path())
-        .filter(|h| h != my_home)
+        // Account folders only: not /Users/Shared, nor dot-files (.localized).
+        .filter(|h| h != my_home && std::fs::symlink_metadata(h).is_ok_and(|m| m.is_dir()))
+        .filter(|h| h.file_name().and_then(|n| n.to_str()).is_some_and(|n| n != "Shared" && !n.starts_with('.')))
         .filter(|h| {
-            std::fs::symlink_metadata(h.join("Library/LaunchAgents").join(format!("{}.plist", crate::uninstall::LABEL))).is_ok()
+            match std::fs::symlink_metadata(h.join("Library/LaunchAgents").join(format!("{}.plist", crate::uninstall::LABEL))) {
+                Ok(_) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(_) => true,
+            }
         })
         .collect()
 }
@@ -374,6 +382,20 @@ mod tests {
         std::fs::write(bob.join("Library/LaunchAgents/org.sparepact.agent.plist"), b"").unwrap();
         assert_eq!(other_mac_users(d.path(), &ann), [bob.clone()]);
         assert!(other_mac_users(d.path(), &bob).is_empty());
+        // Not accounts: a dot-file and Shared.
+        std::fs::write(d.path().join(".localized"), b"").unwrap();
+        std::fs::create_dir_all(d.path().join("Shared/Library")).unwrap();
+        assert!(other_mac_users(d.path(), &bob).is_empty(), "only real account folders count");
+        // In doubt, the app stays: /Users unreadable counts as someone else.
+        assert_eq!(other_mac_users(&d.path().join("missing"), &ann).len(), 1);
+        if me() != 0 {
+            // A home whose Library can't be read: counted as using it.
+            let carol = d.path().join("carol");
+            std::fs::create_dir_all(carol.join("Library")).unwrap();
+            std::fs::set_permissions(carol.join("Library"), std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
+            assert!(other_mac_users(d.path(), &bob).contains(&carol));
+            std::fs::set_permissions(carol.join("Library"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        }
     }
 
     #[test]
