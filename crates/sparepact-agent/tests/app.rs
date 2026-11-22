@@ -817,13 +817,26 @@ async fn setup_resumes_at_its_step() {
     assert!(st.config.folders.iter().any(|f| f.path.display().to_string() == o));
     assert!(!st.config.folders.iter().any(|f| f.path.display().to_string() == i), "{:?}", st.config.folders);
     assert!(!r_body(&app, &cookie, "/setup/donate").await.contains("Not added"));
-    // Donate: the slider and the number, then out of setup.
+    // Donate: the slider and the number, and where, then out of setup.
     let page = r_body(&app, &cookie, "/setup/donate").await;
     assert!(page.contains(r#"type="range""#) && page.contains("Start backing up"), "{page}");
-    let r = req(&app, "POST", "/setup/donate", HOST, Some(&cookie), &[("csrf", &csrf), ("gb", "0.002")]).await;
+    // Where: the default folder at first, with Browse coming back here.
+    let default = dir.join("pieces").display().to_string();
+    assert!(page.contains(&format!(r#"name="path" value="{default}""#)) && page.contains(r#"href="/browse?then=%2Fsetup%2Fdonate&amp;path="#), "{page}");
+    // A folder picked with Browse (on another drive) is shown instead.
+    let big = tmp.path().join("BigDisk");
+    std::fs::create_dir_all(&big).unwrap();
+    let place = big.join("Sparepact space");
+    let page = r_body(&app, &cookie, &format!("/setup/donate?pick={}", urlencode(&place.display().to_string()))).await;
+    assert!(page.contains(&format!(r#"name="path" value="{}""#, place.display())), "{page}");
+    // Saved there: the one place, holding all the space; the empty default
+    // folder isn't a place any more (nothing to move off it later).
+    let r = req(&app, "POST", "/setup/donate", HOST, Some(&cookie), &[("csrf", &csrf), ("gb", "0.002"), ("path", &place.display().to_string())]).await;
     assert_eq!(r.location.as_deref(), Some("/"));
     assert_eq!(setup::pending_step(&dir), None);
-    assert_eq!(State::load(&dir).unwrap().config.offered_bytes, 2_000_000);
+    let cfg = State::load(&dir).unwrap().config;
+    assert_eq!(cfg.offered_bytes, 2_000_000);
+    assert_eq!(cfg.locations.iter().map(|l| (l.path.clone(), l.bytes)).collect::<Vec<_>>(), vec![(place.clone(), 2_000_000)], "{:?}", cfg.locations);
     assert_eq!(req(&app, "GET", "/", HOST, Some(&cookie), &[]).await.status, StatusCode::OK);
 }
 

@@ -29,6 +29,38 @@ fn gb(b: u64) -> f64 {
     b as f64 / 1e9
 }
 
+/// Where a chosen folder's pieces go: the folder itself, or a `Sparepact`
+/// folder in it when it's a whole drive (`D:\`, `/`), so the drive's top
+/// stays tidy.
+pub fn place_dir(chosen: &Path) -> PathBuf {
+    if chosen.parent().is_none() { chosen.join("Sparepact") } else { chosen.to_path_buf() }
+}
+
+/// Setup's donate step: donate `gb` in `path`, the one place for now. The
+/// default folder (or a place already set) keeps its pieces and changes
+/// size; another folder becomes the place. Either way, places that hold
+/// nothing (the default, on a device just set up) stop being used, so
+/// nothing has to move later. 0 GB keeps the places as they are, donating
+/// nothing.
+pub fn place(state: &mut State, path: PathBuf, gb: f64) -> Result<String> {
+    let before = state.donation_locations();
+    if gb.is_nan() || gb <= 0.0 {
+        let first = before.first().map(|c| c.path.clone()).unwrap_or_else(|| state.pieces_dir());
+        return change(state, LocationChange::Set { path: first, gb: 0.0 });
+    }
+    let msg = if before.iter().any(|c| same_path(&c.path, &path)) {
+        change(state, LocationChange::Set { path: path.clone(), gb })?
+    } else {
+        change(state, LocationChange::Add { path: path.clone(), gb })?
+    };
+    for c in before.iter().filter(|c| !same_path(&c.path, &path)) {
+        if Locations::open(std::slice::from_ref(c)).used() == 0 {
+            change(state, LocationChange::Remove { path: c.path.clone() })?;
+        }
+    }
+    Ok(msg)
+}
+
 /// Applies a change to the config (saved) and returns what happened, in
 /// plain words.
 pub fn change(state: &mut State, change: LocationChange) -> Result<String> {

@@ -1395,13 +1395,46 @@ pub struct BrowseQuery {
     then: String,
 }
 
+/// The browse page's list of drives (Windows: above a drive's top, where
+/// `Path::parent` ends).
+const DRIVES: &str = "::drives";
+
+/// Where "Up one level" goes from a folder whose parent is `parent`: there,
+/// or from a drive's top on Windows to the list of drives (which has no
+/// "up"); nowhere above `/`.
+fn browse_up(parent: Option<&Path>, windows: bool) -> Option<String> {
+    match parent {
+        Some(p) => Some(p.display().to_string()),
+        None if windows => Some(DRIVES.to_string()),
+        None => None,
+    }
+}
+
+/// The drives this PC has, as `C:\` and so on, for the drives list.
+fn drive_roots(is_dir: impl Fn(&Path) -> bool) -> Vec<String> {
+    (b'A'..=b'Z').map(|l| format!("{}:\\", l as char)).filter(|r| is_dir(Path::new(r))).collect()
+}
+
 /// Lists folders so one can be chosen (the browser can't tell a page the
 /// paths its own file picker sees).
 pub async fn browse(AxState(ctx): AxState<Ctx>, me: Me, Query(q): Query<BrowseQuery>) -> Response {
     // The return address must be one of ours.
     let then = if q.then.starts_with('/') && !q.then.starts_with("//") { q.then.clone() } else { "/".to_string() };
-    let start = if q.path.is_empty() { dirs::home_dir().unwrap_or_else(|| PathBuf::from("/")) } else { PathBuf::from(&q.path) };
     let sep = if then.contains('?') { '&' } else { '?' };
+    let folder_icon = super::svg(r#"<path d="M3 6.5h6l2 2h10V19H3z"/>"#);
+    if q.path == DRIVES && cfg!(windows) {
+        let mut h = head("Choose a drive", &link_button(&esc(&then), "Cancel"));
+        h.push_str(r#"<p class="where">This PC</p><div class="group">"#);
+        for r in drive_roots(Path::is_dir) {
+            write!(h, r#"<a class="item pick" href="/browse?path={}&then={}">{folder_icon}<span>{}</span></a>"#, urlenc(&r), urlenc(&then), esc(&r)).unwrap();
+        }
+        h.push_str("</div>");
+        return match load(&ctx) {
+            Some(state) => page(&me, &state, "Choose a drive", "", &h),
+            None => html(shell_bare("Choose a drive", &h)),
+        };
+    }
+    let start = if q.path.is_empty() { dirs::home_dir().unwrap_or_else(|| PathBuf::from("/")) } else { PathBuf::from(&q.path) };
     let mut h = head(
         "Choose a folder",
         &format!(
@@ -1412,9 +1445,9 @@ pub async fn browse(AxState(ctx): AxState<Ctx>, me: Me, Query(q): Query<BrowseQu
         ),
     );
     write!(h, r#"<p class="where">{}</p><div class="group">"#, esc(&start.display().to_string())).unwrap();
-    let folder_icon = super::svg(r#"<path d="M3 6.5h6l2 2h10V19H3z"/>"#);
-    if let Some(parent) = start.parent() {
-        write!(h, r#"<a class="item pick" href="/browse?path={}&then={}">{}<span>Up one level</span></a>"#, urlenc(&parent.display().to_string()), urlenc(&then), super::svg(r#"<path d="M12 19V5m-6 6 6-6 6 6"/>"#)).unwrap();
+    if let Some(up) = browse_up(start.parent(), cfg!(windows)) {
+        let label = if up == DRIVES { "Other drives" } else { "Up one level" };
+        write!(h, r#"<a class="item pick" href="/browse?path={}&then={}">{}<span>{label}</span></a>"#, urlenc(&up), urlenc(&then), super::svg(r#"<path d="M12 19V5m-6 6 6-6 6 6"/>"#)).unwrap();
     }
     match std::fs::read_dir(&start) {
         Ok(rd) => {
@@ -4172,7 +4205,7 @@ fn donate_plan(free: u64, cover: u64, give: f64, donate_only: bool) -> DonatePla
     DonatePlan { max, need, start }
 }
 
-pub async fn setup_donate(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
+pub async fn setup_donate(AxState(ctx): AxState<Ctx>, me: Me, Query(q): Query<PickQuery>) -> Response {
     let (flow, state) = match at_step(&ctx, Step::Donate) {
         Ok(x) => x,
         Err(to) => return see_other(&to),
@@ -4203,11 +4236,18 @@ pub async fn setup_donate(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
         _ => (folders, "your folders", counts.iter().any(|c| c.cut || !c.done)),
     };
     let give = give_per_gb(&ratio);
+    // Where: a folder picked with Browse (or typed), else the place set
+    // (the default folder in the state folder). The numbers are that drive's.
+    let place = if q.pick.trim().is_empty() {
+        state.donation_locations().first().map_or_else(|| state.pieces_dir(), |c| c.path.clone())
+    } else {
+        donate::place_dir(Path::new(q.pick.trim()))
+    };
     // SPAREPACT_LAB_FREE_GB: previews the step as if the disk had that much free.
     let free = std::env::var("SPAREPACT_LAB_FREE_GB")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
-        .map_or_else(|| fs4::available_space(&ctx.dir).unwrap_or(0), |g| g * 1_000_000_000);
+        .map_or_else(|| free_space_at(&place), |g| g * 1_000_000_000);
     let plan = donate_plan(free, cover, give, !state.config.can_backup);
     let keep_gb = (free / 1_000_000_000).saturating_sub(plan.max);
     let c = csrf_input(&me);
@@ -4241,13 +4281,17 @@ pub async fn setup_donate(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
         r#"{flash}<h1>Donate space in return</h1>
 <p class="lead">At your level you back up 1&nbsp;GB for every {per}&nbsp;GB you donate. Donated space holds other people's encrypted pieces; nobody here can read them.</p>
 <form class="formcard" method="post" action="/setup/donate">{c}{numbers}{short}
+<div class="field" style="margin-top:var(--s4)"><label for="where">Where</label><input class="wide" id="where" type="text" name="path" value="{place_txt}" aria-label="Folder for the donated space" data-where><a href="/browse?then=%2Fsetup%2Fdonate&amp;path={browse_at}">Browse…</a></div>
+<p class="hint">Pick a drive with room to spare. A whole drive gets a Sparepact folder on it.</p>
 <div data-donate data-max="{max}" data-free="{free_gb}" data-folders="{cover}" data-what="{what}" data-give="{give}">
-<div class="field" style="margin-top:var(--s4)"><label>Donate <input class="short" type="number" name="gb" min="0" max="{max}" step="1" value="{start}" data-gb> GB</label> <span class="hint">on this computer's disk, {free_txt} free</span></div>
+<div class="field" style="margin-top:var(--s4)"><label>Donate <input class="short" type="number" name="gb" min="0" max="{max}" step="1" value="{start}" data-gb> GB</label> <span class="hint">on that drive, {free_txt} free</span></div>
 <input class="range" type="range" min="0" max="{max}" step="1" value="{start}" aria-label="Donate, in GB" data-gb>
 <div class="ends"><span>0&nbsp;GB</span><span>{max_txt}, keeping {keep_txt} free for you</span></div>
 <p class="covers" data-covers></p></div>
-<p class="hint" style="margin-top:var(--s4)">Donating sets the space aside on the disk. You can change it, or add another drive, on Donating.</p>
+<p class="hint" style="margin-top:var(--s4)">Donating sets the space aside on the drive. You can change it, or add another drive, on Donating.</p>
 <div class="formacts"><button>{last}</button></div></form>{DONATE_JS}"#,
+        place_txt = esc(&place.display().to_string()),
+        browse_at = urlenc(&place.ancestors().find(|a| a.is_dir()).unwrap_or(&place).display().to_string()),
         max = plan.max,
         start = plan.start,
         free_gb = free / 1_000_000_000,
@@ -4256,6 +4300,12 @@ pub async fn setup_donate(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
         keep_txt = gbt(keep_gb),
     );
     setup_page("Donate space", &rail_at(flow, &state, Step::Donate), &inner)
+}
+
+/// Free space on the drive that holds `path` (or would: the nearest folder
+/// above it that exists).
+fn free_space_at(path: &Path) -> u64 {
+    path.ancestors().find(|a| a.is_dir()).and_then(|a| fs4::available_space(a).ok()).unwrap_or(0)
 }
 
 /// Keeps the slider and the number together, and says what the amount
@@ -4277,6 +4327,9 @@ const DONATE_JS: &str = r#"<script>
   box.addEventListener('input', e => { if (e.target.matches('[data-gb]')) update(e.target.value); });
   box.addEventListener('change', e => { if (e.target.type === 'number') { update(e.target.value); e.target.value = Math.max(0, Math.min(max, Math.round(+e.target.value || 0))); } });
   update(box.querySelector('.range').value);
+  // A folder typed in: the step again with that drive's numbers.
+  const where = document.querySelector('[data-where]');
+  if (where) where.addEventListener('change', () => { location.href = '/setup/donate?pick=' + encodeURIComponent(where.value.trim()); });
 })();
 </script>"#;
 
@@ -4285,6 +4338,9 @@ pub struct DonateForm {
     csrf: String,
     #[serde(default)]
     gb: String,
+    /// The folder for the space (older pages send none: the default).
+    #[serde(default)]
+    path: String,
 }
 
 pub async fn setup_donate_save(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<DonateForm>) -> Response {
@@ -4298,8 +4354,8 @@ pub async fn setup_donate_save(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form
         ctx.flash(&me, "Give the space to donate in GB (0 for none for now).".into());
         return see_other("/setup/donate");
     }
-    let path = state.pieces_dir();
-    if let Err(e) = ctx.ctl.apply(Box::new(move |st| donate::change(st, LocationChange::Set { path, gb }))).await {
+    let path = if f.path.trim().is_empty() { state.pieces_dir() } else { donate::place_dir(Path::new(f.path.trim())) };
+    if let Err(e) = ctx.ctl.apply(Box::new(move |st| donate::place(st, path, gb))).await {
         ctx.flash(&me, format!("Not saved: {}", esc(&crate::coord::plain(&e))));
         return see_other("/setup/donate");
     }
@@ -4309,6 +4365,21 @@ pub async fn setup_donate_save(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Browse goes up to the folder above, from a Windows drive's top to the
+    /// list of drives, and no higher; the list has the drives that exist.
+    #[test]
+    fn browse_goes_up_to_the_drives() {
+        assert_eq!(browse_up(Some(Path::new("/home")), false).as_deref(), Some("/home"));
+        assert_eq!(browse_up(Some(Path::new("/home")), true).as_deref(), Some("/home"));
+        assert_eq!(browse_up(None, false), None);
+        assert_eq!(browse_up(None, true).as_deref(), Some(DRIVES));
+        let have = ["C:\\", "D:\\", "Z:\\"];
+        assert_eq!(drive_roots(|p| have.contains(&p.to_str().unwrap())), have);
+        // A whole drive gets a Sparepact folder; a folder is used as it is.
+        assert_eq!(donate::place_dir(Path::new("/")), Path::new("/Sparepact"));
+        assert_eq!(donate::place_dir(Path::new("/mnt/big")), Path::new("/mnt/big"));
+    }
 
     /// The donate step's numbers: a tenth of the free space (at least
     /// 10 GB) stays free; the start covers the folders when it fits.
