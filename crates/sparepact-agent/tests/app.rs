@@ -65,8 +65,21 @@ fn app(dir: &Path) -> (Router, String, tokio::sync::mpsc::Receiver<SvcRequest>) 
 
 async fn login(app: &Router, secret: &str) -> String {
     let r = req(app, "GET", &format!("/login?t={secret}"), HOST, None, &[]).await;
-    assert_eq!(r.status, StatusCode::SEE_OTHER);
+    assert_eq!(r.status, StatusCode::OK);
     r.cookie.unwrap().split(';').next().unwrap().to_string()
+}
+
+/// Where a login page sends the window: its refresh's address (unescaped),
+/// as long as it is a 200 with no redirect of its own (macOS WebKit drops
+/// the Strict session cookie on a redirect: see `login`).
+fn login_goes_to(r: &Resp) -> Option<String> {
+    if r.status != StatusCode::OK || r.location.is_some() {
+        return None;
+    }
+    let i = r.body.find(r#"<meta http-equiv="refresh" content="0;url="#)? + r#"<meta http-equiv="refresh" content="0;url="#.len();
+    let to = &r.body[i..i + r.body[i..].find('"')?];
+    let link = format!(r#"<a href="{to}">"#);
+    r.body.contains(&link).then(|| to.replace("&amp;", "&").replace("&quot;", "\"").replace("&#39;", "'").replace("&lt;", "<").replace("&gt;", ">"))
 }
 
 /// A set-up device whose coordinator can't be reached.
@@ -102,12 +115,12 @@ async fn login_goes_back_to_the_page_the_desktop_app_was_on() {
     ];
     for (next, to) in cases {
         let r = req(&app, "GET", &format!("/login?t={secret}&next={}", urlencode(next)), HOST, None, &[]).await;
-        assert_eq!(r.status, StatusCode::SEE_OTHER, "{next:?}");
-        assert_eq!(r.location.as_deref(), Some(to), "{next:?}");
-        assert!(r.cookie.is_some_and(|c| c.starts_with("sp_app_7999=")), "{next:?}");
+        assert_eq!(login_goes_to(&r).as_deref(), Some(to), "{next:?}");
+        assert!(r.cookie.as_deref().is_some_and(|c| c.starts_with("sp_app_7999=") && c.contains("SameSite=Strict") && c.contains("HttpOnly")), "{next:?}");
+        assert_eq!(r.body.matches("evil").count(), 0, "{next:?}");
     }
     // Without `next`, as `sparepact-agent app` opens it: Home.
-    assert_eq!(req(&app, "GET", &format!("/login?t={secret}"), HOST, None, &[]).await.location.as_deref(), Some("/"));
+    assert_eq!(login_goes_to(&req(&app, "GET", &format!("/login?t={secret}"), HOST, None, &[]).await).as_deref(), Some("/"));
     // A wrong secret goes nowhere, `next` or not.
     let r = req(&app, "GET", "/login?t=nope&next=%2Fdevices", HOST, None, &[]).await;
     assert_eq!((r.status, r.location, r.cookie), (StatusCode::FORBIDDEN, None, None));

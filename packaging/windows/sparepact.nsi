@@ -194,6 +194,10 @@ Section "Sparepact"
   WriteRegStr HKLM "${ARP}" "QuietUninstallString" '"$INSTDIR\uninstall.exe" /S'
   WriteRegDWORD HKLM "${ARP}" "NoModify" 1
   WriteRegDWORD HKLM "${ARP}" "NoRepair" 1
+  ; An upgrade keeps the app's path, so Explorer keeps showing its cached
+  ; old icon (taskbar, Start menu) until told icons changed
+  ; (SHCNE_ASSOCCHANGED, SHCNF_IDLIST).
+  System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
 
   DetailPrint "Starting Sparepact (up to 2 minutes)..."
   nsExec::ExecToLog '"$INSTDIR\sparepact-service.exe" wait-page --secs 120'

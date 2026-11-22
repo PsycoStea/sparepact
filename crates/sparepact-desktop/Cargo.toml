@@ -26,6 +26,10 @@ dirs = "6"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 plist = "1"
+# The tray reads the menu bar's light or dark from its status item (the
+# versions Tauri's tray-icon uses).
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSAppearance", "NSButton", "NSControl", "NSResponder", "NSStatusBarButton", "NSStatusItem", "NSView"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSString"] }
 
 # The tray: Linux checks the indicator library loads before Tauri's tray
 # (which panics without it) is made; Windows reads the taskbar's light or

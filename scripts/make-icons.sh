@@ -8,8 +8,9 @@
 # Writes into crates/sparepact-desktop/icons/:
 #   icon.png (256), icon.ico, icon.icns, sparepact.svg
 #   hicolor/<n>x<n>.png              the deb's icon theme sizes
-#   tray/<state>.png, tray/<state>-white.png   32 px (Windows, Linux)
-#   tray/mac/<state>.png             36 px template (18 pt @2x, macOS)
+#   tray/<state>.png, tray/<state>-white.png   32 px (Windows, Linux): black
+#                                    or white devices for light or dark bars
+#   tray/mac/<state>[-white].png     36 px (18 pt @2x, macOS menu bar)
 #   (<state>: normal, attn, busy-0 .. busy-4)
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
@@ -46,6 +47,6 @@ done
 for f in "$work"/svg/tray-*.svg; do
   name=$(basename "$f" .svg); name=${name#tray-}
   render "$f" 32 "$icons/tray/$name.png"
-  case $name in *-white) ;; *) render "$f" 36 "$icons/tray/mac/$name.png" ;; esac
+  render "$f" 36 "$icons/tray/mac/$name.png"
 done
 echo "icons written to $icons"

@@ -380,6 +380,12 @@ pub fn next_page(next: &str) -> &str {
 
 /// `GET /login?t=SECRET[&next=/page]`: swaps the secret for a session
 /// cookie, then goes to `next` (`next_page`) or Home.
+///
+/// It goes there with a page of its own (a refresh), not a redirect: the
+/// desktop app's window on macOS 27 (WebKit) keeps a SameSite=Strict cookie
+/// set by a redirect but leaves it off that redirect's next request, so
+/// every login landed on "this page only opens that way". A navigation the
+/// page starts itself is same-site and carries it (tested on a Mac).
 async fn login(State(ctx): State<Ctx>, headers: HeaderMap, Query(q): Query<LoginQuery>) -> Response {
     if !host_ok(&headers, ctx.port) {
         return (StatusCode::FORBIDDEN, "wrong host").into_response();
@@ -389,7 +395,12 @@ async fn login(State(ctx): State<Ctx>, headers: HeaderMap, Query(q): Query<Login
     }
     let token = hex::encode(random_bytes::<32>());
     ctx.sessions.lock().unwrap().insert(token.clone(), Session { csrf: hex::encode(random_bytes::<16>()), flash: None });
-    let mut r = (StatusCode::SEE_OTHER, [(header::LOCATION, next_page(&q.next).to_string())]).into_response();
+    let to = esc(next_page(&q.next));
+    let mut r = html(format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"color-scheme\" content=\"light dark\">\
+         <meta http-equiv=\"refresh\" content=\"0;url={to}\"><title>Sparepact</title></head>\
+         <body><p><a href=\"{to}\">Open Sparepact</a></p></body></html>"
+    ));
     let cookie = format!("{}={token}; Path=/; HttpOnly; SameSite=Strict", cookie_name(ctx.port));
     r.headers_mut().insert(header::SET_COOKIE, cookie.parse().unwrap());
     r

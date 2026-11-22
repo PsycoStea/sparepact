@@ -32,8 +32,9 @@ use crate::{
     logic::{self, TrayKind, TrayStatus},
 };
 
-/// The icon files, by state: black (light bars), white (dark bars), and
-/// the macOS template images (18 pt @2x). scripts/make-icons.sh makes them.
+/// The icon files, by state, in colour (orange links and centre) with the
+/// devices black (light bars) or white (dark bars); macOS has its own size
+/// (18 pt @2x). scripts/make-icons.sh makes them.
 macro_rules! icon_set {
     ($dir:literal, $sfx:literal) => {
         &[
@@ -52,7 +53,9 @@ const BLACK: &[(&str, &[u8])] = icon_set!("", "");
 #[cfg(not(target_os = "macos"))]
 const WHITE: &[(&str, &[u8])] = icon_set!("", "-white");
 #[cfg(target_os = "macos")]
-const MAC: &[(&str, &[u8])] = icon_set!("mac/", "");
+const BLACK: &[(&str, &[u8])] = icon_set!("mac/", "");
+#[cfg(target_os = "macos")]
+const WHITE: &[(&str, &[u8])] = icon_set!("mac/", "-white");
 
 /// How often the status is asked for, and how fast the running light runs
 /// (one round of five frames in 1.2 s, as tuned).
@@ -67,12 +70,6 @@ const MOTION_EVERY: Duration = Duration::from_secs(10);
 const THEME_EVERY: Duration = Duration::from_secs(60);
 
 fn icon(name: &str, white: bool) -> Option<Image<'static>> {
-    #[cfg(target_os = "macos")]
-    let set = {
-        let _ = white;
-        MAC
-    };
-    #[cfg(not(target_os = "macos"))]
     let set = if white { WHITE } else { BLACK };
     let bytes = set.iter().find(|(n, _)| *n == name)?.1;
     Image::from_bytes(bytes).ok()
@@ -117,10 +114,10 @@ pub fn start(app: &AppHandle, sh: Arc<Shared>, state: PathBuf) -> tauri::Result<
     if let Some(i) = icon("normal", white) {
         b = b.icon(i);
     }
-    // macOS: a template image (the menu bar recolours it). Windows: a left
+    // In colour everywhere, so never a macOS template image. Windows: a left
     // click opens the window, the right one the menu, as Windows apps do.
     // Linux (AppIndicator): any click opens the menu.
-    b = b.icon_as_template(cfg!(target_os = "macos")).show_menu_on_left_click(!cfg!(windows));
+    b = b.icon_as_template(false).show_menu_on_left_click(!cfg!(windows));
     let (st, log) = (state.clone(), sh.clone());
     let sign = sign_in.clone();
     b = b.on_menu_event(move |app, ev| match ev.id().as_ref() {
@@ -196,10 +193,15 @@ fn ask(t: &Tray, sh: &Shared, state: &Path) {
         } else {
             t.shown.lock().unwrap().white
         };
+        // The menu bar's own appearance (it follows the wallpaper, not only
+        // dark mode); kept when it can't be read.
         #[cfg(target_os = "macos")]
-        let white = false;
+        let white = menu_bar_dark(&t.icon).unwrap_or_else(|| t.shown.lock().unwrap().white);
         {
             let mut s = t.shown.lock().unwrap();
+            if s.white != white {
+                sh.log.line(format!("tray: the bar is {} now", if white { "dark" } else { "light" }));
+            }
             s.status = status;
             s.white = white;
         }
@@ -233,7 +235,7 @@ fn animate(t: &Tray) {
         if key != on_icon {
             if let Some(i) = icon(&name, white) {
                 #[cfg(target_os = "macos")]
-                let _ = t.icon.set_icon_with_as_template(Some(i), true);
+                let _ = t.icon.set_icon_with_as_template(Some(i), false);
                 #[cfg(not(target_os = "macos"))]
                 let _ = t.icon.set_icon(Some(i));
             }
@@ -242,6 +244,25 @@ fn animate(t: &Tray) {
         frame = if kind == TrayKind::Busy { frame.wrapping_add(1) } else { 0 };
         std::thread::sleep(FRAME);
     }
+}
+
+/// macOS: whether the menu bar behind the icon is dark, from the status
+/// item's own appearance (the menu bar's, which follows the wallpaper as
+/// well as dark mode). `None` when it can't be read.
+#[cfg(target_os = "macos")]
+fn menu_bar_dark(icon: &TrayIcon) -> Option<bool> {
+    icon.with_inner_tray_icon(|t| {
+        use objc2_app_kit::{NSAppearanceNameAqua, NSAppearanceNameDarkAqua};
+        use objc2_foundation::{MainThreadMarker, NSArray};
+        let mtm = MainThreadMarker::new()?;
+        let button = t.ns_status_item()?.button(mtm)?;
+        // SAFETY: AppKit's appearance name constants, read on the main thread.
+        let (light, dark) = unsafe { (NSAppearanceNameAqua, NSAppearanceNameDarkAqua) };
+        let best = button.effectiveAppearance().bestMatchFromAppearancesWithNames(&NSArray::from_slice(&[light, dark]))?;
+        Some(&*best == dark)
+    })
+    .ok()
+    .flatten()
 }
 
 /// One HTTP/1.1 request to the agent's page on this computer, with the

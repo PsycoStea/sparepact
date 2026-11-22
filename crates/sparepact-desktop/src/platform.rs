@@ -50,7 +50,8 @@ fn run(cmd: &str, args: &[&str]) -> Option<String> {
 /// taskbar's own setting (absent on old systems: dark, as theirs was).
 /// Linux: the desktop's colour scheme from the settings portal; without
 /// one, dark (Xfce's and KDE's default panels are; a guess elsewhere).
-/// macOS: never asked (template images recolour themselves).
+/// macOS: dark mode, the first guess only; once the icon is up the tray
+/// reads the menu bar's own appearance (`tray::menu_bar_dark`).
 #[cfg(windows)]
 pub fn bar_is_dark() -> bool {
     use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
@@ -74,7 +75,7 @@ pub fn bar_is_dark() -> bool {
 
 #[cfg(target_os = "macos")]
 pub fn bar_is_dark() -> bool {
-    false
+    run("defaults", &["read", "-g", "AppleInterfaceStyle"]).is_some_and(|o| o.trim() == "Dark")
 }
 
 /// The system doesn't ask for reduced motion, so the running light may run.

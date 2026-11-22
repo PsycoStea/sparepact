@@ -11,16 +11,21 @@ settings; the drawing code is the tuning page's, in Python.
 
 Writes:
     app.svg                 the app icon, 64-unit grid (tile included)
-    tray-normal.svg         tray, normal (black on transparent)
-    tray-attn.svg           tray, needs attention ("!" badge)
+    tray-normal.svg         tray, normal: orange links and centre, black devices
+    tray-attn.svg           tray, needs attention (red "!" badge)
     tray-busy-0..N-1.svg    tray, backing up: one device dimmed per frame
-    tray-*-white.svg        the same in white (dark taskbars and panels)
+    tray-*-white.svg        the same with white devices (dark bars)
+
+The tray is in colour (option B "Colour mark", picked 2026-11-22 over the
+one-colour template: design/icon/colour-tray.py shows the options): only
+the devices follow the bar, so every OS, the macOS menu bar included, gets
+a black and a white set.
 """
 import os
 import sys
 
 # Tuned values (tray units; the app icon draws them 1.5x).
-ACC, INK = "#ff9b3d", "#15171c"
+ACC, INK, ALERT = "#ff9b3d", "#15171c", "#e5484d"
 TILE_RADIUS = 8          # on the 64 grid
 SPREAD = 1.1
 LINE, NODE, HUB_R = 2.0, 3.5, 4.2
@@ -72,15 +77,17 @@ def app():
 
 
 def tray(dim=None, attn=False, c="#000"):
-    body = network(1.0, 0, 32, 16, c, c, c, dim)
+    """`c`: the devices' colour, the bar's ink (black on light bars, white
+    on dark ones); the links and your device stay orange."""
+    body = network(1.0, 0, 32, 16, ACC, c, ACC, dim)
     if not attn:
         return svg(32, body)
-    # The "!" badge: space cut out of the network around a solid disc, the
-    # "!" cut out of the disc (one colour, as macOS template images need).
+    # The "!" badge: space cut out of the network around a red disc with a
+    # white "!" (red and white read on light and dark bars alike).
     return svg(32, (
-        '<defs><mask id="a"><rect width="32" height="32" fill="#fff"/><circle cx="25.5" cy="25" r="8.6" fill="#000"/></mask>'
-        '<mask id="b"><rect width="32" height="32" fill="#fff"/><path d="M25.5 21.4v4M25.5 28.4v.1" stroke="#000" stroke-width="2.3" stroke-linecap="round"/></mask></defs>'
-        f'<g mask="url(#a)">{body}</g><circle cx="25.5" cy="25" r="6.6" fill="{c}" mask="url(#b)"/>'
+        '<defs><mask id="a"><rect width="32" height="32" fill="#fff"/><circle cx="25.5" cy="25" r="8.6" fill="#000"/></mask></defs>'
+        f'<g mask="url(#a)">{body}</g><circle cx="25.5" cy="25" r="6.6" fill="{ALERT}"/>'
+        '<path d="M25.5 21.4v4M25.5 28.4v.1" stroke="#fff" stroke-width="2.3" stroke-linecap="round"/>'
     ))
 
 
