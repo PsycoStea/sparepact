@@ -252,7 +252,7 @@ fn animate(t: &Tray) {
 #[cfg(target_os = "macos")]
 fn menu_bar_dark(icon: &TrayIcon) -> Option<bool> {
     icon.with_inner_tray_icon(|t| {
-        use objc2_app_kit::{NSAppearanceNameAqua, NSAppearanceNameDarkAqua};
+        use objc2_app_kit::{NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua};
         use objc2_foundation::{MainThreadMarker, NSArray};
         let mtm = MainThreadMarker::new()?;
         let button = t.ns_status_item()?.button(mtm)?;
