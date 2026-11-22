@@ -211,7 +211,28 @@ impl TrayStatus {
             Some(_) => TrayStatus::old_agent(),
         }
     }
+
+    /// One poll's status, given the one shown (`last`) and how many polls
+    /// in a row the agent didn't answer (`misses`, kept here): a single
+    /// late answer (a busy computer: an installer, a virus scan) keeps
+    /// what's shown; only `MISSES_BEFORE_NOT_RUNNING` in a row say
+    /// "isn't running". Nothing shown yet: says so at once.
+    pub fn after_poll(last: Option<&TrayStatus>, answer: Option<(u16, Vec<u8>)>, misses: &mut u32) -> TrayStatus {
+        if answer.is_some() {
+            *misses = 0;
+            return TrayStatus::from_answer(answer);
+        }
+        *misses = misses.saturating_add(1);
+        match last {
+            Some(l) if *misses < MISSES_BEFORE_NOT_RUNNING => l.clone(),
+            _ => TrayStatus::not_running(),
+        }
+    }
 }
+
+/// Polls in a row without an answer before the tray says the agent isn't
+/// running (15 s at one poll every 5 s).
+pub const MISSES_BEFORE_NOT_RUNNING: u32 = 3;
 
 /// How many frames the running light has (one per device in the logo).
 pub const BUSY_FRAMES: usize = 5;
@@ -303,6 +324,25 @@ mod tests {
         assert_eq!(TrayStatus::from_answer(Some((403, vec![]))), TrayStatus::old_agent());
         assert_eq!(TrayStatus::from_answer(Some((200, b"<html>".to_vec()))), TrayStatus::old_agent());
         assert_eq!(TrayStatus::from_answer(None), TrayStatus::not_running());
+    }
+
+    /// A late answer or two keeps what's shown; the third in a row says the
+    /// agent isn't running; an answer starts the count again.
+    #[test]
+    fn tray_waits_three_polls_before_not_running() {
+        let ok = || Some((200, br#"{"kind":"bad","line":"4 folders couldn't back up","backup_now":true}"#.to_vec()));
+        let mut misses = 0;
+        let shown = TrayStatus::after_poll(None, ok(), &mut misses);
+        assert_eq!(shown.line, "4 folders couldn't back up");
+        assert_eq!(TrayStatus::after_poll(Some(&shown), None, &mut misses), shown);
+        assert_eq!(TrayStatus::after_poll(Some(&shown), None, &mut misses), shown);
+        assert_eq!(TrayStatus::after_poll(Some(&shown), None, &mut misses), TrayStatus::not_running());
+        assert_eq!(TrayStatus::after_poll(Some(&TrayStatus::not_running()), None, &mut misses), TrayStatus::not_running());
+        assert_eq!(TrayStatus::after_poll(Some(&TrayStatus::not_running()), ok(), &mut misses), shown);
+        assert_eq!(misses, 0);
+        assert_eq!(TrayStatus::after_poll(Some(&shown), None, &mut misses), shown, "counting again from 0");
+        // At the start nothing is shown yet: no answer says so at once.
+        assert_eq!(TrayStatus::after_poll(None, None, &mut 0), TrayStatus::not_running());
         // A menu never gets a huge or multi-line item.
         let long = format!(r#"{{"kind":"bad","line":"{}\nx"}}"#, "a".repeat(200));
         let s = TrayStatus::from_json(long.as_bytes()).unwrap();

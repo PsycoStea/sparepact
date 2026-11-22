@@ -175,8 +175,10 @@ fn ask(t: &Tray, sh: &Shared, state: &Path) {
     #[cfg(target_os = "linux")]
     let mut theme_at = Instant::now();
     let mut last: Option<TrayStatus> = None;
+    let mut misses = 0;
     loop {
-        let status = TrayStatus::from_answer(crate::agent_page(state).and_then(|(port, secret)| http(port, "GET", "/tray.json", &secret)));
+        let answer = crate::agent_page(state).and_then(|(port, secret)| http(port, "GET", "/tray.json", &secret));
+        let status = TrayStatus::after_poll(last.as_ref(), answer, &mut misses);
         if last.as_ref() != Some(&status) {
             sh.log.line(format!("tray: {:?}: {}", status.kind, status.line));
             let _ = t.status.set_text(&status.line);
