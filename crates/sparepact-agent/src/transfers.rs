@@ -148,11 +148,7 @@ pub fn watch(conn: &Connection) {
         while let Some(ev) = events.next().await {
             match ev {
                 PathEvent::Selected { remote_addr, .. } if remote_addr.is_ip() => mark_direct(id),
-                PathEvent::Lagged { .. } => {
-                    if weak.upgrade().is_some_and(|c| direct_now(&c)) {
-                        mark_direct(id);
-                    }
-                }
+                PathEvent::Lagged { .. } if weak.upgrade().is_some_and(|c| direct_now(&c)) => mark_direct(id),
                 _ => {}
             }
         }

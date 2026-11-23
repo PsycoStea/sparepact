@@ -381,7 +381,7 @@ mod tests {
             std::fs::create_dir_all(h.join("Library/LaunchAgents")).unwrap();
         }
         std::fs::write(bob.join("Library/LaunchAgents/org.sparepact.agent.plist"), b"").unwrap();
-        assert_eq!(other_mac_users(d.path(), &ann), [bob.clone()]);
+        assert_eq!(other_mac_users(d.path(), &ann), std::slice::from_ref(&bob));
         assert!(other_mac_users(d.path(), &bob).is_empty());
         // Not accounts: a dot-file and Shared.
         std::fs::write(d.path().join(".localized"), b"").unwrap();
