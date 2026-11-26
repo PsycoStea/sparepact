@@ -127,7 +127,7 @@ pub fn moved_line(m: &Moved) -> String {
             short(&m.from_account)
         )
     } else {
-        format!("Sparepact moved this device to another account ({}). It donates for that account now.", short(&m.to_account))
+        format!("Sparepact moved this device to another account ({}). It shares space for that account now.", short(&m.to_account))
     }
 }
 
@@ -180,7 +180,7 @@ mod tests {
         device_in(d.path(), "aaaaaaaa11", false);
         assert_eq!(after_checkin(d.path(), None, Some(&roles("bbbbbbbb22", false)), 20), After::Restart);
         let m = Controls::load(d.path()).moved.unwrap();
-        assert!(!m.had_backups && moved_line(&m).contains("donates for that account"), "{m:?}");
+        assert!(!m.had_backups && moved_line(&m).contains("shares space for that account"), "{m:?}");
     }
 
     #[test]

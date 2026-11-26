@@ -65,7 +65,7 @@ pub fn place(state: &mut State, path: PathBuf, gb: f64) -> Result<String> {
 /// plain words.
 pub fn change(state: &mut State, change: LocationChange) -> Result<String> {
     if !state.config.can_donate {
-        bail!("this device was registered as backup-only, so it doesn't donate space");
+        bail!("this device was registered as backup-only, so it doesn't share space");
     }
     // Make the default location explicit before changing anything.
     if state.config.locations.is_empty() {
@@ -79,7 +79,7 @@ pub fn change(state: &mut State, change: LocationChange) -> Result<String> {
                 bail!("{} is already a location", path.display());
             }
             if size.is_nan() || size <= 0.0 {
-                bail!("give the space to donate there, in GB");
+                bail!("give the space to share there, in GB");
             }
             let cfg = LocationConfig { path: path.clone(), bytes: (size * 1e9) as u64 };
             let probe = Locations::open(std::slice::from_ref(&cfg));
@@ -95,20 +95,20 @@ pub fn change(state: &mut State, change: LocationChange) -> Result<String> {
             let bytes = (size.max(0.0) * 1e9) as u64;
             let used = Locations::open(&cfgs[i..=i]).used();
             if bytes < used {
-                bail!("{} holds {:.2} GB of pieces; can't donate less than that", path.display(), gb(used));
+                bail!("{} holds {:.2} GB of other people's backup data; can't share less than that", path.display(), gb(used));
             }
             state.config.locations[i].bytes = bytes;
-            format!("{} now donates {size:.2} GB", path.display())
+            format!("{} now shares {size:.2} GB", path.display())
         }
         LocationChange::Remove { path } => {
             let i = find(&path).with_context(|| format!("{} is not a location", path.display()))?;
             if cfgs.len() == 1 {
-                bail!("that's the only location; add another first (or stop donating)");
+                bail!("that's the only location; add another first (or stop sharing space)");
             }
             let mut locs = Locations::open(&cfgs);
-            let (moved, bytes) = locs.drain(i)?;
+            let (_moved, bytes) = locs.drain(i)?;
             state.config.locations.remove(i);
-            format!("moved {moved} pieces ({:.2} GB) off {}; it's no longer used", gb(bytes), path.display())
+            format!("moved {:.2} GB off {}; it's no longer used", gb(bytes), path.display())
         }
     };
     state.config.offered_bytes = state.config.locations.iter().map(|l| l.bytes).sum();

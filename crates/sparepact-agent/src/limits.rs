@@ -292,7 +292,7 @@ fn check_rate(r: Rate, donating: bool) -> Result<()> {
     if r.up_kbps.into_iter().chain(r.down_kbps).any(|k| k < f) {
         if donating {
             bail!(
-                "while this device donates, a limit can't be below {} (it would slow down every restore and backup that needs its pieces)",
+                "while this device shares space, a limit can't be below {} (it would slow down every restore and backup that needs its data)",
                 mbps(Some(f))
             );
         }

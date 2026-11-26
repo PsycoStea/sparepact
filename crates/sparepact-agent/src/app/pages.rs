@@ -20,7 +20,7 @@ use serde::{Deserialize, de::DeserializeOwned};
 use sparepact_backup::{Conflict, Entry, Keep, Kind, Node, RestoreProgress, SnapshotHeader, TreeReader, restore_choosing_watched, scan};
 use sparepact_protocol::{AccountStatus, DeviceList, LeaveStatus, LinkCode, PendingChange, RecoveryCodeSet, SetRecoveryCode, Standing, change};
 
-use super::{Asking, Ctx, Job, Me, RestoreJob, esc, html, level_name, see_other, shell, shell_bare, star_row};
+use super::{Asking, Ctx, Job, Me, RestoreJob, esc, html, level_name, see_other, shell, shell_bare, svg};
 use crate::{
     account_actions,
     autobackup::{self, shown_path},
@@ -117,7 +117,7 @@ fn removal_text(dir: &std::path::Path) -> (String, String) {
         Some(r) if r.kind == sparepact_protocol::removal_kind::ACCOUNT_DELETED => (
             "This device's account was deleted".into(),
             format!(
-                "Sparepact deleted the pieces this device stored for other people, and this account's keys, on {} UTC. \
+                "Sparepact deleted the data this device stored for other people, and this account's keys, on {} UTC. \
                  Your own files were not touched. {}",
                 when(r.removed_at),
                 finish(dir)
@@ -126,7 +126,7 @@ fn removal_text(dir: &std::path::Path) -> (String, String) {
         Some(r) => (
             "This device was removed from its account".into(),
             format!(
-                "Removed on {} UTC. Sparepact deleted the pieces this device stored for other people. \
+                "Removed on {} UTC. Sparepact deleted the data this device stored for other people. \
                  Your own files and this account's key folder were not touched. {}",
                 when(r.removed_at),
                 finish(dir)
@@ -174,7 +174,7 @@ fn folder_name(p: &Path) -> String {
 /// "Back up 1 GB for every 2 GB donated" from a ratio like "2:1".
 fn ratio_text(ratio: &str) -> String {
     let give = ratio.split(':').next().unwrap_or(ratio).trim();
-    format!("Back up 1\u{a0}GB for every {}\u{a0}GB donated", esc(give))
+    format!("Back up 1\u{a0}GB for every {}\u{a0}GB shared", esc(give))
 }
 
 /// The verdict's icon: the headline stays in the text colour, this carries
@@ -334,16 +334,16 @@ fn problems(v: &VerdictIn<'_>) -> Vec<Problem> {
     if let Some(st) = v.standing {
         if st.frozen {
             let title = "New backups are paused";
-            bad.push(Problem::new(title, "A storage check failed with only one star left. Backups resume when the strike wears off; restores and donating carry on.", &link_button("/stars", "Details")));
+            bad.push(Problem::new(title, "A storage check failed with only Level 1 left. Backups resume when the strike wears off; restores and sharing carry on.", &link_button("/stars", "Details")));
         } else if let Some(g) = st.grace_ends {
             let title = "Over the backup allowance";
             let forget = forget_pointer(autobackup::load_forgettable(&state.dir));
             let meta = if g > t {
-                format!("New backups are paused. Old versions and deleted files are trimmed {} unless you donate more or free some up.", in_days(g - t))
+                format!("New backups are paused. Old versions and deleted files are trimmed {} unless you share more space or free some up.", in_days(g - t))
             } else {
                 "Old versions and deleted files are being trimmed; every folder's latest backup is kept.".into()
             };
-            bad.push(Problem { verdict: "New backups are paused".into(), ..Problem::new(title, &format!("{}{forget}", esc(&meta)), &link_button("/donating", "Donate more")) });
+            bad.push(Problem { verdict: "New backups are paused".into(), ..Problem::new(title, &format!("{}{forget}", esc(&meta)), &link_button("/donating", "Share more space")) });
         }
     }
     let failed: Vec<_> = cfg.folders.iter().filter(|f| v.folder(f).last_error.is_some()).collect();
@@ -351,11 +351,11 @@ fn problems(v: &VerdictIn<'_>) -> Vec<Problem> {
         let st = v.folder(f);
         let title = format!("{} couldn't back up", folder_name(&f.path));
         let verdict = if failed.len() > 1 { format!("{} folders couldn't back up", failed.len()) } else { title.clone() };
-        bad.push(Problem { verdict, ..Problem::new(&title, &esc(&capital(st.last_error.as_deref().unwrap_or(""))), &link_button("/folders", "Folders")) });
+        bad.push(Problem { verdict, ..Problem::new(&title, &esc(&capital(st.last_error.as_deref().unwrap_or(""))), &link_button("/folders", "Check the folder")) });
     }
     for l in v.locs.iter().flat_map(|l| l.locations()).filter(|l| !l.online) {
-        let title = format!("Donating paused: {} is offline", l.dir.display());
-        bad.push(Problem::new(&title, &esc(&capital(l.problem.as_deref().unwrap_or(""))), &link_button("/donating", "Donating")));
+        let title = format!("Sharing paused: {} is offline", l.dir.display());
+        bad.push(Problem::new(&title, &esc(&capital(l.problem.as_deref().unwrap_or(""))), &link_button("/donating", "Space you share")));
     }
     bad
 }
@@ -391,10 +391,57 @@ fn verdict(v: &VerdictIn<'_>, bad: &[Problem]) -> (&'static str, String, String)
         let sub = [last_ok.map(|l| format!("Last backup {}", ago(t, l))), next_text.clone()].into_iter().flatten().collect::<Vec<_>>().join(" · ");
         ("ok", v, sub)
     } else if let Some(l) = v.locs {
-        ("ok", format!("Donating {}", size_text(l.offered())), format!("Holding {} of other people's pieces", size_like(l.used(), l.offered())))
+        ("ok", format!("Sharing {}", size_text(l.offered())), format!("Holding {} of other people's data", size_like(l.used(), l.offered())))
     } else {
         ("ok", "Sparepact is running".into(), String::new())
     }
+}
+
+/// "in 48 min", "in 1 h 48 min" (a duration ahead).
+fn in_time(secs: i64) -> String {
+    let m = (secs.max(0) + 59) / 60;
+    if m < 60 { format!("in {m}\u{a0}min") } else { format!("in {} h {} min", m / 60, m % 60) }
+}
+
+/// The give-and-take ring, the same on Home and on Space you share:
+/// `used` of `of`, as a share of the circle (100 at most; nothing offered
+/// is an empty ring).
+pub(crate) fn ring(used: u64, of: u64) -> String {
+    let pct = if of == 0 { 0 } else { (u128::from(used) * 100 / u128::from(of)).min(100) as u64 };
+    let off = 264.0 * (1.0 - pct as f64 / 100.0);
+    format!(
+        r#"<div class="ringw" role="img" aria-label="{pct}% used"><svg viewBox="0 0 100 100" aria-hidden="true"><circle class="t" cx="50" cy="50" r="42"/><circle class="v" cx="50" cy="50" r="42" stroke-dasharray="264" stroke-dashoffset="{off:.0}" transform="rotate(-90 50 50)"/></svg><div class="mid"><b class="num">{pct}%</b>used</div></div>"#
+    )
+}
+
+/// The same ring for days counted toward the next level.
+fn ring_days(got: i64, of: i64) -> String {
+    let pct = if of <= 0 { 100 } else { (got.max(0) * 100 / of).min(100) };
+    let off = 264.0 * (1.0 - pct as f64 / 100.0);
+    format!(
+        r#"<div class="ringw" role="img" aria-label="{got} of {of} days"><svg viewBox="0 0 100 100" aria-hidden="true"><circle class="t" cx="50" cy="50" r="42"/><circle class="v" cx="50" cy="50" r="42" stroke-dasharray="264" stroke-dashoffset="{off:.0}" transform="rotate(-90 50 50)"/></svg><div class="mid"><b class="num">{got}</b>of {of} days</div></div>"#
+    )
+}
+
+/// The activity list as rows (Home shows a few, the Log screen all of them).
+fn activity_rows(events: &[crate::activity::Event], t: i64) -> String {
+    use crate::activity as a;
+    if events.is_empty() {
+        return r#"<p class="meta">Nothing yet. What Sparepact does shows up here.</p>"#.into();
+    }
+    let mut h = String::new();
+    for e in events {
+        let icon = match e.kind.as_str() {
+            a::WARN => r#"<path d="M12 4 2.5 20h19z"/><path d="M12 10v4.5M12 17.5v.01"/>"#,
+            a::RESTORE => r#"<path d="M4 12a8 8 0 1 0 2.4-5.7"/><path d="M4 4v4h4"/><path d="M12 8v4l3 2"/>"#,
+            a::FOLDER => r#"<path d="M3 6.5h6l2 2h10V19H3z"/>"#,
+            a::KIT => r#"<circle cx="8" cy="15" r="3.5"/><path d="M10.5 12.5 19 4M16 7l3 3"/>"#,
+            a::DEVICE => r#"<rect x="4" y="5" width="16" height="11" rx="1.5"/><path d="M2 19h20"/>"#,
+            _ => r#"<path d="m5 12.5 4.5 4.5L19 7.5"/>"#,
+        };
+        write!(h, r#"<div class="row2">{}<div class="nm">{}</div><span class="when">{}</span></div>"#, svg(icon), esc(&e.text), ago(t, e.at)).unwrap();
+    }
+    h
 }
 
 pub async fn home(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
@@ -431,7 +478,7 @@ pub async fn home(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
     }
     if let Some(st) = &standing {
         if let Some(w) = &st.warning {
-            warn.push_str(&attention("warn", "A star is at risk", &esc(&warning_meta(w, t)), &link_button("/stars", "Details")));
+            warn.push_str(&attention("warn", "A level is at risk", &esc(&warning_meta(w, t)), &link_button("/stars", "Details")));
         }
         for p in st.backups_paused.iter().filter(|p| p.device_id == cfg.device_id) {
             let until = p.until.map_or(" until it's lifted".to_string(), |u| format!(" for {}", in_days(u - t).trim_start_matches("in ")));
@@ -440,12 +487,12 @@ pub async fn home(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
         }
         if !st.strikes.is_empty() && !st.frozen {
             let clear = st.strikes_clear_at.map_or(String::new(), |c| format!(" It wears off {} if no new one comes.", in_days(c - t)));
-            warn.push_str(&attention("warn", &format!("{} strike for lost data", st.strikes.len()), &esc(&format!("One star less while it lasts.{clear}")), &link_button("/stars", "Details")));
+            warn.push_str(&attention("warn", &format!("{} strike for lost data", st.strikes.len()), &esc(&format!("One level less while it lasts.{clear}")), &link_button("/stars", "Details")));
         }
         for p in &st.paused {
             let who = if p.device_id == cfg.device_id { "This device".to_string() } else { format!("Device {}", p.device_id.get(..8).unwrap_or(&p.device_id)) };
             let until = p.until.map_or_else(|| crate::standing::open_pause(p).to_string(), |u| format!("for {}", in_days(u - t).trim_start_matches("in ")));
-            warn.push_str(&attention("warn", &format!("{who} gets no new pieces"), &esc(&format!("{} {until}.", capital(&p.reason))), ""));
+            warn.push_str(&attention("warn", &format!("{who} gets no new data"), &esc(&format!("{} {until}.", capital(&p.reason))), ""));
         }
         if let Some(w) = crate::standing::download_warning(st, t) {
             warn.push_str(&attention("warn", "Near the download limit", &esc(&capital(&w)), ""));
@@ -455,7 +502,7 @@ pub async fn home(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
             // Nothing yet (a device's first day): no "is 0 GB now".
             let now = if st.allowance_bytes > 0 { format!(" is {} now and", size_text(st.allowance_bytes)) } else { String::new() };
             let meta = format!(
-                "Using {}. Your allowance{now} grows to up to {} {} as your donated space counts in. {}",
+                "Using {}. Your allowance{now} grows to up to {} {} as your shared space counts in. {}",
                 size_text(st.used_bytes),
                 size_text(full),
                 in_days(ends - t),
@@ -466,26 +513,24 @@ pub async fn home(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
         // Over, but the coordinator only shows the allowance: backups carry on.
         if st.over_since.is_some() && st.credit_enforced == Some(false) {
             let meta = format!(
-                "Using {} of {}. Backups carry on for now and nothing is trimmed; donate more space to stay within it.{}",
+                "Using {} of {}. Backups carry on for now and nothing is trimmed; share more space to stay within it.{}",
                 size_like(st.used_bytes, st.allowance_bytes),
                 size_like(st.allowance_bytes, st.used_bytes),
                 forget_pointer(autobackup::load_forgettable(&state.dir))
             );
-            warn.push_str(&attention("warn", "Over the backup allowance", &meta, &link_button("/donating", "Donate more")));
+            warn.push_str(&attention("warn", "Over the backup allowance", &meta, &link_button("/donating", "Share more space")));
         }
     }
-    if account.is_some_and(|a| !a.has_recovery_code) {
-        warn.push_str(&attention("warn", "No recovery kit yet", "It's the only way back in if every device is lost.", &link_button("/devices", "Make one")));
-    }
+    let no_kit = account.is_some_and(|a| !a.has_recovery_code);
     if let Some(a) = account {
         warn.push_str(&pending_rows(&me, &a.pending, &cfg.device_id, t));
     }
     if leaving {
-        warn.push_str(&attention("warn", "This device is leaving the network", "Its pieces are being moved to other donors. Keep it on until that's done.", &link_button("/devices", "Progress")));
+        warn.push_str(&attention("warn", "This device is leaving the network", "Its data is being moved to other devices. Keep it on until that's done.", &link_button("/devices", "Progress")));
     }
     if let Some(Err(e)) = &acct {
         let title = if crate::coord::unreachable(e) { "Can't reach Sparepact's server".to_string() } else { format!("Couldn't get this account's details: {}", crate::coord::plain(e)) };
-        warn.push_str(&attention("warn", &title, "Backups and donating carry on and catch up later.", ""));
+        warn.push_str(&attention("warn", &title, "Backups and sharing carry on and catch up later.", ""));
     }
     for l in crate::update::describe(&state.dir, &cfg.updates, &cfg.coordinator, t) {
         if let Some(w) = l.strip_prefix("! ") {
@@ -507,29 +552,61 @@ pub async fn home(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
     } else if running.is_some() {
         acts.push_str(&link_button("/job", "See progress"));
     } else if backups && !refused {
+        if kind == "ok" {
+            acts.push_str(&link_button("/restore", "Restore a file"));
+        }
         write!(acts, r#"<form method="post" action="/backup-now">{}<button>Back up now</button></form>"#, csrf_input(&me)).unwrap();
     }
     if let Some(p) = lead {
         acts.push_str(&p.act);
     }
-    let mut h = format!(
-        // After a watched backup ends the page reloads; the headline arrives
-        // instead of swapping in place (once: the flag is the live script's).
-        r#"<div class="hero">{}<div><h1>{}</h1>{}{}</div></div><script>try{{if(sessionStorage.getItem('sp.done')){{sessionStorage.removeItem('sp.done');document.currentScript.previousElementSibling.classList.add('arrived')}}}}catch(e){{}}</script>"#,
-        mark(kind),
-        esc(&headline),
+    // All well: say so first and keep the fact under it ("All 3 folders
+    // backed up"), decided with the user 2026-11-26.
+    let last_ok = cfg.folders.iter().filter_map(|f| folder(f).last_ok).max();
+    let (h1, sub) = if kind == "ok" && backups {
+        let facts: Vec<String> = [Some(headline.clone()), last_ok.map(|l| format!("Last backup {}", ago(t, l)))].into_iter().flatten().collect();
+        ("Your files are safe".to_string(), esc(&facts.join(" · ")))
+    } else {
+        (esc(&headline), sub)
+    };
+    let protected: u64 = cfg.folders.iter().map(&folder).filter(|st| st.last_ok.is_some()).map(|st| st.bytes).sum();
+    let next_run = cfg.folders.iter().filter_map(|f| folder(f).next_run).min();
+    let mut stats = String::new();
+    if backups && !cfg.folders.is_empty() {
+        if protected > 0 {
+            write!(stats, r#"<div>Protected<b class="num">{}</b></div>"#, size_text(protected)).unwrap();
+        }
+        if let Some(n) = next_run {
+            write!(stats, r#"<div>Next backup<b class="num">{}</b></div>"#, if n <= t { "now".to_string() } else { in_time(n - t) }).unwrap();
+        }
+    }
+    let badge_icon = svg(match kind {
+        "ok" => r#"<path d="M12 3l7 3v5c0 4.5-3 8-7 10-4-2-7-5.5-7-10V6z"/>"#,
+        "bad" => r#"<path d="M12 4 2.5 20h19z"/><path d="M12 10v4.5M12 17.5v.01"/>"#,
+        "live" => r#"<path d="M12 18V6m-5 5 5-5 5 5"/>"#,
+        _ => r#"<path d="M12 6v12M6 12h12"/>"#,
+    });
+    // After a watched backup ends the page reloads; the headline arrives
+    // instead of swapping in place (once: the flag is the live script's).
+    let hero = format!(
+        r#"<div class="card tmhero"><span class="badge {kind}">{badge_icon}</span><div><h1>{h1}</h1>{}{}</div>{}</div><script>try{{if(sessionStorage.getItem('sp.done')){{sessionStorage.removeItem('sp.done');document.currentScript.previousElementSibling.classList.add('arrived')}}}}catch(e){{}}</script>"#,
         if sub.is_empty() { String::new() } else { format!(r#"<p class="sub">{sub}</p>"#) },
-        if acts.is_empty() { String::new() } else { format!(r#"<div class="acts">{acts}</div>"#) }
+        if acts.is_empty() { String::new() } else { format!(r#"<div class="acts">{acts}</div>"#) },
+        if stats.is_empty() { String::new() } else { format!(r#"<div class="stats">{stats}</div>"#) },
     );
 
-    // Left: problems, then what needs attention, then the folders.
-    let mut stack: String = bad.iter().skip(usize::from(lead.is_some())).map(|p| attention("bad", &p.title, &p.meta, &p.act)).collect();
+    // Left: the verdict, problems, what needs attention, folders, activity.
+    let mut stack = hero;
+    stack.extend(bad.iter().skip(usize::from(lead.is_some())).map(|p| attention("bad", &p.title, &p.meta, &p.act)));
     if let Some(r) = &live {
         stack.push_str(&live_card(r));
     }
+    if no_kit {
+        stack.push_str(r#"<div class="card kit"><div class="tx"><b>No recovery kit yet</b><span>Your spare house key: the only way back in if every device is lost.</span></div><a class="button" href="/devices">Make one</a></div>"#);
+    }
     stack.push_str(&warn);
     if backups && !cfg.folders.is_empty() {
-        stack.push_str(r#"<section class="sec"><h2>Folders</h2><div class="group folders">"#);
+        stack.push_str(r#"<section class="sec"><div class="hd"><h2>Folders</h2><a class="lnk" href="/folders">Add folder</a></div>"#);
         for f in &cfg.folders {
             let st = folder(f);
             let status = if live.as_ref().is_some_and(|r| r.folder == f.path) {
@@ -542,31 +619,59 @@ pub async fn home(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
             } else {
                 st_tag("muted", "Not backed up yet")
             };
+            let shown = shown_path(&f.path);
+            let size = if st.last_ok.is_some() { format!(" · {}", size_text(st.bytes)) } else { String::new() };
             write!(
                 stack,
-                r#"<div class="item folder"><div class="item-main item-title" title="{}">{}</div><div class="item-size num">{}</div><div class="item-st">{status}</div></div>"#,
-                esc(&shown_path(&f.path)),
+                r#"<div class="row2">{}<div class="nm"><b>{}</b><span>{}{size}</span></div><div class="stv">{status}</div></div>"#,
+                svg(r#"<path d="M3 6.5h6l2 2h10V19H3z"/>"#),
                 esc(&folder_name(&f.path)),
-                if st.last_ok.is_some() { size_text(st.bytes) } else { String::new() }
+                esc(&shown),
             )
             .unwrap();
         }
-        stack.push_str("</div></section>");
+        stack.push_str("</section>");
+    }
+    if backups || cfg.can_donate {
+        let seed = || -> Vec<(i64, String)> {
+            cfg.folders.iter().filter_map(|f| folder(f).last_ok.map(|ok| (ok, format!("Backed up {}", folder_name(&f.path))))).collect()
+        };
+        let events = crate::activity::recent(&state.dir, 5, seed);
+        stack.push_str(r#"<section class="sec"><div class="hd"><h2>Recent activity</h2><a class="lnk" href="/log">Open log ›</a></div>"#);
+        stack.push_str(&activity_rows(&events, t));
+        stack.push_str("</section>");
     }
     if let Some(j) = job.as_ref().filter(|j| j.finished.is_some()) {
         write!(stack, r#"<div class="card"><div class="card-h"><p class="card-t">Last task: {}</p>{}</div><p class="meta">{}</p></div>"#, esc(&j.title), link_button("/job", "Details"), job_state(j)).unwrap();
     }
 
-    // Right: give and take, the detail one level down.
-    let mut bal = String::new();
-    if let Some(st) = standing.as_ref().filter(|s| backups && (s.used_bytes > 0 || s.allowance_bytes > 0)) {
-        let p = if st.allowance_bytes > 0 { (st.used_bytes as f64 / st.allowance_bytes as f64).min(1.0) } else { 1.0 };
-        let building = if crate::standing::building(st).is_some() { ", building up" } else { "" };
-        write!(bal, r#"<div class="bal"><div class="item-title">Backups</div><div class="item-sub num">{} of {} allowance{building}</div><div class="bar"><i style="transform:scaleX({p:.4})"></i></div></div>"#, size_like(st.used_bytes, st.allowance_bytes), size_like(st.allowance_bytes, st.used_bytes)).unwrap();
-    }
-    if let Some(l) = &locs {
-        let p = if l.offered() > 0 { (l.used() as f64 / l.offered() as f64).min(1.0) } else { 0.0 };
-        write!(bal, r#"<div class="bal"><div class="item-title">Donating</div><div class="item-sub num">{} held of {} offered</div><div class="bar"><i style="transform:scaleX({p:.4})"></i></div></div>"#, size_like(l.used(), l.offered()), size_like(l.offered(), l.used())).unwrap();
+    // Right: give and take (one ring, the same on Space you share), the
+    // detail one level down, then the quick actions.
+    let mut fair = String::new();
+    let over = standing.as_ref().is_some_and(|st| st.over_since.is_some() || st.grace_ends.is_some());
+    let building = standing.as_ref().is_some_and(|st| crate::standing::building(st).is_some());
+    let allowance_line = standing.as_ref().filter(|s| backups && (s.used_bytes > 0 || s.allowance_bytes > 0)).map(|st| {
+        format!("Backups use {} of {} allowance{}", size_like(st.used_bytes, st.allowance_bytes), size_like(st.allowance_bytes, st.used_bytes), if building { ", building up" } else { "" })
+    });
+    let ring_lines = match (&locs, standing.as_ref().filter(|s| backups && s.allowance_bytes > 0)) {
+        (Some(l), st) if l.offered() > 0 => {
+            let backed = st.map_or(String::new(), |st| format!("<div><b>{}</b> backed up</div>", size_text(st.used_bytes)));
+            Some((l.used(), l.offered(), format!("{backed}<div><b>{}</b> held for others</div><div><b>{}</b> offered</div>", size_text(l.used()), size_text(l.offered()))))
+        }
+        (_, Some(st)) => Some((st.used_bytes, st.allowance_bytes, format!("<div><b>{}</b> backed up</div><div><b>{}</b> allowance</div>", size_text(st.used_bytes), size_text(st.allowance_bytes)))),
+        _ => None,
+    };
+    if let Some((used, of, lines)) = ring_lines {
+        let head = if over { "Over the backup allowance" } else if building { "Your allowance is building up" } else { "You're all square" };
+        write!(
+            fair,
+            r#"<div class="hd"><h2>Fair share</h2><a class="lnk" href="/donating">Details ›</a></div><b>{head}</b>{}<div class="fairc">{}<div class="lines">{lines}</div></div>"#,
+            allowance_line.as_deref().map_or(String::new(), |l| format!(r#"<p class="meta">{}</p>"#, esc(l))),
+            ring(used, of),
+        )
+        .unwrap();
+    } else if let Some(l) = allowance_line {
+        write!(fair, r#"<div class="hd"><h2>Fair share</h2></div><p class="meta">{}</p>"#, esc(&l)).unwrap();
     }
     let mut details = String::new();
     let row = |title: &str, val: &str| format!(r#"<div class="item"><div class="item-main">{title}</div><div class="item-val">{val}</div></div>"#);
@@ -589,12 +694,20 @@ pub async fn home(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
     for l in crate::update::describe(&state.dir, &cfg.updates, &cfg.coordinator, t).iter().filter(|l| !l.starts_with("! ")) {
         details.push_str(&format!(r#"<div class="item"><div class="item-main item-sub">{}</div></div>"#, esc(&capital(l))));
     }
-    let side = if bal.is_empty() && details.is_empty() {
-        String::new()
-    } else {
-        format!(r#"<div class="card"><div class="card-label">Give and take</div>{bal}<details class="more"><summary>Details</summary><div class="group">{details}</div></details></div>"#)
-    };
-    write!(h, r#"<div class="cols"><div class="stack">{stack}</div><div>{side}</div></div>"#).unwrap();
+    let mut side = String::new();
+    if !fair.is_empty() || !details.is_empty() {
+        let more = if details.is_empty() { String::new() } else { format!(r#"<details class="more"><summary>Details</summary><div class="group">{details}</div></details>"#) };
+        write!(side, r#"<div class="card">{fair}{more}</div>"#).unwrap();
+    }
+    let qrow = |href: &str, icon: &str, text: &str| format!(r#"<a class="qrow" href="{href}">{}<span>{text}</span>{}</a>"#, svg(icon), svg(r#"<path d="m9 6 6 6-6 6"/>"#));
+    let mut quick = String::new();
+    if backups {
+        quick.push_str(&qrow("/restore", r#"<circle cx="11" cy="11" r="6"/><path d="m20 20-4.5-4.5"/>"#, "Find a lost file"));
+        quick.push_str(&qrow("/folders", r#"<path d="M12 5v14M5 12h14"/>"#, "Add a folder"));
+    }
+    quick.push_str(&qrow("/devices", r#"<rect x="4" y="5" width="16" height="11" rx="1.5"/><path d="M2 19h20"/>"#, "Add another computer"));
+    write!(side, r#"<div class="card"><div class="hd"><h2>Quick actions</h2></div>{quick}</div>"#).unwrap();
+    let mut h = format!(r#"<div class="grid2"><div class="col">{stack}</div><div class="col">{side}</div></div>"#);
     if live.is_some() {
         h.push_str(LIVE_JS);
     }
@@ -763,19 +876,19 @@ impl Problem {
 fn warning_meta(w: &sparepact_protocol::StarWarning, t: i64) -> String {
     match (w.uptime(), w.by_sparepact()) {
         (false, _) => format!(
-            "{}: it becomes a strike {} (one star less, {}) unless Sparepact clears it first.",
+            "{}: it becomes a strike {} (one level less, {}) unless Sparepact clears it first.",
             capital(&w.reason),
             in_days(w.at - t),
             level_name(w.drops_to)
         ),
         (true, true) => format!(
-            "{}: the account drops to {} {}. Keeping your donating devices on and connected lifts the uptime part; the warning from Sparepact stays until Sparepact clears it.",
+            "{}: the account drops to {} {}. Keeping your devices that share space on and connected lifts the uptime part; the warning from Sparepact stays until Sparepact clears it.",
             capital(&w.reason),
             level_name(w.drops_to),
             in_days(w.at - t)
         ),
         (true, false) => format!(
-            "{}: the account drops to {} {} unless it recovers. Keep your donating devices on and connected.",
+            "{}: the account drops to {} {} unless it recovers. Keep your devices that share space on and connected.",
             capital(&w.reason),
             level_name(w.drops_to),
             in_days(w.at - t)
@@ -797,14 +910,14 @@ fn in_days(secs: i64) -> String {
 pub async fn stars(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
     let Some(state) = load(&ctx) else { return see_other("/setup") };
     let t = now();
-    let mut h = String::from(r#"<div class="starpage"><h1>Stars</h1>"#);
+    let mut h = String::new();
     let Some(st) = me.standing.clone().filter(|_| state.config.left_at.is_none()) else {
-        h.push_str(r#"<div class="card"><p class="meta">Stars show here after this device's first check-in with Sparepact's server.</p></div></div>"#);
-        return page(&me, &state, "Stars", "/stars", &h);
+        let h = format!(r#"{}<div class="card"><p class="meta">Your level shows here after this device's first check-in with Sparepact's server.</p></div>"#, head("Level", ""));
+        return page(&me, &state, "Level", "/stars", &h);
     };
     let n = st.stars.clamp(1, 5);
     if let Some(w) = &st.warning {
-        h.push_str(&attention("warn", "A star is at risk", &esc(&warning_meta(w, t)), ""));
+        h.push_str(&attention("warn", "A level is at risk", &esc(&warning_meta(w, t)), ""));
     }
     let table = st.levels.as_ref().filter(|tb| tb.levels.len() == 5 && tb.day_secs > 0);
     let day = table.map_or(86_400, |tb| tb.day_secs);
@@ -816,12 +929,12 @@ pub async fn stars(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
         autobackup::keep_days(n),
         ratio_text(&st.ratio)
     );
-    // The next star counts from the earned level: a strike only hides one.
+    // The next level counts from the earned level: a strike only hides one.
     let earned = st.earned.clamp(1, 5);
     let next = table.and_then(|tb| tb.levels.get(usize::from(earned)));
     let strike_note = if st.earned > n {
         let clear = st.strikes_clear_at.map_or(String::new(), |c| format!(" until the strike wears off {}", in_days(c - t)));
-        format!(r#"<p class="meta warn">Earned {}: a strike takes a star away{clear}.</p>"#, level_name(st.earned))
+        format!(r#"<p class="meta warn">Earned {}: a strike takes a level away{clear}.</p>"#, level_name(st.earned))
     } else {
         String::new()
     };
@@ -829,18 +942,16 @@ pub async fn stars(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
         let until = p.until.map_or("until Sparepact changes it".to_string(), |u| format!("until {}", local_when(u)));
         write!(
             h,
-            r#"<div class="card"><div class="card-h"><p class="card-t"><span class="lvl">{}</span></p>{}</div><p class="meta">Set by Sparepact {}. Stars don't grow or drop by themselves meanwhile; strikes still count.</p>{strike_note}{now_list}</div>"#,
+            r#"<div class="card"><div class="card-h"><p class="card-t">Level {n} · <span class="lvl">{}</span></p></div><p class="meta">Set by Sparepact {}. Levels don't grow or drop by themselves meanwhile; strikes still count.</p>{strike_note}{now_list}</div>"#,
             level_name(n),
-            star_row(n),
             esc(&until)
         )
         .unwrap();
     } else if !st.donating {
         write!(
             h,
-            r#"<div class="card"><div class="card-h"><p class="card-t"><span class="lvl">{}</span></p>{}</div><p class="meta">No device on this account donates space, so stars can't grow. <a href="/donating">Donate space</a> to start.</p>{now_list}</div>"#,
-            level_name(n),
-            star_row(n)
+            r#"<div class="card"><div class="card-h"><p class="card-t">Level {n} · <span class="lvl">{}</span></p></div><p class="meta">No device on this account shares space, so levels can't grow. <a href="/donating">Share space</a> to start.</p>{now_list}</div>"#,
+            level_name(n)
         )
         .unwrap();
     } else if let (Some(tb), Some(nx)) = (table, next) {
@@ -849,9 +960,9 @@ pub async fn stars(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
         let low = uptime.is_some_and(|u| u < nx.uptime_pct);
         let name = level_name(nx.stars);
         let title = if low {
-            format!(r#"Next star: <span class="lvl">{name}</span>, once uptime is back at <span class="num">{}%</span>"#, nx.uptime_pct)
+            format!(r#"Next level: <span class="lvl">{name}</span>, once uptime is back at <span class="num">{}%</span>"#, nx.uptime_pct)
         } else {
-            format!(r#"Next star: <span class="lvl">{name}</span> in <span class="num">{left}</span>{}"#, if left == 1 { "\u{a0}day" } else { "\u{a0}days" })
+            format!(r#"Next level: <span class="lvl">{name}</span> in <span class="num">{left}</span>{}"#, if left == 1 { "\u{a0}day" } else { "\u{a0}days" })
         };
         let up_line = match uptime {
             Some(u) if low => format!("Uptime is {u}%; {name} needs {}% or more", nx.uptime_pct),
@@ -866,14 +977,14 @@ pub async fn stars(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
             adds.push(format!(r#"Deleted files kept {} days <span class="muted">(now {})</span>"#, autobackup::keep_days(nx.stars), autobackup::keep_days(cur.stars)));
         }
         if nx.ratio != cur.ratio {
-            adds.push("More backup per GB donated".into());
+            adds.push("More backup per GB shared".into());
         }
         let adds = if adds.is_empty() { String::new() } else { format!(r#"<h2>Adds</h2><ul class="plain">{}</ul>"#, adds.iter().map(|a| format!("<li>{a}</li>")).collect::<String>()) };
-        let p = if nx.days > 0 { (days as f64 / nx.days as f64).min(1.0) } else { 1.0 };
+        let got = days.min(nx.days);
         write!(
             h,
-            r#"<div class="card next"><p class="card-t">{title}</p><div class="bar"><i style="transform:scaleX({p:.4})"></i></div><p class="item-sub num">{} of {} days donating</p><p class="item-sub num">{}</p>{strike_note}{adds}{now_list}</div>"#,
-            days.min(nx.days),
+            r#"<div class="card next"><div class="fairc" style="margin:0">{}<div class="lines"><div class="big">{title}</div><div class="num">{got} of {} days sharing space</div><div class="num">{}</div></div></div>{strike_note}{adds}{now_list}</div>"#,
+            ring_days(got, nx.days),
             nx.days,
             esc(&up_line)
         )
@@ -883,26 +994,25 @@ pub async fn stars(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
         let top = table.is_some();
         let about = match (top, uptime, table) {
             (true, Some(u), Some(tb)) => format!("Keep uptime at {}% or more to stay here (now {u}%)", tb.levels[4].uptime_pct),
-            (_, Some(u), _) => format!("Donating for {days} days, {u}% uptime over the last 30 days"),
-            (_, None, _) => format!("Donating for {days} days, uptime not known yet"),
+            (_, Some(u), _) => format!("Sharing space for {days} days, {u}% uptime over the last 30 days"),
+            (_, None, _) => format!("Sharing space for {days} days, uptime not known yet"),
         };
         write!(
             h,
-            r#"<div class="card"><div class="card-h"><p class="card-t"><span class="lvl">{}</span>{}</p>{}</div><p class="meta num">{}</p>{strike_note}{now_list}</div>"#,
+            r#"<div class="card"><div class="card-h"><p class="card-t">Level {n} · <span class="lvl">{}</span>{}</p></div><p class="meta num">{}</p>{strike_note}{now_list}</div>"#,
             level_name(n),
-            if top { " is the top level" } else { "" },
-            star_row(n),
+            if top { ", the top level" } else { "" },
             esc(&about)
         )
         .unwrap();
     }
 
-    // One level down: every level, and how stars are lost.
-    h.push_str(r#"<details class="more"><summary>Details</summary>"#);
+    // Every level, and how levels are lost.
+    let mut ladder = String::new();
     if let Some(tb) = table {
-        h.push_str(r#"<div class="card ladder"><p class="card-t">All levels</p>"#);
+        ladder.push_str(r#"<div class="card ladder"><h2>All levels</h2>"#);
         for (i, l) in tb.levels.iter().enumerate() {
-            let needs = if i == 0 { "A donating device".to_string() } else { format!("{} days donating · {}% uptime", l.days, l.uptime_pct) };
+            let needs = if i == 0 { "A device that shares space".to_string() } else { format!("{} days sharing space · {}% uptime", l.days, l.uptime_pct) };
             let mut gives = Vec::new();
             let prev = i.checked_sub(1).map(|j| &tb.levels[j]);
             if prev.is_none_or(|p| l.backup_devices > p.backup_devices) {
@@ -916,30 +1026,32 @@ pub async fn stars(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
             }
             let gives = capital(&gives.join(", "));
             write!(
-                h,
-                r#"<div class="item"{cur}><div class="item-main"><div class="item-title lvl-row">{}<span>{}</span></div><div class="item-sub">{needs}</div></div><div class="item-val item-sub">{gives}</div></div>"#,
-                star_row(l.stars),
+                ladder,
+                r#"<div class="item"{cur}><span class="lvn">{}</span><div class="item-main"><div class="item-title">Level {} · {}</div><div class="item-sub">{needs}</div></div><div class="item-val item-sub">{gives}</div></div>"#,
+                l.stars,
+                l.stars,
                 level_name(l.stars),
                 cur = if l.stars == n { r#" aria-current="true""# } else { "" },
             )
             .unwrap();
         }
-        h.push_str("</div>");
+        ladder.push_str("</div>");
     }
     let (warn_d, strike_d, gap_d) = table.map_or((7, 30, 30), |tb| (tb.warning_days, tb.strike_days, tb.donating_gap_days));
     let lost = [
-        ("Uptime falls below your level".to_string(), format!("Uptime is measured over the last 30 days, across all of the account's donating devices. When it drops below what your level needs, the stars badge and Home show a warning and you have {warn_d} days to bring it back up. If it is still low after {warn_d} days, the account drops one star. The star returns as soon as uptime is back above the line.")),
-        ("A storage check fails".to_string(), format!("Donors are checked regularly to prove they still hold the pieces they were given. If pieces are missing or damaged, the account gets a strike and drops one star straight away, with no warning. The star returns after {strike_d} days without another strike. A second strike within those {strike_d} days removes that device from donating.")),
-        ("A strike at one star".to_string(), "With one star there is no star to take, so new backups pause until the strike wears off. Restores and donating carry on as normal.".to_string()),
-        (format!("No donating device for {gap_d} days"), format!("If none of the account's devices donate for {gap_d} days in a row, the days donating start again from zero and the account climbs again from Newcomer.")),
-        ("What never costs a star".to_string(), "A computer that is switched off or a drive that is unplugged is not a failed check. If Sparepact finds lost pieces itself and reports them, that device gets no new pieces for a while instead of a strike.".to_string()),
+        ("Uptime falls below your level".to_string(), format!("Uptime is measured over the last 30 days, across all of the account's devices that share space. When it drops below what your level needs, the level badge and Home show a warning and you have {warn_d} days to bring it back up. If it is still low after {warn_d} days, the account drops one level. The level returns as soon as uptime is back above the line.")),
+        ("A storage check fails".to_string(), format!("Devices that share space are checked regularly to prove they still hold the backup data they were given. If data is missing or damaged, the account gets a strike and drops one level straight away, with no warning. The level returns after {strike_d} days without another strike. A second strike within those {strike_d} days removes that device from sharing space.")),
+        ("A strike at Level 1".to_string(), "At Level 1 there is no level to take, so new backups pause until the strike wears off. Restores and sharing carry on as normal.".to_string()),
+        (format!("No device sharing space for {gap_d} days"), format!("If none of the account's devices share space for {gap_d} days in a row, the days sharing space start again from zero and the account climbs again from Level 1.")),
+        ("What never costs a level".to_string(), "A computer that is switched off or a drive that is unplugged is not a failed check. If Sparepact finds lost data itself and reports it, that device gets no new data for a while instead of a strike.".to_string()),
     ];
-    h.push_str(r#"<div class="card lost"><p class="card-t">How stars are lost</p>"#);
+    let mut lost_h = String::from(r#"<div class="card lost"><h2>How levels are lost</h2>"#);
     for (title, text) in lost {
-        write!(h, r#"<div class="item"><div class="item-main"><div class="item-title">{}</div><p class="lost-text">{}</p></div></div>"#, esc(&title), esc(&text)).unwrap();
+        write!(lost_h, r#"<div class="item"><div class="item-main"><div class="item-title">{}</div><p class="lost-text">{}</p></div></div>"#, esc(&title), esc(&text)).unwrap();
     }
-    h.push_str("</div></details></div>");
-    page(&me, &state, "Stars", "/stars", &h)
+    lost_h.push_str("</div>");
+    let h = format!(r#"{}<div class="grid2"><div class="col">{h}{ladder}</div><div class="col">{lost_h}</div></div>"#, head("Level", ""));
+    page(&me, &state, "Level", "/stars", &h)
 }
 
 fn job_state(j: &Job) -> &'static str {
@@ -1237,13 +1349,14 @@ pub struct PickQuery {
 pub async fn folders(AxState(ctx): AxState<Ctx>, me: Me, Query(q): Query<PickQuery>) -> Response {
     let Some(state) = load(&ctx) else { return see_other("/setup") };
     if !state.config.can_backup {
-        let h = format!("{}{}", head("Folders", ""), note("This device only donates space; it doesn't back up its own folders."));
+        let h = format!("{}{}", head("Folders", ""), note("This device only shares space; it doesn't back up its own folders."));
         return page(&me, &state, "Folders", "/folders", &h);
     }
     let t = now();
     let c = csrf_input(&me);
     let statuses = autobackup::Statuses::load(&state);
     let mut h = head("Folders", r##"<a class="button" href="#add">Add folder</a>"##);
+    h.push_str(r#"<div class="grid2"><div class="col">"#);
     if state.config.folders.is_empty() {
         h.push_str(&note("No folders yet. Add one and its first backup starts right away."));
     } else {
@@ -1274,7 +1387,7 @@ pub async fn folders(AxState(ctx): AxState<Ctx>, me: Me, Query(q): Query<PickQue
 <p class="item-sub">Built-in junk list ({onoff}): {builtin}</p>
 <form class="field" method="post" action="/folders/skip">{c}<input type="hidden" name="path" value="{p}"><input type="text" name="pattern" placeholder="e.g. *.iso or Videos/Raw" required><button class="plain" name="op" value="add">Skip this</button><button class="plain" name="op" value="remove">Stop skipping</button></form>
 <div class="field"><form method="post" action="/folders/skip">{c}<input type="hidden" name="path" value="{p}"><input type="hidden" name="pattern" value=""><button class="plain" name="op" value="{toggle}">{toggle_label}</button></form>
-<form method="post" action="/folders/remove" data-confirm="Stop backing up this folder? Its older versions expire as usual; its latest backup stays restorable and keeps counting toward your allowance until you delete it on the Restore page.">{c}<input type="hidden" name="path" value="{p}"><button class="plain">Stop backing up</button></form></div>
+<form method="post" action="/folders/remove" data-confirm="Stop backing up this folder? Its older versions expire as usual; its latest backup stays restorable and keeps counting toward your allowance until you delete it on the Restore page.">{c}<input type="hidden" name="path" value="{p}"><button class="plain dng">Stop backing up</button></form></div>
 </div></details></div><div class="item-val">{tag}<div class="item-sub">{when}</div></div></div>"#,
                 name = esc(&folder_name(&f.path)),
                 onoff = if f.builtin_skips { "on" } else { "off" },
@@ -1289,13 +1402,13 @@ pub async fn folders(AxState(ctx): AxState<Ctx>, me: Me, Query(q): Query<PickQue
     let every = state.config.backup_interval_secs.unwrap_or(autobackup::DEFAULT_INTERVAL_SECS) / 60;
     write!(
         h,
-        r#"<section class="sec" id="add"><h2>Add a folder</h2><form class="card" method="post" action="/folders/add">{c}
+        r#"</div><div class="col"><section class="sec" id="add"><h2>Add a folder</h2><form class="card" method="post" action="/folders/add">{c}
 <div class="field"><input class="wide" type="text" name="path" value="{pick}" placeholder="/home/you/Documents" aria-label="Folder" required><a href="/browse?then=/folders">Browse…</a></div>
 <div class="field"><input class="wide" type="text" name="skip" placeholder="Skip patterns, comma-separated (optional)" aria-label="Skip patterns"></div>
 <div class="field"><label><input type="checkbox" name="builtin" value="1" checked> Leave out junk (caches, temp files, build output)</label></div>
 <div class="field"><button>Add folder</button></div></form></section>
 <section class="sec"><h2>How often</h2><form class="card" method="post" action="/folders/every">{c}<div class="field"><label>Check every <input class="short" type="number" name="minutes" min="15" max="1440" value="{every}"> minutes</label><button class="plain">Save</button></div>
-<p class="meta">Only changes are uploaded. Small changes (under 4 MB) wait up to 4 hours, so the network isn't filled with tiny pieces; Back up now sends them straight away. Checking more often than every 60 minutes sends them every time.</p></form></section>"#,
+<p class="meta">Only changes are uploaded. Small changes (under 4 MB) wait up to 4 hours, so the network isn't filled with tiny uploads; Back up now sends them straight away. Checking more often than every 60 minutes sends them every time.</p></form></section></div></div>"#,
         pick = esc(&q.pick),
     )
     .unwrap();
@@ -1316,7 +1429,10 @@ pub async fn folder_add(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<Folder
     let Some(mut state) = load(&ctx) else { return see_other("/setup") };
     let skip: Vec<String> = f.skip.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
     let msg = match autobackup::add_folder(&mut state, Path::new(f.path.trim()), skip, f.builtin.is_some()) {
-        Ok(p) => format!("Added {}. It's backed up within a minute, then on schedule.", esc(&p.display().to_string())),
+        Ok(p) => {
+            crate::activity::note(&state.dir, crate::activity::FOLDER, &format!("Added the folder {}", folder_name(&p)));
+            format!("Added {}. It's backed up within a minute, then on schedule.", esc(&p.display().to_string()))
+        }
         Err(e) => format!("Not added: {}", esc(&crate::coord::plain(&e))),
     };
     ctx.flash(&me, msg);
@@ -1742,7 +1858,7 @@ pub async fn restore_list(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
     let Some(state) = load(&ctx) else { return see_other("/setup") };
     let mut h = head("Restore", "");
     if !state.config.can_backup {
-        h.push_str(&note("This device only donates space; it holds no key to restore with."));
+        h.push_str(&note("This device only shares space; it holds no key to restore with."));
         return page(&me, &state, "Restore", "/restore", &h);
     }
     let this = state.config.device_id.clone();
@@ -2272,7 +2388,7 @@ fn restore_record(ctx: &Ctx, f: impl FnOnce(&mut RestoreJob)) {
 fn start_restore(ctx: &Ctx, state: State, r: RestoreJob) -> bool {
     let what = if r.item.is_empty() { source_name(&r.source) } else { last_name(&r.item).to_string() };
     let (id, item, dest) = (r.id.clone(), r.item.clone(), r.target.clone());
-    let ctx2 = ctx.clone();
+    let (ctx2, what2) = (ctx.clone(), what.clone());
     start_job(ctx, &format!("Restore {what}"), Some(r), async move {
         let ctx3 = ctx2.clone();
         let res = with_repo(&ctx2, &state, move |repo, key| {
@@ -2296,6 +2412,7 @@ fn start_restore(ctx: &Ctx, state: State, r: RestoreJob) -> bool {
         match res {
             Ok(Ok((s, dest, speeds))) => {
                 restore_record(&ctx2, |r| (r.files, r.bytes, r.unchanged) = (s.files, s.bytes, s.unchanged));
+                crate::activity::note(&state.dir, crate::activity::RESTORE, &format!("Restored {what2} ({} file{})", s.files, if s.files == 1 { "" } else { "s" }));
                 let plural = |n: u64, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
                 let mut lines = vec![format!(
                     "restored {} ({}) and {} to {}",
@@ -2660,22 +2777,21 @@ pub async fn restore_again(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<Csr
 
 pub async fn donating(AxState(ctx): AxState<Ctx>, me: Me, Query(q): Query<PickQuery>) -> Response {
     let Some(state) = load(&ctx) else { return see_other("/setup") };
-    let mut h = head("Donating", "");
+    let mut h = head("Space you share", "");
     if !state.config.can_donate {
-        h.push_str(&note("This device was set up to back up only; it doesn't donate space."));
-        return page(&me, &state, "Donating", "/donating", &h);
+        h.push_str(&note("This device was set up to back up only; it doesn't share space."));
+        return page(&me, &state, "Space you share", "/donating", &h);
     }
     let c = csrf_input(&me);
     let locs = Locations::open(&state.donation_locations());
+    // The ring is the same as Home's Fair share: held for others of what is offered.
     write!(
         h,
-        r#"<section class="sec"><h2>Space</h2><div class="group">
-<div class="item"><div class="item-main item-title">Offered</div><div class="item-val num">{}</div></div>
-<div class="item"><div class="item-main"><div class="item-title">Held for others</div><div class="item-sub">Other people's pieces, encrypted: nobody here can read them</div></div><div class="item-val num">{}</div></div>
-<div class="item"><div class="item-main item-title">Free</div><div class="item-val num">{}</div></div></div></section>"#,
-        size_like(locs.offered(), locs.used()),
-        size_like(locs.used(), locs.offered()),
-        size_like(locs.free(), locs.offered())
+        r#"<div class="grid2"><div class="col"><div class="card"><div class="fairc" style="margin:0">{}<div class="lines"><div class="big"><b>{}</b> offered</div><div><b>{}</b> held for others</div><div><b>{}</b> free</div></div></div><p class="meta">Other people's backup data is encrypted: nobody here can read it.</p></div>"#,
+        ring(locs.used(), locs.offered()),
+        size_text(locs.offered()),
+        size_text(locs.used()),
+        size_text(locs.free()),
     )
     .unwrap();
     h.push_str(r#"<section class="sec"><h2>Where</h2><div class="group">"#);
@@ -2693,8 +2809,8 @@ pub async fn donating(AxState(ctx): AxState<Ctx>, me: Me, Query(q): Query<PickQu
             h,
             r#"<div class="item"><div class="item-main"><div class="item-title">{p}</div><div class="item-sub">{state_txt}</div>
 <details class="more"><summary>Change or remove</summary><div class="settings">
-<form class="field" method="post" action="/donating/location">{c}<input type="hidden" name="op" value="set"><input type="hidden" name="path" value="{p}"><label>Donate <input class="short" type="number" name="gb" step="any" min="0" value="{:.2}"> GB</label><button class="plain">Change</button></form>
-<form class="field" method="post" action="/donating/location" data-confirm="Stop using this place? Its pieces move to your other places first.">{c}<input type="hidden" name="op" value="remove"><input type="hidden" name="path" value="{p}"><button class="plain">Stop donating here</button></form>
+<form class="field" method="post" action="/donating/location">{c}<input type="hidden" name="op" value="set"><input type="hidden" name="path" value="{p}"><label>Share <input class="short" type="number" name="gb" step="any" min="0" value="{:.2}"> GB</label><button class="plain">Change</button></form>
+<form class="field" method="post" action="/donating/location" data-confirm="Stop using this place? Its data moves to your other places first.">{c}<input type="hidden" name="op" value="remove"><input type="hidden" name="path" value="{p}"><button class="plain dng">Stop sharing here</button></form>
 </div></details></div><div class="item-val num">{} <span class="muted">of {}</span></div></div>"#,
             gb(l.quota),
             size_like(l.used, l.quota),
@@ -2706,24 +2822,23 @@ pub async fn donating(AxState(ctx): AxState<Ctx>, me: Me, Query(q): Query<PickQu
     let duty = state.config.repair_duty;
     let uptime = me.standing.as_ref().filter(|st| st.donating).map_or(String::new(), |st| {
         let v = if st.uptime_unknown { "not known yet".to_string() } else { format!(r#"<span class="num">{}%</span>"#, st.uptime_pct) };
-        format!(r#"<div class="item"><div class="item-main"><div class="item-title">Uptime, 30 days</div><div class="item-sub">Across the account's donating devices; it sets your <a href="/stars">stars</a></div></div><div class="item-val">{v}</div></div>"#)
+        format!(r#"<div class="item"><div class="item-main"><div class="item-title">Uptime, 30 days</div><div class="item-sub">Across the account's devices that share space; it sets your <a href="/stars">level</a></div></div><div class="item-val">{v}</div></div>"#)
     });
     write!(
         h,
-        r#"<section class="sec"><h2>Standing</h2><div class="group">{uptime}
-<div class="item"><div class="item-main"><div class="item-title">Repair duty</div><div class="item-sub">Help rebuild other people's backups when their owners are away. Uses some bandwidth; you never see their files.</div></div>
-<div class="item-val"><form class="field" method="post" action="/donating/repair-duty">{c}{}<button class="plain" name="on" value="{}">{}</button></form></div></div></div></section>
-<section class="sec"><h2>Donate space on another drive</h2><form class="card" method="post" action="/donating/location">{c}<input type="hidden" name="op" value="add">
+        r#"<section class="sec"><h2>Share space on another drive</h2><form class="card" method="post" action="/donating/location">{c}<input type="hidden" name="op" value="add">
 <div class="field"><input class="wide" type="text" name="path" value="{}" placeholder="/mnt/bigdisk/sparepact" aria-label="Folder on the drive" required><a href="/browse?then=/donating">Browse…</a></div>
-<div class="field"><label>Donate <input class="short" type="number" name="gb" step="any" min="1" required> GB</label><button>Add</button></div>
-<p class="meta">Changes pause this device's work for a moment while they're applied.</p></form></section>"#,
+<div class="field"><label>Share <input class="short" type="number" name="gb" step="any" min="1" required> GB</label><button>Add</button></div>
+<p class="meta">Changes pause this device's work for a moment while they're applied.</p></form></section></div><div class="col"><section class="sec"><h2>Your standing</h2><div class="group">{uptime}
+<div class="item"><div class="item-main"><div class="item-title">Repair duty</div><div class="item-sub">Help rebuild other people's backups when their owners are away. Uses some bandwidth; you never see their files.</div></div>
+<div class="item-val"><form class="field" method="post" action="/donating/repair-duty">{c}{}<button class="plain" name="on" value="{}">{}</button></form></div></div></div></section></div></div>"#,
+        esc(&q.pick),
         st_tag(if duty { "ok" } else { "muted" }, if duty { "On" } else { "Off" }),
         if duty { "0" } else { "1" },
         if duty { "Turn off" } else { "Turn on" },
-        esc(&q.pick),
     )
     .unwrap();
-    page(&me, &state, "Donating", "/donating", &h)
+    page(&me, &state, "Space you share", "/donating", &h)
 }
 
 #[derive(Deserialize)]
@@ -2766,7 +2881,7 @@ pub async fn donating_repair_duty(AxState(ctx): AxState<Ctx>, me: Me, Form(f): F
         .ctl
         .apply(Box::new(move |st| {
             if !st.config.can_donate {
-                bail!("this device doesn't donate space");
+                bail!("this device doesn't share space");
             }
             st.config.repair_duty = on;
             st.save_config()?;
@@ -2836,21 +2951,20 @@ pub async fn speed(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
     let c = csrf_input(&me);
     let (l, donating) = (&state.config.limits, state.config.can_donate);
     let mut h = head("Speed", "");
+    h.push_str(r#"<div class="grid2"><div class="col">"#);
     // A cap set by Sparepact (account-control-p2b.md): it lowers the limits below.
     if let Some(line) = crate::controls::cap_line(&crate::controls::Controls::load(&state.dir), now()) {
         h.push_str(&attention("warn", &esc(&line), "Your own limits below still apply when they are lower. Restores you start run at full speed.", ""));
     }
-    write!(
-        h,
+    let now_card = format!(
         r#"<div class="card"><p class="card-t">Now: {}</p><p class="meta">{}</p></div>"#,
         esc(&capital(&limits::describe_now(l, donating))),
         if state.config.can_backup {
-            "One upload and one download limit for all of Sparepact's traffic on this computer: your backups, donating and repair. Restores you start always run at full speed."
+            "One upload and one download limit for all of Sparepact's traffic on this computer: your backups, sharing and repair. Restores you start always run at full speed."
         } else {
-            "One upload and one download limit for all of Sparepact's traffic on this computer: donating and repair."
+            "One upload and one download limit for all of Sparepact's traffic on this computer: sharing and repair."
         }
-    )
-    .unwrap();
+    );
     write!(
         h,
         r#"<section class="sec"><h2>Normal limits</h2><form class="card" method="post" action="/speed/normal">{c}
@@ -2870,7 +2984,7 @@ pub async fn speed(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
             let when = format!("{} {:02}:{:02}–{:02}:{:02}", r.days.label(), r.from / 60, r.from % 60, r.to / 60, r.to % 60);
             write!(
                 h,
-                r#"<div class="item"><div class="item-main"><div class="item-title">{}</div><div class="item-sub">{}</div></div><div class="item-val"><form method="post" action="/speed/rule/remove">{c}<input type="hidden" name="n" value="{n}"><button class="plain">Remove</button></form></div></div>"#,
+                r#"<div class="item"><div class="item-main"><div class="item-title">{}</div><div class="item-sub">{}</div></div><div class="item-val"><form method="post" action="/speed/rule/remove">{c}<input type="hidden" name="n" value="{n}"><button class="plain dng">Remove</button></form></div></div>"#,
                 esc(&capital(&when)),
                 esc(&capital(&limits::rate_text(r.rate))),
                 n = i + 1
@@ -2892,6 +3006,8 @@ pub async fn speed(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
         .unwrap();
     }
     h.push_str("</section>");
+    h.push_str(r#"</div><div class="col">"#);
+    h.push_str(&now_card);
     if donating {
         let measured = coord_get::<DeviceList>(&state, "/v0/devices")
             .await
@@ -2900,14 +3016,15 @@ pub async fn speed(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
             .and_then(|d| d.serve_kbps);
         write!(
             h,
-            r#"<section class="sec"><h2>Serving others</h2><div class="group"><div class="item"><div class="item-main"><div class="item-title">How fast other people get this computer's pieces</div><div class="item-sub">{}</div></div><div class="item-val">{}</div></div></div>
-<p class="meta">Limits slow down other people's restores and backups that need this computer, so they can't go below 1 Mbps, or 2 Mbps while it donates{}. Serving speed affects which devices get new pieces, not your stars.</p></section>"#,
-            if measured.is_some() { "Measured by their devices over the last 30 days" } else { "Measured once other people's devices have fetched pieces from it" },
+            r#"<section class="sec"><h2>Serving others</h2><div class="group"><div class="item"><div class="item-main"><div class="item-title">How fast other people get data from this computer</div><div class="item-sub">{}</div></div><div class="item-val">{}</div></div></div>
+<p class="meta">Limits slow down other people's restores and backups that need this computer, so they can't go below 1 Mbps, or 2 Mbps while it shares space{}. Serving speed affects which devices get new data, not your level.</p></section>"#,
+            if measured.is_some() { "Measured by their devices over the last 30 days" } else { "Measured once other people's devices have fetched data from it" },
             measured.map_or("not measured yet".to_string(), |k| format!(r#"<span class="num">{}</span>"#, esc(&limits::mbps(Some(k))))),
             if state.config.can_backup { "; other people's transfers go first and your backups use the rest" } else { "" }
         )
         .unwrap();
     }
+    h.push_str("</div></div>");
     page(&me, &state, "Speed", "/speed", &h)
 }
 
@@ -2990,21 +3107,22 @@ pub async fn devices(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
             head("Devices", ""),
             note(&match crate::removal::load(&state.dir) {
                 Some(_) => removal_text(&state.dir).1,
-                None => format!("This device left the network on {} UTC. You can turn Sparepact off or uninstall it. Its pieces were moved to other donors first.", when(at)),
+                None => format!("This device left the network on {} UTC. You can turn Sparepact off or uninstall it. Its data was moved to other devices first.", when(at)),
             })
         );
         return page(&me, &state, "Devices", "/devices", &h);
     }
     let mut h = head("Devices", &format!(r#"<form method="post" action="/devices/link-code">{c}<button>Add a device</button></form>"#));
+    h.push_str(r#"<div class="grid2"><div class="col">"#);
     let mut devices_list: Option<DeviceList> = None;
     match coord_get::<DeviceList>(&state, "/v0/devices").await {
         Ok(list) => {
             h.push_str(r#"<section class="sec"><h2>On this account</h2><div class="group">"#);
             for d in &list.devices {
                 let does = match (d.can_backup, d.can_donate) {
-                    (true, true) => "backs up and donates",
+                    (true, true) => "backs up and shares space",
                     (true, false) => "backs up",
-                    _ => "donates",
+                    _ => "shares space",
                 };
                 let platform = match d.platform.as_str() {
                     "linux" => "Linux",
@@ -3030,7 +3148,7 @@ pub async fn devices(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
                     (
                         String::new(),
                         format!(
-                            r#"<form method="post" action="/devices/remove" data-confirm="Remove {n}? A device that backs up is removed after 24 hours; your other devices can cancel that.">{c}<input type="hidden" name="id" value="{}"><button class="plain">Remove</button></form>"#,
+                            r#"<form method="post" action="/devices/remove" data-confirm="Remove {n}? A device that backs up is removed after 24 hours; your other devices can cancel that.">{c}<input type="hidden" name="id" value="{}"><button class="plain dng">Remove</button></form>"#,
                             esc(&d.device_id),
                             n = esc(&d.name)
                         ),
@@ -3098,7 +3216,9 @@ pub async fn devices(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
         .ok(),
         _ => None,
     };
+    h.push_str(r#"</div><div class="col">"#);
     h.push_str(&account_section(&me, &state, devices_list.as_ref(), &pending, leaving.as_ref()));
+    h.push_str("</div></div>");
     page(&me, &state, "Devices", "/devices", &h)
 }
 
@@ -3115,7 +3235,7 @@ fn account_section(me: &Me, state: &State, list: Option<&DeviceList>, pending: &
         // reach it (account-control-p3.md, the gap fix), not for pieces.
         write!(
             h,
-            r#"<div class="card attn"><p class="card-t">{warn}Waiting for the account's deletion</p><p class="meta">This device holds nothing for others any more. The account is deleted on {} UTC; Sparepact then removes this device's keys and settings. Cancelling the deletion keeps it as a donor.</p></div>"#,
+            r#"<div class="card attn"><p class="card-t">{warn}Waiting for the account's deletion</p><p class="meta">This device holds nothing for others any more. The account is deleted on {} UTC; Sparepact then removes this device's keys and settings. Cancelling the deletion keeps it sharing space.</p></div>"#,
             when(d.effective_at),
             warn = mark("warn")
         )
@@ -3123,8 +3243,7 @@ fn account_section(me: &Me, state: &State, list: Option<&DeviceList>, pending: &
     } else if let Some(s) = leaving {
         write!(
             h,
-            r#"<div class="card attn"><p class="card-t">{warn}This device is leaving</p><p class="meta"><span class="num">{}</span> pieces ({}) still to move. Keep this computer on and Sparepact running while its pieces move to other donors. This page refreshes itself.</p><meta http-equiv="refresh" content="30"><div class="card-act"><form method="post" action="/leave/cancel">{c}<button class="plain">Stay on as a donor</button></form></div></div>"#,
-            count(s.pieces_left),
+            r#"<div class="card attn"><p class="card-t">{warn}This device is leaving</p><p class="meta"><span class="num">{}</span> still to move. Keep this computer on and Sparepact running while its data moves to other devices. This page refreshes itself.</p><meta http-equiv="refresh" content="30"><div class="card-act"><form method="post" action="/leave/cancel">{c}<button class="plain">Stay on and share space</button></form></div></div>"#,
             size_text(s.bytes_left),
             warn = mark("warn")
         )
@@ -3133,7 +3252,7 @@ fn account_section(me: &Me, state: &State, list: Option<&DeviceList>, pending: &
         // Leaving, but the progress call failed this time.
         write!(
             h,
-            r#"<div class="card attn"><p class="card-t">{warn}This device is leaving</p><p class="meta">Keep it on and Sparepact running while its pieces move to other donors.</p><div class="card-act"><form method="post" action="/leave/cancel">{c}<button class="plain">Stay on as a donor</button></form></div></div>"#,
+            r#"<div class="card attn"><p class="card-t">{warn}This device is leaving</p><p class="meta">Keep it on and Sparepact running while its data moves to other devices.</p><div class="card-act"><form method="post" action="/leave/cancel">{c}<button class="plain">Stay on and share space</button></form></div></div>"#,
             warn = mark("warn")
         )
         .unwrap();
@@ -3147,7 +3266,7 @@ fn account_section(me: &Me, state: &State, list: Option<&DeviceList>, pending: &
             .map_or(String::new(), |n| format!(r#"<p class="meta">{}</p>"#, esc(n)));
         write!(
             h,
-            r#"<div class="card"><p class="card-t">Leave properly</p><p class="meta">Take this device off the network. Its pieces are copied to other donors first, so nobody loses anything and your credit is kept. This can take a long time (about 9 days per TB over a 10 Mbit/s line). Keep this computer on and Sparepact running until it's done.</p>{note}<div class="acts"><form method="post" action="/leave" data-confirm="Take this device off the network? Its pieces are moved first, which can take days.">{c}<button class="plain">Leave properly</button></form></div></div>"#
+            r#"<div class="card"><p class="card-t">Leave properly</p><p class="meta">Take this device off the network. Its data is copied to other devices first, so nobody loses anything and your credit is kept. This can take a long time (about 9 days per TB over a 10 Mbit/s line). Keep this computer on and Sparepact running until it's done.</p>{note}<div class="acts"><form method="post" action="/leave" data-confirm="Take this device off the network? Its data is moved first, which can take days.">{c}<button class="plain dng">Leave properly</button></form></div></div>"#
         )
         .unwrap();
     }
@@ -3164,8 +3283,8 @@ fn account_section(me: &Me, state: &State, list: Option<&DeviceList>, pending: &
     } else if state.config.can_backup {
         write!(
             h,
-            r#"<div class="card"><p class="card-t">Delete your account</p><p class="meta">Deletes your account and everything you have backed up, for good, after 7 days. Until then everything works as normal and any of your devices can cancel. Your donating devices start moving other people's pieces away now. When the account is deleted, every one of its devices deletes the account's keys and any pieces it still holds for others (never your own files). <a href="/restore">Restore what you want to keep first</a>.</p>
-<form method="post" action="/delete-account">{c}<div class="field"><label>Type <b>{w}</b> to confirm <input class="short" name="word" pattern="{w}" required autocomplete="off"></label></div><div class="field"><label><input type="checkbox" name="understood" value="1" required> I understand my backups are deleted for good</label></div><div class="field"><button class="plain">Delete my account</button></div></form></div>"#,
+            r#"<div class="card"><p class="card-t">Delete your account</p><p class="meta">Deletes your account and everything you have backed up, for good, after 7 days. Until then everything works as normal and any of your devices can cancel. Your devices that share space start moving other people's data away now. When the account is deleted, every one of its devices deletes the account's keys and any data it still holds for others (never your own files). <a href="/restore">Restore what you want to keep first</a>.</p>
+<form method="post" action="/delete-account">{c}<div class="field"><label>Type <b>{w}</b> to confirm <input class="short" name="word" pattern="{w}" required autocomplete="off"></label></div><div class="field"><label><input type="checkbox" name="understood" value="1" required> I understand my backups are deleted for good</label></div><div class="field"><button class="plain dng">Delete my account</button></div></form></div>"#,
             w = account_actions::DELETE_WORD
         )
         .unwrap();
@@ -3190,8 +3309,7 @@ pub async fn leave_start(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<CsrfO
     .await;
     ctx.flash(&me, match r {
         Ok(s) => format!(
-            "Leaving has started: {} pieces ({:.2} GB) to move. Keep this computer on and Sparepact running until it's done.",
-            s.pieces_left,
+            "Leaving has started: {:.2} GB to move. Keep this computer on and Sparepact running until it's done.",
             s.bytes_left as f64 / 1e9
         ),
         Err(e) => format!("Not started: {}", esc(&crate::coord::plain(&e))),
@@ -3208,7 +3326,7 @@ pub async fn leave_cancel(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<Csrf
     }
     .await;
     ctx.flash(&me, match r {
-        Ok(_) => "This device stays on as a donor.".into(),
+        Ok(_) => "This device stays on and shares space.".into(),
         Err(e) => format!("Not cancelled: {}", esc(&crate::coord::plain(&e))),
     });
     see_other("/devices")
@@ -3271,9 +3389,18 @@ const LOG_LINES: usize = 200;
 /// `GET /log`: the end of this device's `agent.log` (`run --log-file`).
 pub async fn log(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
     let Some(state) = load(&ctx) else { return see_other("/setup") };
+    let t = now();
     let path = ctx.dir.join("agent.log");
     let mut h = head("Log", "");
-    match log_tail(&path, LOG_LINES) {
+    // What Sparepact did, newest first; the raw file is one level down.
+    let statuses = autobackup::Statuses::load(&state);
+    let seed = || -> Vec<(i64, String)> {
+        let st = |f: &autobackup::FolderConfig| statuses.folders.get(&autobackup::folder_key(&f.path)).cloned().unwrap_or_default();
+        state.config.folders.iter().filter_map(|f| st(f).last_ok.map(|ok| (ok, format!("Backed up {}", folder_name(&f.path))))).collect()
+    };
+    let events = crate::activity::recent(&state.dir, 100, seed);
+    write!(h, r#"<div class="col" style="max-width:860px"><section class="sec"><h2>Activity</h2>{}</section>"#, activity_rows(&events, t)).unwrap();
+    let raw = match log_tail(&path, LOG_LINES) {
         Ok(lines) => {
             // A log nothing writes to any more (the service logs elsewhere now)
             // shouldn't pass for a current one.
@@ -3282,23 +3409,20 @@ pub async fn log(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
                 .ok()
                 .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
                 .map_or("at an unknown time".to_string(), |d| ago(now(), d.as_secs() as i64));
-            write!(
-                h,
-                r#"<p class="meta">The last {} lines of <code>{}</code> (last written {}), newest at the bottom. Reload for newer ones.</p><div class="card"><pre class="log">{}</pre></div>"#,
+            format!(
+                r#"<p class="meta">The last {} lines of <code>{}</code> (last written {}), newest at the bottom. Reload for newer ones.</p><pre class="log">{}</pre>"#,
                 lines.len(),
                 esc(&path.display().to_string()),
                 esc(&written),
                 esc(&lines.join("\n"))
             )
-            .unwrap();
         }
-        Err(_) => write!(
-            h,
-            r#"<div class="card"><p class="meta">This device keeps no <code>{}</code>: its service sends the log somewhere else (<code>docker logs</code> for Docker, <code>journalctl</code> for a systemd service).</p></div>"#,
+        Err(_) => format!(
+            r#"<p class="meta">This device keeps no <code>{}</code>: its service sends the log somewhere else (<code>docker logs</code> for Docker, <code>journalctl</code> for a systemd service).</p>"#,
             esc(&path.display().to_string())
-        )
-        .unwrap(),
-    }
+        ),
+    };
+    write!(h, r#"<div class="card"><details class="more"><summary>Technical log</summary>{raw}</details></div></div>"#).unwrap();
     page(&me, &state, "Log", "/log", &h)
 }
 
@@ -3348,7 +3472,7 @@ pub async fn device_remove(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<IdF
     checked!(ctx, me, f.csrf);
     let Some(state) = load(&ctx) else { return see_other("/setup") };
     if f.id == state.config.device_id {
-        ctx.flash(&me, r#"To take this device off the network, use "Leave properly" at the bottom of this page: it moves this device's pieces first."#.into());
+        ctx.flash(&me, r#"To take this device off the network, use "Leave properly" at the bottom of this page: its data moves first."#.into());
         return see_other("/devices");
     }
     let r: Result<Option<PendingChange>> = async {
@@ -3458,6 +3582,7 @@ pub async fn new_kit(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<CsrfOnly>
     let Some(state) = load(&ctx) else { return see_other("/setup") };
     match make_kit(&state).await {
         Ok((kit, set)) => {
+            crate::activity::note(&state.dir, crate::activity::KIT, "Made a new recovery kit");
             let intro = if set.pending.is_some() {
                 "It replaces your old kit in 24 hours (your other devices can cancel that). Until then the old one still works, so keep both."
             } else {
@@ -3504,7 +3629,7 @@ fn step_label(flow: Flow, s: Step) -> &'static str {
         (Flow::Recover, Step::Kit) => "New recovery kit",
         (_, Step::Kit) => "Recovery kit",
         (_, Step::Folders) => "Folders",
-        (_, Step::Donate) => "Donate",
+        (_, Step::Donate) => "Share space",
     }
 }
 
@@ -3582,7 +3707,7 @@ fn setup_form(me: &Me, flow: Flow, f: Option<&SetupForm>, error: Option<&str>) -
         r#"<div class="field"><label class="stack">This computer's name <input class="wide" type="text" name="name" value="{name}" required maxlength="100"></label><p class="hint">Shown on Devices, so you can tell your computers apart.</p></div>"#
     );
     let backup_field = format!(
-        r#"<div class="field"><label class="check"><input type="checkbox" name="backup" value="1"{}> <span>Back up folders on this computer<br><span class="hint">Untick for a computer that only donates space, like a home server.</span></span></label></div>"#,
+        r#"<div class="field"><label class="check"><input type="checkbox" name="backup" value="1"{}> <span>Back up folders on this computer<br><span class="hint">Untick for a computer that only shares space, like a home server.</span></span></label></div>"#,
         if backup_on { " checked" } else { "" }
     );
     // Another coordinator (a test or self-hosted one): like `init --coordinator`.
@@ -3607,7 +3732,7 @@ fn setup_form(me: &Me, flow: Flow, f: Option<&SetupForm>, error: Option<&str>) -
             format!(
                 r#"<h1>Add this computer</h1><p class="lead">On a computer that's already set up, open Devices and choose "Show a code". The code works for a few minutes.</p><form class="formcard" method="post" action="/setup/join">{c}
 <div class="field"><label class="stack">Code <input class="short" type="text" name="code" value="{}" inputmode="numeric" autocomplete="off" required></label></div>
-<div class="field"><label class="stack">Recovery kit <input class="wide" type="text" name="kit" value="{}" placeholder="SPR1-…" autocomplete="off"></label><p class="hint">Needed to back up from this computer: it carries the key your backups are encrypted with. Not needed for a computer that only donates. Lost it? Make a new one on your other computer: Devices, Recovery kit.</p></div>
+<div class="field"><label class="stack">Recovery kit <input class="wide" type="text" name="kit" value="{}" placeholder="SPR1-…" autocomplete="off"></label><p class="hint">Needed to back up from this computer: it carries the key your backups are encrypted with. Not needed for a computer that only shares space. Lost it? Make a new one on your other computer: Devices, Recovery kit.</p></div>
 {name_field}{backup_field}{advanced}<div class="formacts"><button>Add this computer</button>{back}</div></form>"#,
                 v(|f| &f.code),
                 v(|f| &f.kit)
@@ -4256,7 +4381,7 @@ pub async fn setup_donate(AxState(ctx): AxState<Ctx>, me: Me, Query(q): Query<Pi
     let per = if give.fract() == 0.0 { format!("{give:.0}") } else { format!("{give:.1}") };
     let numbers = if cover > 0 {
         format!(
-            r#"<div class="split2"><div class="nums" style="margin:0"><div><b class="num">{}{}</b><span>{what}</span></div></div><div class="nums" style="margin:0"><div><b class="num">{}</b><span>donating that covers them</span></div></div></div>"#,
+            r#"<div class="split2"><div class="nums" style="margin:0"><div><b class="num">{}{}</b><span>{what}</span></div></div><div class="nums" style="margin:0"><div><b class="num">{}</b><span>shared space that covers them</span></div></div></div>"#,
             if at_least { "over " } else { "" },
             size_text(cover),
             gbt(plan.need)
@@ -4266,7 +4391,7 @@ pub async fn setup_donate(AxState(ctx): AxState<Ctx>, me: Me, Query(q): Query<Pi
     };
     let short = if cover > 0 && plan.need > plan.max {
         format!(
-            r#"<p class="meta warn" style="margin-top:var(--s4)">This disk has {} free, less than {}.</p><p class="meta">Donating {} here (keeping {} free for you) covers {} of backups. Back up fewer folders for now, or add space on another drive or another computer.</p>"#,
+            r#"<p class="meta warn" style="margin-top:var(--s4)">This disk has {} free, less than {}.</p><p class="meta">Sharing {} here (keeping {} free for you) covers {} of backups. Back up fewer folders for now, or add space on another drive or another computer.</p>"#,
             size_text(free),
             gbt(plan.need),
             gbt(plan.max),
@@ -4278,17 +4403,17 @@ pub async fn setup_donate(AxState(ctx): AxState<Ctx>, me: Me, Query(q): Query<Pi
     };
     let last = if folders > 0 { "Start backing up" } else { "Finish" };
     let inner = format!(
-        r#"{flash}<h1>Donate space in return</h1>
-<p class="lead">At your level you back up 1&nbsp;GB for every {per}&nbsp;GB you donate. Donated space holds other people's encrypted pieces; nobody here can read them.</p>
+        r#"{flash}<h1>Share space in return</h1>
+<p class="lead">At your level you back up 1&nbsp;GB for every {per}&nbsp;GB you share. Shared space holds other people's encrypted backup data; nobody here can read it.</p>
 <form class="formcard" method="post" action="/setup/donate">{c}{numbers}{short}
-<div class="field" style="margin-top:var(--s4)"><label for="where">Where</label><input class="wide" id="where" type="text" name="path" value="{place_txt}" aria-label="Folder for the donated space" data-where><a href="/browse?then=%2Fsetup%2Fdonate&amp;path={browse_at}">Browse…</a></div>
+<div class="field" style="margin-top:var(--s4)"><label for="where">Where</label><input class="wide" id="where" type="text" name="path" value="{place_txt}" aria-label="Folder for the shared space" data-where><a href="/browse?then=%2Fsetup%2Fdonate&amp;path={browse_at}">Browse…</a></div>
 <p class="hint">Pick a drive with room to spare. A whole drive gets a Sparepact folder on it.</p>
 <div data-donate data-max="{max}" data-free="{free_gb}" data-folders="{cover}" data-what="{what}" data-give="{give}">
-<div class="field" style="margin-top:var(--s4)"><label>Donate <input class="short" type="number" name="gb" min="0" max="{max}" step="1" value="{start}" data-gb> GB</label> <span class="hint">on that drive, {free_txt} free</span></div>
-<input class="range" type="range" min="0" max="{max}" step="1" value="{start}" aria-label="Donate, in GB" data-gb>
+<div class="field" style="margin-top:var(--s4)"><label>Share <input class="short" type="number" name="gb" min="0" max="{max}" step="1" value="{start}" data-gb> GB</label> <span class="hint">on that drive, {free_txt} free</span></div>
+<input class="range" type="range" min="0" max="{max}" step="1" value="{start}" aria-label="Share, in GB" data-gb>
 <div class="ends"><span>0&nbsp;GB</span><span>{max_txt}, keeping {keep_txt} free for you</span></div>
 <p class="covers" data-covers></p></div>
-<p class="hint" style="margin-top:var(--s4)">Donating sets the space aside on the drive. You can change it, or add another drive, on Donating.</p>
+<p class="hint" style="margin-top:var(--s4)">Sharing sets the space aside on the drive. You can change it, or add another drive, on Space you share.</p>
 <div class="formacts"><button>{last}</button></div></form>{DONATE_JS}"#,
         place_txt = esc(&place.display().to_string()),
         browse_at = urlenc(&place.ancestors().find(|a| a.is_dir()).unwrap_or(&place).display().to_string()),
@@ -4299,7 +4424,7 @@ pub async fn setup_donate(AxState(ctx): AxState<Ctx>, me: Me, Query(q): Query<Pi
         max_txt = gbt(plan.max),
         keep_txt = gbt(keep_gb),
     );
-    setup_page("Donate space", &rail_at(flow, &state, Step::Donate), &inner)
+    setup_page("Share space", &rail_at(flow, &state, Step::Donate), &inner)
 }
 
 /// Free space on the drive that holds `path` (or would: the nearest folder
@@ -4351,7 +4476,7 @@ pub async fn setup_donate_save(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form
     };
     let gb: f64 = f.gb.trim().parse().unwrap_or(0.0);
     if !gb.is_finite() || gb < 0.0 {
-        ctx.flash(&me, "Give the space to donate in GB (0 for none for now).".into());
+        ctx.flash(&me, "Give the space to share in GB (0 for none for now).".into());
         return see_other("/setup/donate");
     }
     let path = if f.path.trim().is_empty() { state.pieces_dir() } else { donate::place_dir(Path::new(f.path.trim())) };
@@ -4364,6 +4489,32 @@ pub async fn setup_donate_save(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_ring_fills_by_share_and_never_past_whole() {
+        let r = |used, of| super::ring(used, of);
+        assert!(r(38, 100).contains(r#"stroke-dashoffset="164""#) && r(38, 100).contains("38%"));
+        assert!(r(0, 0).contains(r#"stroke-dashoffset="264""#) && r(0, 0).contains("0%"), "nothing offered is empty, not a divide by zero");
+        assert!(r(500, 100).contains(r#"stroke-dashoffset="0""#) && r(500, 100).contains("100%"), "over is capped at the whole ring");
+        // Negative control: the share is real, so a different share draws a different ring.
+        assert_ne!(r(38, 100), r(39, 100));
+        assert!(r(u64::MAX, u64::MAX).contains("100%"), "no overflow on huge numbers");
+    }
+
+    #[test]
+    fn durations_ahead_read_as_minutes_then_hours() {
+        assert_eq!(super::in_time(48 * 60), "in 48\u{a0}min");
+        assert_eq!(super::in_time(108 * 60), "in 1 h 48 min");
+        assert_eq!(super::in_time(-5), "in 0\u{a0}min");
+    }
+
+    #[test]
+    fn activity_rows_escape_text_and_say_when_empty() {
+        let e = crate::activity::Event { at: 1_000, kind: "warn".into(), text: "<b>x</b> & y".into() };
+        let h = super::activity_rows(&[e], 1_060);
+        assert!(h.contains("&lt;b&gt;x&lt;/b&gt; &amp; y") && !h.contains("<b>x</b>"), "{h}");
+        assert!(super::activity_rows(&[], 0).contains("Nothing yet"));
+    }
+
     use super::*;
 
     /// Browse goes up to the folder above, from a Windows drive's top to the
@@ -4408,7 +4559,7 @@ mod tests {
         assert_eq!(Flow::Join.steps(true), [Step::Folders, Step::Donate]);
         assert_eq!(Flow::Recover.steps(true), [Step::Kit, Step::Donate]);
         let r = rail(Flow::Join, true, 2);
-        assert!(r.contains("<li class=\"done\"><i>\u{2713}</i><span>This computer") && r.contains(r#"aria-current="step"><i>3</i><span>Donate"#), "{r}");
+        assert!(r.contains("<li class=\"done\"><i>\u{2713}</i><span>This computer") && r.contains(r#"aria-current="step"><i>3</i><span>Share space"#), "{r}");
         let tmp = tempfile::tempdir().unwrap();
         assert_eq!(setup::pending_step(tmp.path()), None);
         setup::set_step(tmp.path(), Some((Flow::Recover, Step::Donate))).unwrap();
@@ -4601,9 +4752,9 @@ mod tests {
     fn attention_titles_stay_uncoloured() {
         // design/DESIGN.md 2026-11-08: the icon carries warn or bad, the
         // title keeps the text colour; `attn` moves the button on phones.
-        let c = attention("warn", "Over <limit>", "Why", &link_button("/donating", "Donate more"));
+        let c = attention("warn", "Over <limit>", "Why", &link_button("/donating", "Share more space"));
         assert!(c.starts_with(r#"<div class="card attn"><p class="card-t"><svg class="mark mark-warn warn""#), "{c}");
-        assert!(c.contains("</svg>Over &lt;limit&gt;</p>") && c.ends_with(r#"<p class="meta">Why</p><div class="card-act"><a class="button plain" href="/donating">Donate more</a></div></div>"#), "{c}");
+        assert!(c.contains("</svg>Over &lt;limit&gt;</p>") && c.ends_with(r#"<p class="meta">Why</p><div class="card-act"><a class="button plain" href="/donating">Share more space</a></div></div>"#), "{c}");
         assert!(!attention("warn", "T", "Why", "").contains("card-act"));
         assert!(attention("", "News", "", "").contains(r#"<p class="card-t">News</p>"#));
         assert!(attention("bad", "Gone", "", "").contains("mark-bad bad"));

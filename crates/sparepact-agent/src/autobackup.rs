@@ -836,6 +836,24 @@ pub fn record(st: &mut FolderStatus, outcome: &Result<RunResult>, started: i64, 
     }
 }
 
+/// A line in the activity list for a run's outcome: a backup that changed
+/// something, or the first failure of a streak (not every retry). A run that
+/// found nothing new, or that waited for another backup, says nothing.
+fn activity_for(dir: &Path, folder: &Path, outcome: &Result<RunResult>, failures: u32) {
+    let name = folder.file_name().map_or_else(|| folder.display().to_string(), |n| n.to_string_lossy().into_owned());
+    match outcome {
+        Ok(r) if r.stats.new_snapshot => {
+            let changed = r.stats.packed_files;
+            let text = if changed > 0 { format!("Backed up {changed} changed file{} in {name}", if changed == 1 { "" } else { "s" }) } else { format!("Backed up {name}") };
+            crate::activity::note(dir, crate::activity::BACKUP, &text);
+        }
+        Err(e) if !busy_err(e) && failures == 1 => {
+            crate::activity::note(dir, crate::activity::WARN, &format!("{name} couldn't back up: {}", plain(e)));
+        }
+        _ => {}
+    }
+}
+
 /// Records an automatic run that held small changes back: checked, but not
 /// a good backup (`last_ok` stays). It looks again after the interval, or
 /// when the changes are due, whichever comes first.
@@ -991,6 +1009,7 @@ async fn tick(dir: &Path, standing: &SharedStanding) -> Result<()> {
             } else {
                 record(st, &outcome, t, now(), interval);
                 ran |= outcome.is_ok();
+                activity_for(&state.dir, &f.path, &outcome, st.failures);
             }
             match &outcome {
                 Ok(r) if r.stats.new_snapshot => {
@@ -1172,7 +1191,9 @@ pub async fn run_now(
             let t = now();
             let started = outcome.as_ref().map_or(t, |r| r.started);
             let mut statuses = Statuses::load(state);
-            record(statuses.folders.entry(folder_key(&f.path)).or_default(), &outcome, started, t, interval);
+            let st = statuses.folders.entry(folder_key(&f.path)).or_default();
+            record(st, &outcome, started, t, interval);
+            activity_for(&state.dir, &f.path, &outcome, st.failures);
             if let Err(e) = statuses.save(state) {
                 warn!("saving backup status: {e:#}");
             }

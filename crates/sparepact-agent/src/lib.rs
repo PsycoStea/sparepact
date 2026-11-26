@@ -16,6 +16,7 @@ pub mod helper;
 pub mod donate;
 pub mod claim;
 pub mod controls;
+pub mod activity;
 pub mod journal;
 pub mod limits;
 pub mod locations;

@@ -246,7 +246,7 @@ async fn donated_space_changes_go_through_the_service() {
     });
     let cookie = login(&app, &secret).await;
     let page = r_body(&app, &cookie, "/donating").await;
-    assert!(page.contains("Donating") && page.contains("Repair duty"));
+    assert!(page.contains("Space you share") && page.contains("Repair duty"));
     let csrf = csrf_of(&page);
     // Repair duty off, then a second place to donate.
     req(&app, "POST", "/donating/repair-duty", HOST, Some(&cookie), &[("csrf", &csrf), ("on", "0")]).await;
@@ -269,11 +269,11 @@ async fn speed_limits_and_rules_with_the_floor() {
     let (app, secret, _rx) = app(&dir);
     let cookie = login(&app, &secret).await;
     let page = r_body(&app, &cookie, "/speed").await;
-    assert!(page.contains("Now: Unlimited") && page.contains("can't go below 1 Mbps, or 2 Mbps while it donates"));
+    assert!(page.contains("Now: Unlimited") && page.contains("can't go below 1 Mbps, or 2 Mbps while it shares space"));
     let csrf = csrf_of(&page);
     // Below the floor while donating: refused with the reason.
     req(&app, "POST", "/speed/normal", HOST, Some(&cookie), &[("csrf", &csrf), ("up", "1"), ("down", "")]).await;
-    assert!(r_body(&app, &cookie, "/speed").await.contains("Not saved: while this device donates"));
+    assert!(r_body(&app, &cookie, "/speed").await.contains("Not saved: while this device shares space"));
     assert!(State::load(&dir).unwrap().config.limits.is_default());
     req(&app, "POST", "/speed/normal", HOST, Some(&cookie), &[("csrf", &csrf), ("up", "10"), ("down", "")]).await;
     let rule = [("csrf", csrf.as_str()), ("days", "weekdays"), ("from", "07:00"), ("to", "18:00"), ("up", "2.5"), ("down", "20")];
@@ -587,15 +587,15 @@ async fn a_device_that_has_left_says_so_instead_of_asking_the_coordinator() {
 }
 
 #[tokio::test]
-async fn the_stars_badge_and_page_show_the_last_check_in() {
+async fn the_level_badge_and_page_show_the_last_check_in() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("state");
     set_up(&dir, true);
     let (ctl, _rx) = ServiceCtl::channel();
     let (app, secret, ctx) = sparepact_agent::app::test_router_ctx(dir.clone(), ctl, PORT).unwrap();
     let cookie = login(&app, &secret).await;
-    // No check-in yet: no badge, and the Stars page says why.
-    assert!(!r_body(&app, &cookie, "/devices").await.contains(r#"class="starbadge""#));
+    // No check-in yet: no badge, and the Level page says why.
+    assert!(!r_body(&app, &cookie, "/devices").await.contains(r#"class="lvlbadge""#));
     assert!(r_body(&app, &cookie, "/stars").await.contains("first check-in"));
     *ctx.standing.lock().unwrap() = Some(sparepact_protocol::Standing {
         stars: 3,
@@ -606,9 +606,9 @@ async fn the_stars_badge_and_page_show_the_last_check_in() {
         ratio: "2:1".into(),
         ..Default::default()
     });
-    // Every page carries the badge; it opens the Stars page.
+    // Every page carries the badge; it opens the Level page.
     let page = r_body(&app, &cookie, "/devices").await;
-    assert!(page.contains(r#"href="/stars" aria-label="3 of 5 stars, Established. Star details""#), "{page}");
+    assert!(page.contains(r#"href="/stars" aria-label="Level 3, Established. Level details""#), "{page}");
     // A folder, so Home offers "Back up now".
     let docs = tmp.path().join("Documents");
     std::fs::create_dir_all(&docs).unwrap();
@@ -661,8 +661,9 @@ async fn the_stars_badge_and_page_show_the_last_check_in() {
         st.donating_since = Some(since);
     }
     let stars = r_body(&app, &cookie, "/stars").await;
-    assert!(stars.contains(r#"Next star: <span class="lvl">Trusted</span> in <span class="num">47</span>"#), "{stars}");
-    assert!(stars.contains("73 of 120 days donating") && stars.contains("5 backup devices") && stars.contains("More backup per GB donated"), "{stars}");
+    assert!(stars.contains(r#"Next level: <span class="lvl">Trusted</span> in <span class="num">47</span>"#), "{stars}");
+    assert!(stars.contains("73 of 120 days sharing space") && stars.contains("5 backup devices") && stars.contains("More backup per GB shared"), "{stars}");
+    assert!(stars.contains(r#"<b class="num">73</b>of 120 days"#) && !stars.contains(r#"class="bar""#), "the days ring, not a bar: {stars}");
     assert!(stars.contains("All levels") && stars.contains("you have 6 days to bring it back up") && stars.contains("after 40 days without another strike"), "{stars}");
     // Uptime under what the next star needs: the days alone won't bring it.
     ctx.standing.lock().unwrap().as_mut().unwrap().uptime_pct = 91;
@@ -719,7 +720,7 @@ async fn setup_resumes_at_its_step() {
     // Where the desktop app says it saved the kit: hidden until it does.
     assert!(page.contains(r#"<p class="hint noprint" id="kitsaved" role="status" hidden></p>"#) && page.contains("window.sparepactSaved = (path, error)"), "{page}");
     // The rail: Account done, the kit now, then folders and donate.
-    assert!(page.contains(r#"<li class="done"><i>"#) && page.contains(r#"aria-current="step"><i>2</i><span>Recovery kit"#) && page.contains("<span>Donate</span>"));
+    assert!(page.contains(r#"<li class="done"><i>"#) && page.contains(r#"aria-current="step"><i>2</i><span>Recovery kit"#) && page.contains("<span>Share space</span>"));
     let csrf = csrf_of(&page);
     let r = req(&app, "POST", "/setup/kit", HOST, Some(&cookie), &[("csrf", &csrf)]).await;
     assert_eq!(r.location.as_deref(), Some("/setup/kit"), "no tick, no step");
@@ -881,9 +882,9 @@ async fn sparepacts_own_controls_show_on_home_stars_and_speed() {
     let home = r_body(&app, &cookie, "/").await;
     assert!(home.contains("Moved to another account") && home.contains("Backups are off"), "the move: {home}");
     assert!(home.contains("Backups paused by Sparepact") && home.contains("AR-2"), "the backup pause: {home}");
-    assert!(home.contains("unless Sparepact clears it first") && !home.contains("Keep your donating devices on"), "a warning from Sparepact: {home}");
+    assert!(home.contains("unless Sparepact clears it first") && !home.contains("Keep your devices that share space on"), "a warning from Sparepact: {home}");
     let stars = r_body(&app, &cookie, "/stars").await;
-    assert!(stars.contains("Set by Sparepact until") && !stars.contains("Next star"), "pinned: {stars}");
+    assert!(stars.contains("Set by Sparepact until") && !stars.contains("Next level"), "pinned: {stars}");
 }
 
 /// A request from the desktop app's tray: `Authorization: Bearer <secret>`.
@@ -968,4 +969,75 @@ async fn the_tray_reads_homes_verdict_with_the_apps_secret_only() {
     // Back up now from the tray starts the app's own task, as the page's button does.
     assert_eq!(tray_req(&app, "POST", "/tray/backup-now", HOST, Some(&secret)).await.status, StatusCode::ACCEPTED);
     assert_eq!(ctx.job.lock().unwrap().as_ref().map(|j| j.title.clone()).as_deref(), Some("Back up now"));
+}
+
+/// Round 4 (design/DESIGN.md): Home says the files are safe and keeps the
+/// fact under it; the screens speak of space you share and levels, not
+/// donating, pieces or stars; Recent activity and the Log show what happened.
+#[tokio::test]
+async fn home_says_the_files_are_safe_and_the_screens_use_the_new_words() {
+    use sparepact_agent::autobackup::{FolderConfig, FolderStatus, Statuses, folder_key};
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("state");
+    set_up(&dir, true);
+    let docs = tmp.path().join("Documents");
+    std::fs::create_dir_all(&docs).unwrap();
+    let mut state = State::load(&dir).unwrap();
+    state.config.folders.push(FolderConfig { path: docs.clone(), skip: Vec::new(), builtin_skips: true });
+    state.save_config().unwrap();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    let mut st = Statuses::default();
+    st.folders.insert(folder_key(&docs), FolderStatus { last_ok: Some(now - 600), last_try: Some(now - 600), next_run: Some(now + 3000), files: 9, bytes: 5_000_000, ..Default::default() });
+    st.save(&state).unwrap();
+    sparepact_agent::activity::note(&dir, "backup", "Backed up 3 changed files in <Documents>");
+
+    let (ctl, _rx) = ServiceCtl::channel();
+    let (app, secret, ctx) = sparepact_agent::app::test_router_ctx(dir.clone(), ctl, PORT).unwrap();
+    let cookie = login(&app, &secret).await;
+    *ctx.standing.lock().unwrap() = Some(sparepact_protocol::Standing { stars: 2, earned: 2, donating: true, backup_device_limit: 4, ratio: "2:1".into(), ..Default::default() });
+    let home = r_body(&app, &cookie, "/").await;
+    // All well: the reassurance first, the fact under it, the numbers beside it.
+    assert!(home.contains("<h1>Your files are safe</h1>") && home.contains("Documents backed up"), "{home}");
+    assert!(home.contains("Last backup") && home.contains(">Protected<") && home.contains(">Next backup<"), "{home}");
+    assert!(home.contains(">Recent activity<") && home.contains("Backed up 3 changed files in &lt;Documents&gt;"), "activity is escaped: {home}");
+    assert!(home.contains(r#"class="lvlbadge""#) && home.contains("Level <b>2</b> · "), "{home}");
+    // Negative control: a failing folder is not "safe".
+    let mut bad = Statuses::default();
+    bad.folders.insert(folder_key(&docs), FolderStatus { last_try: Some(now), last_error: Some("no access".into()), failures: 1, ..Default::default() });
+    bad.save(&State::load(&dir).unwrap()).unwrap();
+    let home = r_body(&app, &cookie, "/").await;
+    assert!(!home.contains("Your files are safe") && home.contains("Documents couldn&#39;t back up") && home.contains("Check the folder"), "{home}");
+
+    // No page uses the old words (text and attributes alike).
+    for path in ["/", "/folders", "/restore", "/donating", "/speed", "/devices", "/stars", "/log"] {
+        let page = r_body(&app, &cookie, path).await;
+        // The words people read, in text and attributes; the addresses (/donating, /stars) stay.
+        let text = (page.split("<style>").next().unwrap_or("").to_string() + page.split("</style>").nth(1).unwrap_or("")).replace("/donating", "/space-address").replace("/stars", "/level-address").replace("/pieces", "/data-folder");
+        for old in ["Donating", "donating", "Donate", "donate ", "pieces", "piece ", "star badge", "Stars", " stars", "starbadge"] {
+            assert!(!text.contains(old), "{path} still says {old:?}");
+        }
+    }
+    // The Level page: the ladder in levels, the days ring (not a bar).
+    let level = r_body(&app, &cookie, "/stars").await;
+    assert!(level.contains("<h1>Level</h1>") && level.contains(r#"Level 2 · <span class="lvl">Reliable</span>"#), "{level}");
+    // The Log: activity first, the raw file one level down.
+    let log = r_body(&app, &cookie, "/log").await;
+    assert!(log.contains("<h2>Activity</h2>") && log.contains("Technical log") && log.contains("Backed up 3 changed files"), "{log}");
+}
+
+/// The ring is the same on Home and Space you share; nothing offered is an
+/// empty ring, and more than offered fills it but never past 100%.
+#[tokio::test]
+async fn space_you_share_has_the_same_ring_as_home() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("state");
+    set_up(&dir, true);
+    let (ctl, _rx) = ServiceCtl::channel();
+    let (app, secret, _ctx) = sparepact_agent::app::test_router_ctx(dir.clone(), ctl, PORT).unwrap();
+    let cookie = login(&app, &secret).await;
+    let page = r_body(&app, &cookie, "/donating").await;
+    assert!(page.contains(r#"class="ringw""#) && page.contains(r#"stroke-dasharray="264""#) && page.contains(" offered</div>"), "{page}");
+    assert!(page.contains("<h1>Space you share</h1>") && page.contains("Share space on another drive"), "{page}");
+    // Nothing is held yet: an empty ring (the whole 264 left undrawn), not a full one.
+    assert!(page.contains(r#"stroke-dashoffset="264""#) && page.contains("<b class=\"num\">0%</b>"), "{page}");
 }

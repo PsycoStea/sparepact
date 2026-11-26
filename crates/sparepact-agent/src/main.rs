@@ -1000,7 +1000,7 @@ async fn real_main() -> Result<()> {
                     Ok(AccountStatus { standing: Some(st), .. }) => sparepact_agent::autobackup::keep_days(st.stars),
                     _ => {
                         let days = sparepact_agent::autobackup::LONGEST_KEEP_DAYS;
-                        println!("couldn't get this account's stars: keeping {days} days");
+                        println!("couldn't get this account's level: keeping {days} days");
                         days
                     }
                 },
