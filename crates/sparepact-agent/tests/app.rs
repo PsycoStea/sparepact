@@ -994,6 +994,9 @@ async fn home_says_the_files_are_safe_and_the_screens_use_the_new_words() {
     let (ctl, _rx) = ServiceCtl::channel();
     let (app, secret, ctx) = sparepact_agent::app::test_router_ctx(dir.clone(), ctl, PORT).unwrap();
     let cookie = login(&app, &secret).await;
+    // No standing yet (the coordinator can't be reached): the ring says what it knows, no verdict.
+    let home = r_body(&app, &cookie, "/").await;
+    assert!(home.contains("<h2>Fair share</h2>") && home.contains("class=\"ringw\"") && !home.contains("You're all square"), "no verdict without standing: {home}");
     *ctx.standing.lock().unwrap() = Some(sparepact_protocol::Standing { stars: 2, earned: 2, donating: true, backup_device_limit: 4, ratio: "2:1".into(), ..Default::default() });
     let home = r_body(&app, &cookie, "/").await;
     // All well: the reassurance first, the fact under it, the numbers beside it.
@@ -1001,6 +1004,7 @@ async fn home_says_the_files_are_safe_and_the_screens_use_the_new_words() {
     assert!(home.contains("Last backup") && home.contains(">Protected<") && home.contains(">Next backup<"), "{home}");
     assert!(home.contains(">Recent activity<") && home.contains("Backed up 3 changed files in &lt;Documents&gt;"), "activity is escaped: {home}");
     assert!(home.contains(r#"class="lvlbadge""#) && home.contains("Level <b>2</b> · "), "{home}");
+    assert!(home.contains("You're all square"), "with standing in hand the verdict shows: {home}");
     // Negative control: a failing folder is not "safe".
     let mut bad = Statuses::default();
     bad.folders.insert(folder_key(&docs), FolderStatus { last_try: Some(now), last_error: Some("no access".into()), failures: 1, ..Default::default() });

@@ -2,8 +2,8 @@
 //! activity" and the Log screen (design/DESIGN.md, Round 4).
 //!
 //! One JSON line per event in `activity.jsonl` in the state folder. Only
-//! names the app already shows (a folder, a device) go in; never file names or
-//! keys. The list is kept short: past [`TRIM_AT`] bytes the oldest lines are
+//! names the app already shows go in (a folder, a device, the file or folder
+//! chosen in a restore); never keys or file contents. The list is kept short: past [`TRIM_AT`] bytes the oldest lines are
 //! dropped, leaving the newest [`KEEP`].
 //!
 //! The writers all run in the service's own process (the backup loop and the

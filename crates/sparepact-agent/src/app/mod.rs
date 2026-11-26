@@ -622,11 +622,11 @@ form.inline{display:inline}label{margin-right:10px}
 input[type=checkbox],input[type=radio]{accent-color:var(--text)}button[disabled]{opacity:.45;cursor:not-allowed}button[disabled]:active{transform:none}
 .lead{color:var(--muted);margin:var(--s2) 0 var(--s5);max-width:60ch}
 .choices{display:grid;gap:var(--s3)}
-a.choice{display:flex;gap:var(--s4);align-items:flex-start;background:var(--surface);color:var(--text);border-radius:var(--r);padding:var(--s4) var(--s5);text-decoration:none}
+a.choice{display:flex;gap:var(--s4);align-items:flex-start;background:var(--surface);color:var(--text);border:var(--card-bw) solid var(--line);border-radius:var(--card-r);padding:var(--s4) var(--s5);text-decoration:none}
 a.choice:hover{box-shadow:inset 0 0 0 1px var(--line)}
 .choice svg{width:22px;height:22px;flex:none;margin-top:2px;color:var(--muted)}
 .choice b{display:block;font-weight:600;font-size:var(--fs-lg)}.choice span{color:var(--muted);font-size:var(--fs-sm)}
-.formcard{background:var(--surface);border-radius:var(--r);padding:var(--s5)}.formcard .field + .field{margin-top:var(--s3)}
+.formcard{background:var(--surface);border:var(--card-bw) solid var(--line);border-radius:var(--card-r);padding:var(--s5)}.formcard .field + .field{margin-top:var(--s3)}
 .formcard label.stack{font-weight:500;font-size:var(--fs-sm)}.formcard label.stack input{font-size:var(--fs-md);font-weight:400}
 .formcard.list{padding:var(--s2) 0}
 .hint{font-size:var(--fs-sm);color:var(--muted);margin:2px 0 0}
@@ -660,7 +660,7 @@ label.check{display:flex;gap:var(--s3);align-items:flex-start;margin:0}.check in
 .toolbar{display:flex;gap:var(--s3);align-items:center;flex-wrap:wrap;margin:0 0 var(--s3)}
 .toolbar label{margin:0;font-size:var(--fs-sm);color:var(--muted)}.toolbar select{font-size:var(--fs-sm)}
 .toolbar input[type=search]{flex:1;min-width:10em}
-.rows .item{position:relative;border-radius:0}.rows .item:hover{background:var(--bg)}
+.rows .item{position:relative;border-radius:0;padding-left:var(--s3);padding-right:var(--s3);margin:0 calc(-1 * var(--s3))}.rows .item:hover{background:var(--bg)}
 .rows .item:has(> a.pick[aria-current=true]){background:var(--bg);box-shadow:inset 3px 0 var(--accent)}
 .rows a.pick{flex:1;min-width:0;display:flex;gap:var(--s3);align-items:center;text-decoration:none}
 .rows a.pick::after{content:"";position:absolute;inset:0}

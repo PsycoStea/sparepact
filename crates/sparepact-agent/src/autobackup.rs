@@ -1267,6 +1267,23 @@ pub fn describe(state: &State, t: i64) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_failure_streak_logs_once_and_a_busy_lock_never() {
+        let d = std::env::temp_dir().join(format!("sp-act-streak-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let docs = std::path::Path::new("/home/maya/Documents");
+        // First failure: one line saying which folder and why.
+        super::activity_for(&d, docs, &Err(anyhow::anyhow!("no access")), 1);
+        let first = crate::activity::recent(&d, 10, Vec::new);
+        assert_eq!(first.len(), 1);
+        assert!(first[0].text.starts_with("Documents couldn't back up") && first[0].kind == crate::activity::WARN, "{:?}", first[0]);
+        // The retries after it say nothing, and a held lock is not a failure.
+        super::activity_for(&d, docs, &Err(anyhow::anyhow!("no access")), 2);
+        super::activity_for(&d, docs, &Err(anyhow::anyhow!("another backup or prune is running")), 1);
+        assert_eq!(crate::activity::recent(&d, 10, Vec::new).len(), 1, "no spam, no busy line");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
     use super::*;
 
     #[test]

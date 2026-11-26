@@ -662,10 +662,17 @@ pub async fn home(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
         _ => None,
     };
     if let Some((used, of, lines)) = ring_lines {
-        let head = if over { "Over the backup allowance" } else if building { "Your allowance is building up" } else { "You're all square" };
+        // A verdict only with the account's standing in hand and a device that
+        // backs up: without them the ring says what it knows and nothing more.
+        let head = if standing.is_none() || !backups {
+            String::new()
+        } else {
+            let t = if over { "Over the backup allowance" } else if building { "Your allowance is building up" } else { "You're all square" };
+            format!("<b>{t}</b>")
+        };
         write!(
             fair,
-            r#"<div class="hd"><h2>Fair share</h2><a class="lnk" href="/donating">Details ›</a></div><b>{head}</b>{}<div class="fairc">{}<div class="lines">{lines}</div></div>"#,
+            r#"<div class="hd"><h2>Fair share</h2><a class="lnk" href="/donating">Details ›</a></div>{head}{}<div class="fairc">{}<div class="lines">{lines}</div></div>"#,
             allowance_line.as_deref().map_or(String::new(), |l| format!(r#"<p class="meta">{}</p>"#, esc(l))),
             ring(used, of),
         )

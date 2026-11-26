@@ -358,7 +358,7 @@ impl Locations {
             let to = self.begin_store(n);
             self.locs[from].online = saved;
             let to =
-                to.map_err(|_| anyhow::anyhow!("not enough room elsewhere: moved {moved} pieces before running out"))?;
+                to.map_err(|_| anyhow::anyhow!("not enough room elsewhere: only part of the data was moved before running out"))?;
             let (src, dst) = (self.piece_path(from, &block, idx), self.piece_path(to, &block, idx));
             let copied = fs::create_dir_all(dst.parent().unwrap())
                 .and_then(|_| fs::copy(&src, &dst))
@@ -366,7 +366,7 @@ impl Locations {
             if let Err(e) = copied {
                 let _ = fs::remove_file(&dst);
                 self.abort_store(to, n);
-                bail!("moving piece {}/{idx}: {e}", &block[..8.min(block.len())]);
+                bail!("moving data ({}/{idx}): {e}", &block[..8.min(block.len())]);
             }
             let _ = fs::remove_file(&src);
             let _ = fs::remove_dir(src.parent().unwrap());
