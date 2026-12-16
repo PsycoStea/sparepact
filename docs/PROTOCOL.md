@@ -1,6 +1,6 @@
 # Sparepact Coordinator Protocol (v0)
 
-> Status: **v0**, alpha, as served on 2026-11-02. This is the published spec referred to in DESIGN.md §8: the coordinator's code is separate, but anything that speaks this protocol can talk to it. The [`sparepact-protocol`](../crates/sparepact-protocol) crate is normative for every request and response body: its types list the fields, and this document names only the ones that change behaviour.
+> Status: **v0**, alpha, as served on 2026-12-16 (with the security-audit fixes). This is the published spec referred to in DESIGN.md §8: the coordinator's code is separate, but anything that speaks this protocol can talk to it. The [`sparepact-protocol`](../crates/sparepact-protocol) crate is normative for every request and response body: its types list the fields, and this document names only the ones that change behaviour.
 
 The coordinator only handles **metadata**: accounts, devices, where pieces are, and snapshot pointers. File data never passes through it. Pieces travel device-to-device over iroh (see "Piece protocol").
 
@@ -227,7 +227,7 @@ Between check-ins a device keeps one signed `POST /v0/wait` open, so an admin's 
    - **A target that can't be reached:** `POST /v0/placements` again with `replace` (the indices that couldn't be sent) and `exclude` (devices this run couldn't reach). Only those indices get new targets and tickets; the others keep theirs, and count against the placement limits. The allowance isn't checked again, but a freeze or an admin's pause of the device's backups refuses it (403), as for a new placement. 409 if the block has no current placement or is already committed, 400 for duplicate or out-of-range indices or all 16, 503 if no eligible donor is left. `exclude` (at most 256 devices) also works on a block's first placement.
 4. `POST /v0/blocks/{id}` with all 16 `{index, device_id, piece_hash, receipt}`. The coordinator checks every receipt against its donor's key and that the donor is the one placement chose. An unused placement expires after an hour.
    - `piece_len` must be from 1 byte to 1 GiB and the same as the placement was made for (400 otherwise).
-   - The allowance is checked again, one commit per account at a time, so blocks placed together can't all commit past it: 403 "over your allowance…" (a repack block keeps its margin).
+   - When credit is enforced, the allowance is checked again, one commit per account at a time, so blocks placed together can't all commit past it: 403 "over your allowance…" (a repack block keeps its margin).
    - 409 for a deleted block's ID.
 
 ### Restoring a block
@@ -275,7 +275,7 @@ Each result has a **class** (`ChallengeResult.class`), which is what counts (doc
 | **durability** | The device says it doesn't hold the piece, or the proof doesn't verify; or a re-check is late again, or is reported unavailable or missing again ("…, twice") | The piece is lost (repair starts) and a **burst** of extra checks follows (`CheckinResponse.challenges` may hold several) |
 | **void** | The block was deleted, or the piece stopped being the device's to prove for another reason (e.g. moved or repaired elsewhere) | None |
 
-**Reporting a piece away doesn't void its check.** Reconcile settles every open check on a piece it marks unavailable or missing at once, on the coordinator's clock, as above. Answering such a check afterwards gets **409** "challenge already answered or expired". An unplugged drive that comes back costs nothing: its pieces are re-checked and pass.
+**Reporting a piece away doesn't void its check.** Reconcile settles every open check on a piece it marks unavailable or missing at once, on the coordinator's clock, as above. Answering such a check afterwards gets **409** "challenge already answered or expired". A drive that was unplugged and comes back, and stays back, costs no star: the pieces whose checks it missed are re-checked once and pass. A drive that is offline again at that re-check gets durability for the piece (lost and repaired, with a burst on the rest).
 
 **A burst** is judged when its checks are done. While pieces it hasn't checked yet are only unavailable, it waits for them (or for the offline grace) instead of being judged early. A burst check dodged by unavailability counts as checked and owes its re-check; a dodged re-check counts as missing. If the device leaves or is removed first, every unchecked one counts as missing; so does an unanswered burst check.
 - **Minor** (few missing): no strike.

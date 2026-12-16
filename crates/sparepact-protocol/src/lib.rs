@@ -260,7 +260,9 @@ pub mod transfer_kind {
 /// At most this many transfer reports per check-in.
 pub const MAX_TRANSFER_REPORTS: usize = 200;
 
-/// How other devices reach this one over iroh.
+/// How other devices reach this one over iroh. The coordinator keeps at
+/// most 64 valid `ip:port` addresses and an `http(s)` relay URL of at most
+/// 256 bytes, and drops the rest.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DialInfo {
     pub relay_url: Option<String>,
@@ -305,12 +307,15 @@ pub struct PieceAddr {
 /// `POST /v0/checkin`, every few minutes from every device.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CheckinRequest {
-    /// Space this device offers to the network (donors), in bytes.
+    /// Space this device offers to the network (donors), in bytes. The
+    /// coordinator counts at most 64 TB.
     pub offered_bytes: u64,
-    /// Of that, still free.
+    /// Of that, still free (counted up to `offered_bytes`).
     pub free_bytes: u64,
     pub dial: DialInfo,
     /// Pieces from earlier `delete_pieces` lists that have now been deleted.
+    /// The coordinator applies at most 5,000 per check-in; the rest stay
+    /// queued and are listed again.
     pub deleted: Vec<PieceAddr>,
     pub client_version: String,
     /// This device will do repair duty: rebuild blocks of other accounts whose
@@ -349,7 +354,8 @@ pub struct CheckinResponse {
     /// The public address the coordinator saw (used for placement rules).
     pub observed_ip: String,
     /// Pieces this device holds that their owner deleted: remove, then
-    /// report them in `deleted` on a later check-in.
+    /// report them in `deleted` on a later check-in. Never a piece the
+    /// coordinator records this device as holding.
     pub delete_pieces: Vec<PieceAddr>,
     pub next_checkin_secs: u32,
     /// Storage checks to answer now (`POST /v0/challenges/{id}`).
@@ -450,7 +456,8 @@ pub struct ChallengeAnswer {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ChallengeResult {
-    /// "pass", "fail" or "void" (the block was deleted meanwhile; no penalty).
+    /// "pass", "fail" or "void" (the block was deleted meanwhile, or the
+    /// piece is no longer this device's to prove; no penalty).
     pub result: String,
     pub reason: Option<String>,
     /// See [`check_class`]. Older coordinators don't send it.
@@ -467,7 +474,10 @@ pub mod check_class {
     /// Missing or a bad proof: starts a burst of extra checks, which may end
     /// in a strike.
     pub const DURABILITY: &str = "durability";
-    /// Doesn't count (the block was deleted, or the piece already reported).
+    /// Doesn't count (the block was deleted, or the piece is no longer the
+    /// device's to prove, e.g. moved). A piece the device reports
+    /// unavailable or missing after the check was issued is not void: that
+    /// is availability with a re-check, and twice is durability.
     pub const VOID: &str = "void";
 }
 
@@ -678,7 +688,8 @@ impl BlockKind {
 pub struct PlacementRequest {
     pub block_id: String,
     pub kind: BlockKind,
-    /// Size of each piece, including its footer.
+    /// Size of each piece, including its footer: 1 byte to 1 GiB. The
+    /// commit must send the same length.
     pub piece_len: u64,
     /// Each piece's hash, index order: the coordinator signs them into the
     /// store tickets, so donors only accept exactly these pieces.
