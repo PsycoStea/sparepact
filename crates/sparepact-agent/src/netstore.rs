@@ -1349,8 +1349,17 @@ pub fn over_cap(e: &anyhow::Error) -> bool {
 /// since the first release). The footer's own value sizes the rebuild's
 /// buffers and sets its stripe count, and whoever wrote the piece chose it
 /// (security audit run 5, R5-F4: a repair-duty peer rebuilding another
-/// account's block).
-const NETWORK_STRIPE_LEN: u32 = DEFAULT_STRIPE_LEN;
+/// account's block). Donors refuse to store any other.
+pub(crate) const NETWORK_STRIPE_LEN: u32 = DEFAULT_STRIPE_LEN;
+
+/// Why a piece's footer has a stripe length other than `stripe_len`, if it
+/// does: the rule for fetched pieces and for stored ones alike.
+pub(crate) fn stripe_refusal(footer: &Footer, stripe_len: u32) -> Option<String> {
+    if footer.stripe_len != stripe_len {
+        return Some(format!("written with stripes of {} bytes, not {stripe_len}", footer.stripe_len));
+    }
+    None
+}
 
 /// Checks a fetched piece's footer against the coordinator's record (its
 /// hash, block and index) and against the stripe length allowed, before
@@ -1364,8 +1373,8 @@ fn check_footer(footer: &Footer, block_id: &str, p: &PieceLocation, stripe_len: 
     {
         return bad("doesn't match the recorded fingerprint".into());
     }
-    if footer.stripe_len != stripe_len {
-        return bad(format!("written with stripes of {} bytes, not {stripe_len}", footer.stripe_len));
+    if let Some(why) = stripe_refusal(footer, stripe_len) {
+        return bad(why);
     }
     Ok(())
 }

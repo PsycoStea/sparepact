@@ -92,6 +92,10 @@ async fn owner_conn(d: &Donor) -> (Endpoint, Connection) {
 
 /// Encodes a block and writes its 16 pieces to `dir`; returns (block id, headers).
 fn pieces(dir: &Path) -> (String, Vec<StoreHeader>) {
+    pieces_with(dir, &EncodeOptions::default())
+}
+
+fn pieces_with(dir: &Path, opts: &EncodeOptions) -> (String, Vec<StoreHeader>) {
     // Incompressible, so each piece is ~30 KB (several 1 KB check chunks).
     let mut x = 0x9E37_79B9_7F4A_7C15u64;
     let data: Vec<u8> = (0..300_000)
@@ -103,8 +107,7 @@ fn pieces(dir: &Path) -> (String, Vec<StoreHeader>) {
         })
         .collect();
     let (info, sinks) =
-        encode_block(&MasterKey::generate(), &mut &data[..], vec![Vec::new(); TOTAL_SHARDS], &EncodeOptions::default())
-            .unwrap();
+        encode_block(&MasterKey::generate(), &mut &data[..], vec![Vec::new(); TOTAL_SHARDS], opts).unwrap();
     let block = hex::encode(info.block_id);
     let headers = sinks
         .iter()
@@ -857,4 +860,25 @@ async fn a_held_piece_is_not_replaced_by_a_different_one() {
     store_piece(&conn, &d.ticketed(&hs[3]), &t.path().join("p03.piece"), Lane::Free).await.unwrap();
     assert_eq!(std::fs::read(&held).unwrap(), original);
     assert_eq!(d.store.used(), n);
+}
+
+/// P9.2, donor half: a STORE of a piece written with a stripe length other
+/// than the one every agent writes is refused before it is indexed, as
+/// fetchers refuse it (stage 1, R5-F4), so no donor holds one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_piece_with_another_stripe_length_is_not_stored() {
+    let t = tempfile::tempdir().unwrap();
+    let odd = t.path().join("odd");
+    std::fs::create_dir(&odd).unwrap();
+    let (block, hs) = pieces_with(&odd, &EncodeOptions { stripe_len: 4096, ..Default::default() });
+    let d = donor(t.path(), 10_000_000).await;
+    let (_ep, conn) = owner_conn(&d).await;
+    let r = store_piece(&conn, &d.ticketed(&hs[3]), &odd.join("p03.piece"), Lane::Free).await;
+    assert!(d.store.piece_file(&block, 3).unwrap().is_none(), "not indexed");
+    let e = r.expect_err("refused");
+    assert!(e.to_string().contains("stripes of 4096 bytes, not 65536"), "{e:#}");
+    assert_eq!((d.store.used(), tmp_files(t.path())), (0, 0));
+    // The default stripe length is stored.
+    let (_, hs) = pieces(t.path());
+    store_piece(&conn, &d.ticketed(&hs[3]), &t.path().join("p03.piece"), Lane::Free).await.unwrap();
 }

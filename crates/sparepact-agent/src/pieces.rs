@@ -813,6 +813,10 @@ impl PieceStore {
         if footer.payload_hash.to_hex().as_str() != h.piece_hash {
             bail!("piece rejected: fingerprint doesn't match");
         }
+        // Only what fetchers accept (security audit run 5, R5-F4; P9.2).
+        if let Some(why) = crate::netstore::stripe_refusal(&footer, crate::netstore::NETWORK_STRIPE_LEN) {
+            bail!("piece rejected: {why}");
+        }
         Ok(())
     }
 
