@@ -656,7 +656,8 @@ async fn a_stalled_store_gives_its_space_back() {
 async fn a_trickled_store_is_dropped() {
     let t = tempfile::tempdir().unwrap();
     let (_, hs) = pieces(t.path());
-    let rules = ServeRules { stall: Duration::from_secs(2), grace: Duration::from_secs(2), min_rate: 10_000 };
+    let rules =
+        ServeRules { stall: Duration::from_secs(2), grace: Duration::from_secs(2), min_rate: 10_000, ..ServeRules::default() };
     let d = donor_with(t.path(), 10_000_000, true, rules).await;
     let (_ep, conn) = owner_conn(&d).await;
     let bytes = std::fs::read(t.path().join("p03.piece")).unwrap();
@@ -676,4 +677,80 @@ async fn a_trickled_store_is_dropped() {
     let reply = raw_reply(&mut recv, 5).await;
     assert!(refusal(&reply).contains("too slowly"), "{}", refusal(&reply));
     trickle.abort();
+}
+
+/// R2-F5, inverted: a peer without a ticket that opens a stream and sends
+/// 5 bytes (the op and a header length) used to hold the donor's task and
+/// buffer for as long as it kept the stream. Now the request must arrive
+/// within `header`; the donor answers and ends the stream.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_must_arrive_in_time() {
+    let t = tempfile::tempdir().unwrap();
+    let (_, hs) = pieces(t.path());
+    let rules = ServeRules { header: Duration::from_secs(1), ..ServeRules::default() };
+    let d = donor_with(t.path(), 10_000_000, true, rules).await;
+    let (_ep, conn) = owner_conn(&d).await;
+    for op in [1u8, 2, 3] {
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        send.write_all(&[op]).await.unwrap();
+        send.write_all(&65536u32.to_le_bytes()).await.unwrap();
+        let reply = raw_reply(&mut recv, 10).await;
+        assert!(refusal(&reply).contains("no request within 1 s"), "op {op}: {}", refusal(&reply));
+    }
+    // Honest requests under the same rules.
+    store_piece(&conn, &d.ticketed(&hs[3]), &t.path().join("p03.piece"), Lane::Free).await.unwrap();
+}
+
+/// A complete request the donor answers ("unknown op"): whether it serves
+/// this connection.
+async fn served(conn: &Connection) -> bool {
+    let Ok((mut send, mut recv)) = conn.open_bi().await else { return false };
+    if send.write_all(&[99]).await.is_err() {
+        return false;
+    }
+    let _ = send.finish();
+    refusal(&raw_reply(&mut recv, 5).await).contains("unknown op 99")
+}
+
+/// R2-F5, inverted: the donor served any number of connections. Now it
+/// serves `conns_per_peer` from one device and `conns` in all; others are
+/// closed at once, and a seat frees when its connection ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn connections_are_capped() {
+    let t = tempfile::tempdir().unwrap();
+    let (_, hs) = pieces(t.path());
+    let rules = ServeRules { conns: 3, conns_per_peer: 2, ..ServeRules::default() };
+    let d = donor_with(t.path(), 10_000_000, true, rules).await;
+    let a = Endpoint::builder(iroh::endpoint::presets::N0).bind().await.unwrap();
+    let mut a_conns = Vec::new();
+    for _ in 0..2 {
+        let c = a.connect(d.ep.addr(), PIECE_ALPN).await.unwrap();
+        assert!(served(&c).await, "the first two from one device are served");
+        a_conns.push(c);
+    }
+    let a3 = a.connect(d.ep.addr(), PIECE_ALPN).await.unwrap();
+    assert!(a_conns.iter().all(|c| c.stable_id() != a3.stable_id()), "a new connection each time");
+    assert!(!served(&a3).await, "a third connection from one device is refused");
+    let why = tokio::time::timeout(Duration::from_secs(5), a3.closed()).await.expect("closed");
+    assert!(why.to_string().contains("too many connections"), "{why}");
+
+    let (b, b1) = owner_conn(&d).await;
+    assert!(served(&b1).await, "another device's first connection fills the last seat");
+    let b2 = b.connect(d.ep.addr(), PIECE_ALPN).await.unwrap();
+    assert!(!served(&b2).await, "past the total, refused");
+    // Those served still work.
+    store_piece(&a_conns[1], &d.ticketed(&hs[3]), &t.path().join("p03.piece"), Lane::Free).await.unwrap();
+
+    // A connection that ends gives its seat back.
+    a_conns.remove(0).close(0u32.into(), b"done");
+    let mut again = false;
+    for _ in 0..50 {
+        let c = b.connect(d.ep.addr(), PIECE_ALPN).await.unwrap();
+        if served(&c).await {
+            again = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(again, "a freed seat is taken again");
 }

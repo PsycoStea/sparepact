@@ -61,11 +61,14 @@ const OP_FETCH_RANGE: u8 = 3;
 const MAX_FRAME: usize = 64 * 1024;
 const MAX_PIECE: u64 = 1 << 30;
 
-/// Time limits for serving other devices (security audit run 2, R2-F3).
-/// Pieces can be up to 1 GiB and an owner's uplink a few hundred kbps, so
-/// a STORE has no total deadline; it must keep moving. Only time spent
-/// waiting for the owner's bytes counts, never this device's own download
-/// limit.
+/// Connection close code: this donor serves enough connections already.
+const CLOSE_BUSY: u32 = 1;
+
+/// Time limits and caps for serving other devices (security audit run 2,
+/// R2-F3 and R2-F5). Pieces can be up to 1 GiB and an owner's uplink a few
+/// hundred kbps, so a STORE has no total deadline; it must keep moving.
+/// Only time spent waiting for the owner's bytes counts, never this
+/// device's own download limit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ServeRules {
     /// A STORE that gets no bytes for this long is dropped.
@@ -74,6 +77,12 @@ pub struct ServeRules {
     /// `min_rate` bytes per second or better on average.
     pub grace: Duration,
     pub min_rate: u64,
+    /// A request's op and header must arrive within this (they are sent
+    /// together, before any piece bytes).
+    pub header: Duration,
+    /// Connections served at once, in all and per device.
+    pub conns: usize,
+    pub conns_per_peer: usize,
 }
 
 impl Default for ServeRules {
@@ -81,10 +90,59 @@ impl Default for ServeRules {
     /// can't go below 1 Mbps, while it serves others: about 18 kB/s for up
     /// to ~50 piece streams at once (3 blocks of 16, plus moves), in 64 KiB
     /// chunks. That is ~360 B/s and a chunk every few minutes per stream at
-    /// worst, so 128 B/s after 5 minutes, and no 5-minute gap.
+    /// worst, so 128 B/s after 5 minutes, and no 5-minute gap. An owner
+    /// keeps one connection per donor and dials a few more at most (moves,
+    /// a retry, a restore).
     fn default() -> Self {
-        Self { stall: Duration::from_secs(300), grace: Duration::from_secs(300), min_rate: 128 }
+        Self {
+            stall: Duration::from_secs(300),
+            grace: Duration::from_secs(300),
+            min_rate: 128,
+            header: Duration::from_secs(30),
+            conns: 1024,
+            conns_per_peer: 32,
+        }
     }
+}
+
+/// Connections being served: in all, and per device.
+type ServingMap = Arc<Mutex<(usize, HashMap<String, usize>)>>;
+
+/// Holds a connection's seat in [`PieceStore::serving`] while it is served.
+struct Seat {
+    map: ServingMap,
+    remote: String,
+}
+
+impl Drop for Seat {
+    fn drop(&mut self) {
+        let mut s = self.map.lock().unwrap();
+        let (all, per) = &mut *s;
+        *all = all.saturating_sub(1);
+        if let Some(c) = per.get_mut(&self.remote) {
+            *c = c.saturating_sub(1);
+            if *c == 0 {
+                per.remove(&self.remote);
+            }
+        }
+    }
+}
+
+enum Request {
+    Store(StoreHeader),
+    Fetch(FetchHeader),
+    Range(FetchRangeHeader),
+}
+
+async fn read_request(recv: &mut RecvStream) -> Result<Request> {
+    let mut op = [0u8; 1];
+    recv.read_exact(&mut op).await?;
+    Ok(match op[0] {
+        OP_STORE => Request::Store(read_frame(recv).await?),
+        OP_FETCH => Request::Fetch(read_frame(recv).await?),
+        OP_FETCH_RANGE => Request::Range(read_frame(recv).await?),
+        other => bail!("unknown op {other}"),
+    })
 }
 
 /// A STORE being received, so a second one for the same piece doesn't
@@ -326,8 +384,14 @@ async fn read_frame<T: DeserializeOwned>(recv: &mut RecvStream) -> Result<T> {
     if len > MAX_FRAME {
         bail!("frame of {len} bytes is too large");
     }
-    let mut buf = vec![0u8; len];
-    recv.read_exact(&mut buf).await?;
+    // Grown as bytes come, not sized by what the peer claims (R2-F5).
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while buf.len() < len {
+        let want = (len - buf.len()).min(chunk.len());
+        let Some(n) = recv.read(&mut chunk[..want]).await? else { bail!("stream ended inside a frame") };
+        buf.extend_from_slice(&chunk[..n]);
+    }
     Ok(serde_json::from_slice(&buf)?)
 }
 
@@ -354,6 +418,7 @@ pub struct PieceStore {
     rules: ServeRules,
     /// STOREs being received, by piece: one at a time each (R2-F3).
     receiving: ReceivingMap,
+    serving: ServingMap,
 }
 
 impl PieceStore {
@@ -367,10 +432,11 @@ impl PieceStore {
             require_tickets: false,
             rules: ServeRules::default(),
             receiving: ReceivingMap::default(),
+            serving: ServingMap::default(),
         })
     }
 
-    /// Other time limits than [`ServeRules::default`] (tests use short ones).
+    /// Other limits than [`ServeRules::default`] (tests use short ones).
     pub fn with_rules(mut self, rules: ServeRules) -> Self {
         self.rules = rules;
         self
@@ -512,16 +578,35 @@ impl PieceStore {
         Ok(proof)
     }
 
+    /// A seat for a connection from `remote`, unless this donor already
+    /// serves its fill of connections, in all or from that device (R2-F5).
+    fn seat(&self, remote: &str) -> Option<Seat> {
+        let mut s = self.serving.lock().unwrap();
+        let (all, per) = &mut *s;
+        let mine = per.get(remote).copied().unwrap_or(0);
+        if *all >= self.rules.conns || mine >= self.rules.conns_per_peer {
+            return None;
+        }
+        *all += 1;
+        per.insert(remote.to_string(), mine + 1);
+        Some(Seat { map: self.serving.clone(), remote: remote.to_string() })
+    }
+
     /// Serves one peer connection until it closes.
     pub async fn serve(self: Arc<Self>, conn: Connection) {
+        // Authenticated by iroh's handshake: who is really on the other end.
+        let remote = hex::encode(conn.remote_id().as_bytes());
+        let Some(_seat) = self.seat(&remote) else {
+            conn.close(CLOSE_BUSY.into(), b"too many connections");
+            return;
+        };
         loop {
             let (mut send, mut recv) = match conn.accept_bi().await {
                 Ok(s) => s,
                 Err(_) => return, // peer closed
             };
             let store = self.clone();
-            // Authenticated by iroh's handshake: who is really on the other end.
-            let remote = hex::encode(conn.remote_id().as_bytes());
+            let remote = remote.clone();
             tokio::spawn(async move {
                 let reply = match store.handle(&mut send, &mut recv, &remote).await {
                     Ok(None) => return,
@@ -537,25 +622,25 @@ impl PieceStore {
 
     /// Returns a reply to send, or `None` if the handler already replied.
     async fn handle(&self, send: &mut SendStream, recv: &mut RecvStream, remote: &str) -> Result<Option<Reply>> {
-        let mut op = [0u8; 1];
-        recv.read_exact(&mut op).await?;
-        match op[0] {
-            OP_STORE => {
-                let h: StoreHeader = read_frame(recv).await?;
+        // A peer that opens a stream and sends nothing (or half a header)
+        // used to hold its task and buffer as long as it liked (R2-F5).
+        let wait = self.rules.header;
+        let request = tokio::time::timeout(wait, read_request(recv))
+            .await
+            .map_err(|_| anyhow!("no request within {} s", wait.as_secs()))??;
+        match request {
+            Request::Store(h) => {
                 let receipt = self.store(&h, recv, remote).await?;
                 Ok(Some(Reply { receipt: Some(receipt), ..Default::default() }))
             }
-            OP_FETCH => {
-                let h: FetchHeader = read_frame(recv).await?;
+            Request::Fetch(h) => {
                 self.fetch(&h, send, remote).await?;
                 Ok(None)
             }
-            OP_FETCH_RANGE => {
-                let h: FetchRangeHeader = read_frame(recv).await?;
+            Request::Range(h) => {
                 self.fetch_range(&h, send, remote).await?;
                 Ok(None)
             }
-            other => bail!("unknown op {other}"),
         }
     }
 
