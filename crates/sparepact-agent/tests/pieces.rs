@@ -882,3 +882,60 @@ async fn a_piece_with_another_stripe_length_is_not_stored() {
     let (_, hs) = pieces(t.path());
     store_piece(&conn, &d.ticketed(&hs[3]), &t.path().join("p03.piece"), Lane::Free).await.unwrap();
 }
+
+/// R2-F8, inverted: a donor that sends its signed receipt as soon as the
+/// header is in, and stops the stream, used to make the owner record a
+/// full-size store in a few milliseconds (raising that donor's placement
+/// speed weight). Now a store is timed to the donor's acknowledgement of
+/// every byte; this one isn't measured, and its receipt is still taken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_store_is_timed_to_delivery_not_to_the_receipt() {
+    use iroh::{EndpointAddr, SecretKey, TransportAddr, endpoint::RelayMode};
+    let key = DeviceKey::generate();
+    let id = key.device_id();
+    let donor = Endpoint::builder(iroh::endpoint::presets::N0)
+        .relay_mode(RelayMode::Disabled)
+        .secret_key(SecretKey::from_bytes(&key.to_bytes()))
+        .alpns(vec![PIECE_ALPN.to_vec()])
+        .bind()
+        .await
+        .unwrap();
+    let owner = Endpoint::builder(iroh::endpoint::presets::N0).relay_mode(RelayMode::Disabled).bind().await.unwrap();
+    let d = donor.clone();
+    tokio::spawn(async move {
+        let conn = d.accept().await.unwrap().accept().unwrap().await.unwrap();
+        while let Ok((mut tx, mut rx)) = conn.accept_bi().await {
+            let mut op = [0u8; 1];
+            rx.read_exact(&mut op).await.unwrap();
+            let mut l = [0u8; 4];
+            rx.read_exact(&mut l).await.unwrap();
+            let mut hb = vec![0u8; u32::from_le_bytes(l) as usize];
+            rx.read_exact(&mut hb).await.unwrap();
+            let h: StoreHeader = serde_json::from_slice(&hb).unwrap();
+            let reply = serde_json::json!({ "receipt": key.sign_receipt(&h.block_id, h.index, &h.piece_hash, h.piece_len) });
+            let reply = reply.to_string();
+            tx.write_all(&(reply.len() as u32).to_le_bytes()).await.unwrap();
+            tx.write_all(reply.as_bytes()).await.unwrap();
+            let _ = tx.finish();
+            let _ = rx.stop(0u32.into());
+        }
+    });
+    let addrs: Vec<TransportAddr> = donor
+        .bound_sockets()
+        .iter()
+        .filter(|s| s.is_ipv4())
+        .map(|s| TransportAddr::Ip(format!("127.0.0.1:{}", s.port()).parse().unwrap()))
+        .collect();
+    let connect = owner.connect(EndpointAddr::from_parts(donor.id(), addrs), PIECE_ALPN);
+    let conn = tokio::time::timeout(Duration::from_secs(60), connect).await.expect("connect in time").unwrap();
+    let t = tempfile::tempdir().unwrap();
+    let path = t.path().join("p03.piece");
+    std::fs::write(&path, vec![7u8; 8 << 20]).unwrap();
+    let h = StoreHeader { block_id: "ab".repeat(16), index: 3, piece_hash: "cd".repeat(32), piece_len: 8 << 20, ticket: None };
+    let stored = tokio::time::timeout(Duration::from_secs(60), store_piece(&conn, &h, &path, Lane::Free));
+    let (receipt, tr) = stored.await.expect("in time").unwrap();
+    verify_receipt(&id, &h.block_id, 3, &h.piece_hash, h.piece_len, &receipt).expect("receipt verifies");
+    assert_eq!((tr.bytes, tr.ms), (0, 0), "a store the donor didn't take isn't measured: {tr:?}");
+    owner.close().await;
+    donor.close().await;
+}

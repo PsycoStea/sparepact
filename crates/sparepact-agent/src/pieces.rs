@@ -63,6 +63,9 @@ const MAX_PIECE: u64 = 1 << 30;
 
 /// Connection close code: this donor serves enough connections already.
 const CLOSE_BUSY: u32 = 1;
+/// How long an owner waits for a donor to acknowledge a stored piece's last
+/// bytes, to time the store (security audit run 2, R2-F8).
+const ACK_WAIT: Duration = Duration::from_secs(30);
 /// Stream stop codes: this donor already holds the piece being sent, or
 /// holds a different one at its address.
 const STOP_HELD: u32 = 1;
@@ -946,6 +949,7 @@ pub async fn store_piece(conn: &Connection, h: &StoreHeader, file: &Path, lane: 
     // A donor that refuses (e.g. no space) replies and stops reading while we
     // may still be sending: read its reason rather than report the stopped
     // stream.
+    let sent_all = sent.is_ok();
     let reply: Reply = match (sent, read_frame(&mut recv).await) {
         (_, Ok(r)) => r,
         (Err(e), Err(_)) => return Err(e),
@@ -953,8 +957,30 @@ pub async fn store_piece(conn: &Connection, h: &StoreHeader, file: &Path, lane: 
     };
     match (reply.error, reply.receipt) {
         (Some(e), _) => bail!("donor refused piece {}: {e}", h.index),
-        (None, Some(r)) => Ok((r, flight.done(conn, Dir::Up, lane, h.piece_len))),
+        (None, Some(r)) => {
+            // Timed to the donor's acknowledgement of every byte, not to its
+            // receipt, which it may send before it has the piece (security
+            // audit run 2, R2-F8). Not delivered (stopped: it had the piece
+            // already, or refused it): not measured.
+            let acked = sent_all && matches!(tokio::time::timeout(ACK_WAIT, send.stopped()).await, Ok(Ok(None)));
+            let transfer = if acked { flight.done(conn, Dir::Up, lane, h.piece_len) } else { unmeasured(conn) };
+            Ok((r, transfer))
+        }
         (None, None) => bail!("donor sent no receipt"),
+    }
+}
+
+/// A store that isn't measured: no bytes, no time, so nothing is reported.
+fn unmeasured(conn: &Connection) -> Transfer {
+    Transfer {
+        device: hex::encode(conn.remote_id().as_bytes()),
+        dir: Dir::Up,
+        bytes: 0,
+        ms: 0,
+        relayed: false,
+        concurrent: 0,
+        busy_ms: 0,
+        limited: false,
     }
 }
 
