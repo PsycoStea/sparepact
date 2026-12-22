@@ -228,6 +228,28 @@ impl Drop for Flight {
     }
 }
 
+/// A piece its holder sent that failed a check (its footer, hash or
+/// length): the holder's doing, or the block owner's, not this device's
+/// (security audit run 2, R2-F1). Fetchers find it in an error's chain.
+#[derive(Debug)]
+pub struct BadPiece {
+    pub index: u8,
+    pub why: String,
+}
+
+impl std::fmt::Display for BadPiece {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "piece {}: {}", self.index, self.why)
+    }
+}
+
+impl std::error::Error for BadPiece {}
+
+/// Whether `e` is (or was caused by) a piece that failed a check.
+pub fn is_bad_piece(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.is::<BadPiece>())
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Reply {
     error: Option<String>,

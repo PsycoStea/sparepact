@@ -55,7 +55,7 @@ use sparepact_backup::{
 use sparepact_core::{
     BlockInfo, BlockWriter, DecodeReport, EncodeOptions, MasterKey, decode_block, decode_prefix, decode_range,
     keys::random_bytes,
-    piece::{FOOTER_LEN, Footer, verify_piece},
+    piece::{FOOTER_LEN, Footer, SharedFields, verify_piece},
     range_for, regenerate_pieces,
     suite::{DATA_SHARDS, DEFAULT_BLOCK_LEN, DEFAULT_STRIPE_LEN, SEGMENT_LEN, TAG_LEN, TOTAL_SHARDS},
 };
@@ -73,7 +73,10 @@ use crate::{
     endpoint_addr,
     journal::{Entry, Journal},
     limits::{Dir, Lane},
-    pieces::{CUT_SHORT_BYTES, PIECE_ALPN, PieceStore, StoreHeader, Transfer, fetch_piece, fetch_piece_range, store_piece},
+    pieces::{
+        BadPiece, CUT_SHORT_BYTES, PIECE_ALPN, PieceStore, StoreHeader, Transfer, fetch_piece, fetch_piece_range,
+        is_bad_piece, store_piece,
+    },
 };
 
 #[derive(Clone, Debug, Default)]
@@ -418,24 +421,41 @@ fn lab_dead(id: &str) -> bool {
     std::env::var("SPAREPACT_LAB_DEAD_DEVICE").is_ok_and(|p| !p.is_empty() && id.starts_with(&p))
 }
 
-/// What `race` got: the pieces that arrived (path, bytes), the failures,
-/// and how many spares it started.
-struct Raced {
-    ok: Vec<(PathBuf, u64)>,
+/// What `race` got: the pieces kept (at most 10, all with the same `key`),
+/// the failures, the pieces refused for what their holders sent, and how
+/// many spares it started.
+struct Raced<T> {
+    ok: Vec<T>,
     errors: Vec<String>,
+    /// (position in `choices`, why, whether its fetch failed): failed
+    /// fetches whose holder sent a piece that failed a check (`BadPiece`,
+    /// also in `errors`), and pieces that arrived but were left out because
+    /// their footer disagrees with the ones kept.
+    bad: Vec<(usize, String, bool)>,
     spares: usize,
 }
 
 /// Runs a block's fetches (fetch-fastest-10.md): the first `first` pieces
 /// of `order`, then a spare for each one that fails (from a device that
-/// hasn't failed, else any) or is late (from another device), until 10 have
-/// arrived or 10 can't any more. The fetches still going when it returns
-/// are dropped, which cancels them. `trouble` is told of each device that
-/// failed or was late.
-async fn race<F, Fut>(order: &[usize], choices: &[Choice], first: usize, mut fetch: F, trouble: impl Fn(&str)) -> Raced
+/// hasn't failed, else any) or is late (from another device), until 10
+/// with the same `key` have arrived or 10 can't any more. The key is the
+/// footer's shared fields: a piece whose footer disagrees with the most
+/// common one doesn't count, and gets a spare too (security audit run 2,
+/// R2-F1). The fetches still going when it returns are dropped, which
+/// cancels them. `trouble` is told of each device that failed, was late or
+/// sent a piece that was left out.
+async fn race<T, K, F, Fut>(
+    order: &[usize],
+    choices: &[Choice],
+    first: usize,
+    mut fetch: F,
+    key: impl Fn(&T) -> K,
+    trouble: impl Fn(&str),
+) -> Raced<T>
 where
+    K: PartialEq,
     F: FnMut(usize) -> Fut,
-    Fut: std::future::Future<Output = (usize, Result<(PathBuf, u64)>)>,
+    Fut: std::future::Future<Output = (usize, Result<T>)>,
 {
     let mut started = vec![false; choices.len()];
     // Pieces going: when each started, and whether it has a spare.
@@ -446,10 +466,14 @@ where
         live.insert(i, (tokio::time::Instant::now(), false));
         running.push(fetch(i));
     }
-    let mut raced = Raced { ok: Vec::new(), errors: Vec::new(), spares: 0 };
+    let mut raced = Raced { ok: Vec::new(), errors: Vec::new(), bad: Vec::new(), spares: 0 };
     let mut took = Vec::new();
     let mut failed: HashSet<String> = HashSet::new();
-    while raced.ok.len() < DATA_SHARDS && !running.is_empty() {
+    // The pieces that arrived, by key, in the order the keys first came.
+    let mut groups: Vec<(K, Vec<(usize, T)>)> = Vec::new();
+    let most = |groups: &[(K, Vec<(usize, T)>)]| groups.iter().map(|(_, g)| g.len()).max().unwrap_or(0);
+    let (mut arrived, mut outvoted) = (0, 0);
+    while most(&groups) < DATA_SHARDS && !running.is_empty() {
         let late = late_after(&took);
         let wake = late.and_then(|l| live.values().filter(|(_, spared)| !spared).map(|(t, _)| *t + l).min());
         let sleep = async {
@@ -464,10 +488,25 @@ where
                 let (t0, _) = live.remove(&i).expect("started");
                 match r {
                     Ok(got) => {
-                        raced.ok.push(got);
                         took.push(t0.elapsed());
+                        let k = key(&got);
+                        match groups.iter_mut().find(|(g, _)| *g == k) {
+                            Some((_, g)) => g.push((i, got)),
+                            None => groups.push((k, vec![(i, got)])),
+                        }
+                        // Pieces outside the biggest group don't count
+                        // towards the 10: a spare for each (never fewer
+                        // as more arrive, so this only grows).
+                        arrived += 1;
+                        while arrived - most(&groups) > outvoted {
+                            outvoted += 1;
+                            spare_for.push((failed.clone(), true));
+                        }
                     }
                     Err(e) => {
+                        if is_bad_piece(&e) {
+                            raced.bad.push((i, format!("{e:#}"), true));
+                        }
                         raced.errors.push(format!("{e:#}"));
                         let device = choices[i].device.clone();
                         trouble(&device);
@@ -501,8 +540,23 @@ where
             }
         }
         // Out of pieces to try: 10 can't arrive any more.
-        if raced.ok.len() + running.len() < DATA_SHARDS && !started.contains(&false) {
+        if most(&groups) + running.len() < DATA_SHARDS && !started.contains(&false) {
             break;
+        }
+    }
+    // Keep the biggest group (on a tie, the first to form). 10 agreeing
+    // pieces can't be outnumbered: a block has 16. The others' holders sent
+    // a footer that disagrees.
+    let best = groups.iter().enumerate().rev().max_by_key(|(_, (_, g))| g.len()).map(|(n, _)| n);
+    for (n, (_, g)) in groups.into_iter().enumerate() {
+        if Some(n) == best {
+            raced.ok = g.into_iter().map(|(_, t)| t).collect();
+            continue;
+        }
+        for (i, _) in g {
+            trouble(&choices[i].device);
+            let why = format!("piece {}: its footer disagrees with the other pieces'", choices[i].index);
+            raced.bad.push((i, why, false));
         }
     }
     raced.ok.truncate(DATA_SHARDS);
@@ -976,7 +1030,8 @@ impl Inner {
     }
 
     /// One piece: dial its holder (unless it didn't answer earlier for this
-    /// block), fetch it (or copy it, if held here), check it.
+    /// block), fetch it (or copy it, if held here), check it. Returns its
+    /// length and footer.
     async fn fetch_one(
         &self,
         block_id: &str,
@@ -984,7 +1039,7 @@ impl Inner {
         dest: &Path,
         me: Option<&str>,
         gone: &Mutex<BTreeSet<String>>,
-    ) -> Result<u64> {
+    ) -> Result<(u64, Footer)> {
         let (len, transfer) = if Some(p.device_id.as_str()) == me {
             (self.copy_local(block_id, p.index, dest).await?, None)
         } else {
@@ -998,13 +1053,13 @@ impl Inner {
         let check = dest.to_path_buf();
         let footer = tokio::task::spawn_blocking(move || verify_piece(&mut File::open(check)?))
             .await?
-            .map_err(|e| anyhow!("piece {}: {e}", p.index))?;
+            .map_err(|e| BadPiece { index: p.index, why: e.to_string() })?;
         check_footer(&footer, block_id, p, NETWORK_STRIPE_LEN)?;
         if let Some(t) = transfer {
             self.stats.lock().unwrap().speeds.add(&t);
             self.holders.lock().unwrap().entry(p.device_id.clone()).or_default().add(&t, Instant::now());
         }
-        Ok(len)
+        Ok((len, footer))
     }
 
     /// Where a block's pieces are, with tickets for this endpoint (charged to
@@ -1028,9 +1083,11 @@ impl Inner {
         })
     }
 
-    /// Fetches the first 10 verified pieces of a block into `dir`
-    /// (fetch-fastest-10.md): the 10 expected soonest, a spare from another
-    /// holder for each piece that fails or is late, the rest cancelled.
+    /// Fetches the first 10 verified pieces of a block whose footers agree
+    /// into `dir` (fetch-fastest-10.md): the 10 expected soonest, a spare
+    /// from another holder for each piece that fails, is late or disagrees,
+    /// the rest cancelled. A failure caused by what holders sent carries a
+    /// [`DonorFault`].
     async fn download(&self, block_id: &str, dir: &Path) -> Result<(Vec<PathBuf>, WireKind)> {
         let loc = self.locate(block_id, None).await?;
         let me = self.local.as_ref().map(|(id, _)| id.as_str());
@@ -1045,38 +1102,31 @@ impl Inner {
             let dest = dir.join(format!("p{:02}.piece", p.index));
             let gone = &gone;
             async move {
-                let r = self.fetch_one(block_id, p, &dest, me, gone).await.map(|len| (dest, len));
-                (i, r)
+                let r = self.fetch_one(block_id, p, &dest, me, gone).await;
+                (i, r.map(|(len, f)| (dest, len, f)))
             }
         };
-        let raced = race(&order, &choices, first_fetches(), fetch, |d| self.note_trouble(d)).await;
+        let shared = |(_, _, f): &(PathBuf, u64, Footer)| f.shared();
+        let raced = race(&order, &choices, first_fetches(), fetch, shared, |d| self.note_trouble(d)).await;
         let cut = CUT_SHORT_BYTES.load(std::sync::atomic::Ordering::Relaxed).saturating_sub(cut_before);
-        let mut ok = Vec::new();
         {
             let mut s = self.stats.lock().unwrap();
-            for (path, len) in raced.ok {
+            for (_, len, _) in &raced.ok {
                 s.pieces_down += 1;
                 s.bytes_down += len;
-                ok.push(path);
             }
             s.spares += raced.spares;
             s.cut_short_bytes += cut;
         }
-        if ok.len() < DATA_SHARDS {
-            // The same failure usually repeats per piece (e.g. a donor is offline).
-            let mut reasons: Vec<(String, usize)> = Vec::new();
-            for e in raced.errors {
-                let reason = e.split_once(": ").map_or(e.as_str(), |(_, r)| r).to_string();
-                match reasons.iter_mut().find(|(r, _)| *r == reason) {
-                    Some((_, n)) => *n += 1,
-                    None => reasons.push((reason, 1)),
-                }
-            }
-            let reasons: Vec<String> = reasons.into_iter().map(|(r, n)| format!("{n} piece(s): {r}")).collect();
-            bail!("block {}: only {} of 16 pieces could be fetched ({})", &block_id[..8], ok.len(), reasons.join("; "));
+        if raced.ok.len() < DATA_SHARDS {
+            return Err(fetch_failed(block_id, &choices, &raced));
+        }
+        if !raced.bad.is_empty() {
+            // Rebuilt from the others; say who sent the pieces left out.
+            warn!("block {}: {}", &block_id[..8], fetch_failed(block_id, &choices, &raced).root_cause());
         }
         self.stats.lock().unwrap().blocks_fetched += 1;
-        Ok((ok, loc.kind))
+        Ok((raced.ok.into_iter().map(|(path, _, _)| path).collect(), loc.kind))
     }
 
     /// Payload bytes `start..end` of one piece appended to `dest` (from this
@@ -1108,9 +1158,9 @@ impl Inner {
                 fetch_piece_range(&conn, block_id, p.index, start, end, p.range_ticket.as_ref(), dest, self.lane).await?;
             (footer, Some(t))
         };
-        let footer = Footer::from_bytes(&footer).map_err(|e| anyhow!("piece {}: {e}", p.index))?;
+        let footer = Footer::from_bytes(&footer).map_err(|e| BadPiece { index: p.index, why: e.to_string() })?;
         if footer.payload_len + FOOTER_LEN as u64 != piece_len {
-            bail!("piece {}: doesn't match the recorded fingerprint", p.index);
+            return Err(BadPiece { index: p.index, why: "doesn't match the recorded fingerprint".into() }.into());
         }
         check_footer(&footer, block_id, p, NETWORK_STRIPE_LEN)?;
         if let Some(t) = transfer {
@@ -1121,15 +1171,17 @@ impl Inner {
     }
 
     /// One round of a ranged read into `dir`/pNN.part. The first round
-    /// races for the fastest 10 holders like a whole fetch; later rounds
-    /// continue those same 10 pieces (`chosen`), and any failure there ends
-    /// the ranged read. Returns the 10 pieces' footers and the bytes fetched.
+    /// races for the fastest 10 holders whose footers agree, like a whole
+    /// fetch; later rounds continue those same 10 pieces (`chosen`), whose
+    /// footers must still be the first round's (`agreed`), and any failure
+    /// there ends the ranged read. Returns the 10 pieces' footers and the
+    /// bytes fetched.
     async fn range_round(
         &self,
         block_id: &str,
         loc: &BlockLocation,
         range: (u64, u64),
-        chosen: &[u8],
+        (chosen, agreed): (&[u8], Option<&SharedFields>),
         dir: &Path,
     ) -> Result<(Vec<Footer>, u64)> {
         let me = self.local.as_ref().map(|(id, _)| id.as_str());
@@ -1140,7 +1192,13 @@ impl Inner {
                 let gone = &gone;
                 async move {
                     let p = loc.pieces.iter().find(|p| p.index == index).ok_or_else(|| anyhow!("piece {index}: no holder now"))?;
-                    self.fetch_range_one(block_id, p, loc.piece_len, range, &part(index), me, gone).await
+                    let (f, n) = self.fetch_range_one(block_id, p, loc.piece_len, range, &part(index), me, gone).await?;
+                    if agreed.is_some_and(|a| f.shared() != *a) {
+                        self.note_trouble(&p.device_id);
+                        let why = "its footer changed since the first round".to_string();
+                        return Err(anyhow::Error::new(DonorFault { pieces: vec![(p.device_id.clone(), index, why)] }));
+                    }
+                    Ok((f, n))
                 }
             }))
             .await?;
@@ -1149,29 +1207,23 @@ impl Inner {
         }
         let choices = self.choices(&loc.pieces, me);
         let order = fetch_order(&choices);
-        let footers = Mutex::new(Vec::new());
         let fetch = |i: usize| {
             let p = &loc.pieces[i];
-            let (gone, footers) = (&gone, &footers);
+            let gone = &gone;
             async move {
-                let dest = part(p.index);
-                let r = self.fetch_range_one(block_id, p, loc.piece_len, range, &dest, me, gone).await;
-                (i, r.map(|(f, n)| {
-                    footers.lock().unwrap().push(f);
-                    (dest, n)
-                }))
+                let r = self.fetch_range_one(block_id, p, loc.piece_len, range, &part(p.index), me, gone).await;
+                (i, r)
             }
         };
-        let raced = race(&order, &choices, first_fetches(), fetch, |d| self.note_trouble(d)).await;
-        let mut footers = footers.into_inner().unwrap();
-        // Only the 10 kept (a late one can arrive alongside the 10th).
-        let kept: HashSet<PathBuf> = raced.ok.iter().map(|(p, _)| p.clone()).collect();
-        footers.retain(|f| kept.contains(&part(f.index)));
+        let shared = |(f, _): &(Footer, u64)| f.shared();
+        let raced = race(&order, &choices, first_fetches(), fetch, shared, |d| self.note_trouble(d)).await;
         self.stats.lock().unwrap().spares += raced.spares;
-        if footers.len() < DATA_SHARDS {
-            bail!("only {} of 16 pieces answered a range fetch ({})", footers.len(), raced.errors.join("; "));
+        if raced.ok.len() < DATA_SHARDS {
+            let e = fetch_failed(block_id, &choices, &raced);
+            return Err(e.context("a range fetch"));
         }
-        Ok((footers, raced.ok.iter().map(|(_, n)| n).sum()))
+        let bytes = raced.ok.iter().map(|(_, n)| n).sum();
+        Ok((raced.ok.into_iter().map(|(f, _)| f).collect(), bytes))
     }
 
     /// Writes plaintext bytes `out.n..plain_end` of a data block to `out`
@@ -1190,6 +1242,7 @@ impl Inner {
         }
         let Some(mut end) = first_end(payload, plain_end) else { return Ok(false) };
         let (mut have, mut chosen, mut fetched, mut rounds) = (0u64, Vec::<u8>::new(), 0u64, 0);
+        let mut agreed = None;
         loop {
             let loc = self.rt.block_on(self.locate(block_id, Some((have, end))))?;
             if loc.range != Some([have, end]) {
@@ -1197,12 +1250,14 @@ impl Inner {
                 // coordinator binary): fetch whole pieces instead.
                 return Ok(false);
             }
-            let (footers, bytes) = self.rt.block_on(self.range_round(block_id, &loc, (have, end), &chosen, dir))?;
+            let round = self.range_round(block_id, &loc, (have, end), (&chosen, agreed.as_ref()), dir);
+            let (footers, bytes) = self.rt.block_on(round)?;
             fetched += bytes;
             rounds += 1;
             if footers.iter().any(|f| !f.same_block(&footers[0])) {
                 bail!("the pieces' footers describe different blocks");
             }
+            agreed = Some(footers[0].shared());
             chosen = footers.iter().map(|f| f.index).collect();
             have = end;
             let readers = chosen
@@ -1243,7 +1298,7 @@ impl Inner {
         if loc.range != Some([start, end]) {
             return Ok(false);
         }
-        let (footers, fetched) = self.rt.block_on(self.range_round(block_id, &loc, (start, end), &[], dir))?;
+        let (footers, fetched) = self.rt.block_on(self.range_round(block_id, &loc, (start, end), (&[], None), dir))?;
         if footers.iter().any(|f| !f.same_block(&footers[0])) {
             bail!("the pieces' footers describe different blocks");
         }
@@ -1302,16 +1357,82 @@ const NETWORK_STRIPE_LEN: u32 = DEFAULT_STRIPE_LEN;
 /// anything is rebuilt from it. A refusal fails this piece only: the next
 /// holder or a spare is tried.
 fn check_footer(footer: &Footer, block_id: &str, p: &PieceLocation, stripe_len: u32) -> Result<()> {
+    let bad = |why: String| Err(BadPiece { index: p.index, why }.into());
     if footer.payload_hash.to_hex().as_str() != p.piece_hash
         || hex::encode(footer.block_id) != block_id
         || footer.index != p.index
     {
-        bail!("piece {}: doesn't match the recorded fingerprint", p.index);
+        return bad("doesn't match the recorded fingerprint".into());
     }
     if footer.stripe_len != stripe_len {
-        bail!("piece {}: written with stripes of {} bytes, not {stripe_len}", p.index, footer.stripe_len);
+        return bad(format!("written with stripes of {} bytes, not {stripe_len}", footer.stripe_len));
     }
     Ok(())
+}
+
+/// Pieces refused for what their holders sent, when a block couldn't be
+/// fetched: a footer, hash or length that failed a check (`BadPiece`), or
+/// a footer that disagrees with the block's other pieces (security audit
+/// run 2, R2-F1). The holders' doing (or the block owner's), not this
+/// device's: repair and restore find it in the error's chain with
+/// [`donor_fault`].
+#[derive(Debug)]
+pub struct DonorFault {
+    /// (holder's device ID, piece index, why).
+    pub pieces: Vec<(String, u8, String)>,
+}
+
+impl std::fmt::Display for DonorFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("pieces refused for what their holders sent:")?;
+        for (i, (device, index, why)) in self.pieces.iter().enumerate() {
+            let sep = if i == 0 { " " } else { "; " };
+            write!(f, "{sep}piece {index} from device {} ({why})", &device[..8.min(device.len())])?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for DonorFault {}
+
+/// The pieces refused for what their holders sent, if that's (part of)
+/// why `e` happened.
+pub fn donor_fault(e: &anyhow::Error) -> Option<&DonorFault> {
+    e.chain().find_map(|c| c.downcast_ref::<DonorFault>())
+}
+
+/// Why a block's fetch got fewer than 10 agreeing pieces, from what `race`
+/// returned: the failures counted by reason, with a [`DonorFault`] in the
+/// chain when holders sent bad pieces.
+fn fetch_failed<T>(block_id: &str, choices: &[Choice], raced: &Raced<T>) -> anyhow::Error {
+    // The same failure usually repeats per piece (e.g. a donor is offline).
+    let mut reasons: Vec<(String, usize)> = Vec::new();
+    for e in raced.errors.iter().chain(raced.bad.iter().filter(|(_, _, failed)| !failed).map(|(_, why, _)| why)) {
+        let reason = e.split_once(": ").map_or(e.as_str(), |(_, r)| r).to_string();
+        match reasons.iter_mut().find(|(r, _)| *r == reason) {
+            Some((_, n)) => *n += 1,
+            None => reasons.push((reason, 1)),
+        }
+    }
+    let reasons: Vec<String> = reasons.into_iter().map(|(r, n)| format!("{n} piece(s): {r}")).collect();
+    let msg = format!(
+        "block {}: only {} of 16 pieces could be fetched ({})",
+        &block_id[..8],
+        raced.ok.len(),
+        reasons.join("; ")
+    );
+    if raced.bad.is_empty() {
+        return anyhow!(msg);
+    }
+    let pieces = raced
+        .bad
+        .iter()
+        .map(|(i, why, _)| {
+            let why = why.split_once(": ").map_or(why.as_str(), |(_, r)| r).to_string();
+            (choices[*i].device.clone(), choices[*i].index, why)
+        })
+        .collect();
+    anyhow::Error::new(DonorFault { pieces }).context(msg)
 }
 
 /// Lab knob `SPAREPACT_LAB_FETCH=whole`: restores fetch whole pieces, as
@@ -2009,7 +2130,19 @@ mod tests {
 
     /// Runs `race` over 16 pieces on 16 devices with fetches that take
     /// `secs[i]` (None: never finish) and fail where `fail[i]`.
-    async fn run_race(secs: [Option<u64>; 16], fail: [bool; 16]) -> (Raced, Duration, Vec<String>) {
+    async fn run_race(secs: [Option<u64>; 16], fail: [bool; 16]) -> (Raced<Got>, Duration, Vec<String>) {
+        run_race_keyed(secs, fail, [0; 16]).await
+    }
+
+    /// A piece that arrived in `run_race_keyed`: its name, length and key.
+    type Got = (PathBuf, u64, u8);
+
+    /// `run_race`, with piece `i`'s footer standing as `keys[i]`.
+    async fn run_race_keyed(
+        secs: [Option<u64>; 16],
+        fail: [bool; 16],
+        keys: [u8; 16],
+    ) -> (Raced<Got>, Duration, Vec<String>) {
         let devs = sixteen();
         let devs: Vec<&str> = devs.iter().map(String::as_str).collect();
         let c = block(&devs, &[]);
@@ -2025,17 +2158,22 @@ mod tests {
                     Some(n) => tokio::time::sleep(Duration::from_secs(n)).await,
                     None => std::future::pending().await,
                 }
-                let r = if fail[i] { Err(anyhow!("piece {i}: can't reach device")) } else { Ok((PathBuf::from(format!("p{i:02}")), 1)) };
+                let r = if fail[i] {
+                    Err(anyhow!("piece {i}: can't reach device"))
+                } else {
+                    Ok((PathBuf::from(format!("p{i:02}")), 1, keys[i]))
+                };
                 (i, r)
             },
+            |g: &Got| g.2,
             |d| troubled.lock().unwrap().push(d.to_string()),
         )
         .await;
         (raced, t0.elapsed(), troubled.into_inner().unwrap())
     }
 
-    fn got(r: &Raced) -> Vec<String> {
-        let mut v: Vec<String> = r.ok.iter().map(|(p, _)| p.display().to_string()).collect();
+    fn got(r: &Raced<Got>) -> Vec<String> {
+        let mut v: Vec<String> = r.ok.iter().map(|(p, _, _)| p.display().to_string()).collect();
         v.sort();
         v
     }
@@ -2181,5 +2319,182 @@ mod tests {
         let p = located(&info, 3, "d");
         assert!(check_footer(&f, &hex::encode(info.block_id), &p, NETWORK_STRIPE_LEN).is_err());
         check_footer(&f, &hex::encode(info.block_id), &p, 64).unwrap();
+    }
+
+    /// When piece 3 (of 0-9, fetched first) arrives among the first 10:
+    /// first, in the middle or last. Pieces 10-15 take 10 s.
+    fn arrivals() -> [(&'static str, [Option<u64>; 16]); 3] {
+        let mut first = [Some(10); 16];
+        for s in &mut first[..10] {
+            *s = Some(11);
+        }
+        first[3] = Some(10);
+        let mut middle = [Some(10); 16];
+        middle[3] = Some(11);
+        for s in &mut middle[6..10] {
+            *s = Some(12);
+        }
+        let mut last = [Some(10); 16];
+        last[3] = Some(11);
+        [("first", first), ("middle", middle), ("last", last)]
+    }
+
+    /// R2-F1: a piece whose footer disagrees with the others is left out
+    /// wherever it arrives, a spare takes its place, and its holder is
+    /// marked as trouble.
+    #[tokio::test(start_paused = true)]
+    async fn a_piece_whose_footer_disagrees_is_left_out_wherever_it_arrives() {
+        let mut keys = [0u8; 16];
+        keys[3] = 1;
+        for (name, secs) in arrivals() {
+            let (r, _, troubled) = run_race_keyed(secs, [false; 16], keys).await;
+            let want: Vec<String> = (0..11).filter(|&i| i != 3).map(|i| format!("p{i:02}")).collect();
+            assert_eq!(got(&r), want, "{name}");
+            assert_eq!(r.spares, 1, "{name}");
+            assert_eq!(troubled, vec!["dev03"], "{name}");
+            assert_eq!(r.bad.iter().map(|(i, _, failed)| (*i, *failed)).collect::<Vec<_>>(), vec![(3, false)], "{name}");
+        }
+    }
+
+    /// With exactly 10 pieces reachable and one of them disagreeing, the
+    /// block can't be fetched: the error says so and names the holder.
+    #[tokio::test(start_paused = true)]
+    async fn with_exactly_10_reachable_a_disagreeing_piece_fails_naming_its_holder() {
+        let mut keys = [0u8; 16];
+        keys[3] = 1;
+        let mut fail = [false; 16];
+        for f in &mut fail[10..] {
+            *f = true;
+        }
+        let (r, _, troubled) = run_race_keyed([Some(1); 16], fail, keys).await;
+        assert_eq!(r.ok.len(), 9);
+        assert!(!got(&r).contains(&"p03".to_string()));
+        assert!(troubled.contains(&"dev03".to_string()), "{troubled:?}");
+        let devs = sixteen();
+        let c = block(&devs.iter().map(String::as_str).collect::<Vec<_>>(), &[]);
+        let e = fetch_failed(&"ab".repeat(16), &c, &r);
+        let fault = donor_fault(&e).expect("a failure the holders caused");
+        assert_eq!(fault.pieces.iter().map(|(d, i, _)| (d.as_str(), *i)).collect::<Vec<_>>(), vec![("dev03", 3)]);
+        let msg = format!("{e:#}");
+        assert!(msg.contains("only 9 of 16") && msg.contains("footer disagrees") && msg.contains("device dev03"), "{msg}");
+        // Holders that only couldn't be reached aren't a fault of theirs.
+        let (r, _, _) = run_race_keyed([Some(1); 16], fail, [0; 16]).await;
+        assert_eq!(r.ok.len(), 10);
+        let mut fail9 = fail;
+        fail9[0] = true;
+        let (r, _, _) = run_race_keyed([Some(1); 16], fail9, [0; 16]).await;
+        assert!(donor_fault(&fetch_failed(&"ab".repeat(16), &c, &r)).is_none());
+    }
+
+    /// `pieces` as their holders send them, `secs[i]` after asked (None:
+    /// the holder can't be reached, after 1 s), written to `dir` and
+    /// checked as `fetch_one` checks them, raced as `download` does.
+    async fn race_real(
+        info: &BlockInfo,
+        pieces: &[Vec<u8>],
+        secs: [Option<u64>; 16],
+        dir: &Path,
+    ) -> (Raced<(PathBuf, u64, Footer)>, Vec<String>) {
+        let devs = sixteen();
+        let c = block(&devs.iter().map(String::as_str).collect::<Vec<_>>(), &[]);
+        let order = fetch_order(&c);
+        let block_id = hex::encode(info.block_id);
+        let troubled = Mutex::new(Vec::new());
+        let (block_id, c_ref) = (&block_id, &c);
+        let fetch = |i: usize| async move {
+            let dest = dir.join(format!("p{i:02}.piece"));
+            let Some(n) = secs[i] else {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                return (i, Err(anyhow!("piece {i}: can't reach device")));
+            };
+            tokio::time::sleep(Duration::from_secs(n)).await;
+            let r = (|| -> Result<(PathBuf, u64, Footer)> {
+                fs::write(&dest, &pieces[i])?;
+                let f = verify_piece(&mut File::open(&dest)?)
+                    .map_err(|e| BadPiece { index: i as u8, why: e.to_string() })?;
+                check_footer(&f, block_id, &located(info, i as u8, &c_ref[i].device), NETWORK_STRIPE_LEN)?;
+                Ok((dest, pieces[i].len() as u64, f))
+            })();
+            (i, r)
+        };
+        let shared = |(_, _, f): &(PathBuf, u64, Footer)| f.shared();
+        let raced = race(&order, &c, DATA_SHARDS, fetch, shared, |d| troubled.lock().unwrap().push(d.to_string())).await;
+        (raced, troubled.into_inner().unwrap())
+    }
+
+    /// R2-F1 with real pieces: one holder changed the nonce prefix in its
+    /// piece's footer (self-check recomputed, so it passes every check a
+    /// fetch makes). Wherever it arrives, the other 10 restore the block
+    /// and rebuild every piece not fetched, the changed one included, as
+    /// recorded; its holder is marked as trouble.
+    #[tokio::test(start_paused = true)]
+    async fn one_changed_footer_among_the_holders_still_restores_and_repairs() {
+        let (info, pieces, plain) = encoded(300_000, &EncodeOptions::default());
+        let key = MasterKey::from_bytes([7u8; 32]);
+        let mut sent = pieces.clone();
+        sent[3] = reforged(&pieces[3], |f| f.nonce_prefix[0] ^= 0xff);
+        for (name, secs) in arrivals() {
+            let dir = tempfile::tempdir().unwrap();
+            let (r, troubled) = race_real(&info, &sent, secs, dir.path()).await;
+            assert_eq!(r.ok.len(), 10, "{name}");
+            assert!(r.ok.iter().all(|(_, _, f)| f.index != 3), "{name}");
+            assert_eq!(troubled, vec!["dev03"], "{name}");
+            let open = || {
+                let files = r.ok.iter().map(|(p, _, _)| File::open(p).map(BufReader::new));
+                files.collect::<std::io::Result<Vec<_>>>().unwrap()
+            };
+            let mut out = Vec::new();
+            decode_block(&key, open(), &mut out).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(out, plain, "{name}");
+            let kept: Vec<u8> = r.ok.iter().map(|(_, _, f)| f.index).collect();
+            let want: Vec<(u8, Vec<u8>)> = (0..16u8).filter(|i| !kept.contains(i)).map(|i| (i, Vec::new())).collect();
+            let (report, rebuilt) = regenerate_pieces(open(), want).unwrap_or_else(|e| panic!("{name}: {e}"));
+            for (i, p) in &rebuilt {
+                assert!(*p == pieces[*i as usize], "{name}: piece {i}");
+            }
+            assert!(report.rebuilt.contains(&(3, info.piece_hashes[3])), "{name}");
+        }
+        // Exactly 10 reachable, one of them changed: no block, a clear
+        // error naming the holder, and nothing rebuilt from 9.
+        let mut secs = [Some(10); 16];
+        for s in &mut secs[10..] {
+            *s = None;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (r, _) = race_real(&info, &sent, secs, dir.path()).await;
+        assert_eq!(r.ok.len(), 9);
+        let devs = sixteen();
+        let c = block(&devs.iter().map(String::as_str).collect::<Vec<_>>(), &[]);
+        let e = fetch_failed(&hex::encode(info.block_id), &c, &r);
+        let named = donor_fault(&e).map(|f| f.pieces.iter().map(|(d, i, _)| (d.clone(), *i)).collect::<Vec<_>>());
+        assert_eq!(named, Some(vec![("dev03".into(), 3)]));
+    }
+
+    /// R5-F4 at the fetch: a block whose owner wrote a 4 GiB stripe into
+    /// every footer is refused piece by piece before anything is rebuilt,
+    /// and the failure is one the holders' pieces caused.
+    #[tokio::test(start_paused = true)]
+    async fn a_block_with_a_forged_stripe_is_refused_before_rebuilding() {
+        let (info, pieces, _) = encoded(999, &EncodeOptions::default());
+        let sent: Vec<Vec<u8>> = pieces
+            .iter()
+            .map(|p| {
+                reforged(p, |f| {
+                    f.stripe_len = 0xFFFF_FFFE;
+                    f.sealed_len = 10 * f.payload_len;
+                })
+            })
+            .collect();
+        let dir = tempfile::tempdir().unwrap();
+        let (r, troubled) = race_real(&info, &sent, [Some(1); 16], dir.path()).await;
+        // It stops once 10 can't arrive (7 refusals here): every one is
+        // the stripe check, before any rebuild.
+        assert!(r.ok.is_empty());
+        assert!(r.bad.len() >= 7 && r.bad.len() == troubled.len(), "{:?}", r.bad);
+        assert!(r.bad.iter().all(|(_, why, failed)| *failed && why.contains("stripes of 4294967294 bytes")), "{:?}", r.bad);
+        let devs = sixteen();
+        let c = block(&devs.iter().map(String::as_str).collect::<Vec<_>>(), &[]);
+        let e = fetch_failed(&hex::encode(info.block_id), &c, &r);
+        assert_eq!(donor_fault(&e).map(|f| f.pieces.len()), Some(r.bad.len()));
     }
 }

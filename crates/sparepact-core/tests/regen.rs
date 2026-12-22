@@ -119,6 +119,62 @@ fn bad_requests_are_refused() {
     assert!(matches!(regen(&pieces, &from, &[12, 12]), Err(Error::Options(_))));
 }
 
+// ------------------------------------------- footers (security audit run 2, R2-F1)
+
+/// One holder rewrites a field every piece shares (the nonce prefix) in
+/// the piece it holds, and recomputes the footer's unkeyed check.
+fn poisoned(piece: &[u8]) -> Vec<u8> {
+    let n = piece.len() - FOOTER_LEN;
+    let mut f = Footer::from_bytes(piece[n..].try_into().unwrap()).unwrap();
+    f.nonce_prefix[0] ^= 0xff;
+    let mut out = piece[..n].to_vec();
+    out.extend_from_slice(&f.to_bytes());
+    out
+}
+
+/// R2-F1, inverted: with 11 pieces, one of them with a changed footer, the
+/// other 10 rebuild and restore the block wherever the changed one comes
+/// (it used to win when it came first); with exactly 10, it fails as 9
+/// good pieces, not 1.
+#[test]
+fn a_changed_footer_is_outvoted_wherever_it_comes() {
+    let key = MasterKey::generate();
+    let data = random(200_000, 13);
+    let opts = EncodeOptions::default();
+    let (info, pieces) = encode_block(&key, &mut &data[..], vec![Vec::new(); TOTAL_SHARDS], &opts).unwrap();
+    let bad = poisoned(&pieces[9]);
+    assert_ne!(bad, pieces[9]);
+    let honest: Vec<Vec<u8>> = (5..TOTAL_SHARDS).filter(|&i| i != 9).map(|i| pieces[i].clone()).collect();
+    for pos in [0, 5, 10] {
+        let mut set = honest.clone();
+        set.insert(pos, bad.clone());
+        let inputs = || set.iter().map(|p| Cursor::new(p.clone())).collect::<Vec<_>>();
+        let (report, out) = regenerate_pieces(inputs(), vec![(0u8, Vec::new()), (9u8, Vec::new())])
+            .unwrap_or_else(|e| panic!("regen with the changed piece at {pos}: {e}"));
+        assert_eq!(out[0].1, pieces[0], "at {pos}");
+        assert_eq!(out[1].1, pieces[9], "at {pos}: the honest piece 9 comes back");
+        assert_eq!(report.rebuilt[1], (9, info.piece_hashes[9]));
+        assert_eq!(report.rejected.len(), 1);
+        assert_eq!(report.rejected[0].0, pos);
+        assert!(report.rejected[0].1.contains("footer disagrees"), "{:?}", report.rejected);
+        let mut back = Vec::new();
+        let r = decode_block(&key, inputs(), &mut back)
+            .unwrap_or_else(|e| panic!("restore with the changed piece at {pos}: {e}"));
+        assert_eq!(back, data);
+        assert_eq!(r.rejected.iter().map(|(p, _)| *p).collect::<Vec<_>>(), vec![pos]);
+    }
+    let ten: Vec<Vec<u8>> = (6..TOTAL_SHARDS).filter(|&i| i != 9).map(|i| pieces[i].clone()).collect();
+    for pos in [0, 5, 9] {
+        let mut set = ten.clone();
+        set.insert(pos, bad.clone());
+        let inputs = || set.iter().map(|p| Cursor::new(p.clone())).collect::<Vec<_>>();
+        let e = regenerate_pieces(inputs(), vec![(0u8, Vec::new())]).unwrap_err();
+        assert!(matches!(e, Error::NotEnoughPieces { have: 9, need: 10 }), "at {pos}: {e}");
+        let e = decode_block(&key, inputs(), &mut Vec::new()).unwrap_err();
+        assert!(matches!(e, Error::NotEnoughPieces { have: 9, need: 10 }), "at {pos}: {e}");
+    }
+}
+
 // ------------------------------------------- memory (security audit run 5, R5-F4)
 
 /// Footers rewritten as a block's owner can: a 4 GiB stripe on a small
@@ -153,7 +209,8 @@ fn under_the_limit() {
     // rebuilds a data and a parity piece, the owner restores through parity.
     let key = MasterKey::from_bytes([3; 32]);
     let data = random(1_500_000, 21);
-    let (info, pieces) = encode_block(&key, &mut &data[..], vec![Vec::new(); TOTAL_SHARDS], &EncodeOptions::default()).unwrap();
+    let opts = EncodeOptions::default();
+    let (info, pieces) = encode_block(&key, &mut &data[..], vec![Vec::new(); TOTAL_SHARDS], &opts).unwrap();
     let (report, out) = regen(&pieces, &(1..=DATA_SHARDS).collect::<Vec<_>>(), &[0, 15]).unwrap();
     assert_eq!((&out[0], &out[1]), (&pieces[0], &pieces[15]));
     assert_eq!(report.rebuilt, vec![(0, info.piece_hashes[0]), (15, info.piece_hashes[15])]);
@@ -169,7 +226,8 @@ fn under_the_limit() {
     let forged = huge_stripe(&small);
     let r = regen(&forged, &(1..=DATA_SHARDS).collect::<Vec<_>>(), &[0, 15]);
     println!("MARK forged-regen {:?}", r.map(|(rep, _)| rep.rebuilt.len()));
-    let r = decode_block(&key, forged.iter().take(DATA_SHARDS).map(|p| Cursor::new(p.clone())).collect(), &mut Vec::new());
+    let ten = forged.iter().take(DATA_SHARDS).map(|p| Cursor::new(p.clone())).collect();
+    let r = decode_block(&key, ten, &mut Vec::new());
     println!("MARK forged-decode {:?}", r.map(|rep| rep.plain_len));
     let n = forged[0].len() - FOOTER_LEN;
     let f = Footer::from_bytes(forged[0][n..].try_into().unwrap()).unwrap();

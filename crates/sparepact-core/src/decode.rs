@@ -17,7 +17,7 @@ use crate::{
     encode::aad,
     error::{DecryptFailed, from_io},
     keys::MasterKey,
-    piece::{Footer, NONCE_PREFIX_LEN, full_stripes, last_shard_len, read_buf_len, verify_piece},
+    piece::{Footer, NONCE_PREFIX_LEN, SharedFields, full_stripes, last_shard_len, read_buf_len, verify_piece},
     suite::{DATA_SHARDS, PARITY_SHARDS, SEGMENT_LEN, TAG_LEN, TOTAL_SHARDS},
 };
 
@@ -240,7 +240,9 @@ pub(crate) struct Gathered<R> {
 
 /// Verifies every piece against its own hash and sorts the good ones by index.
 /// Corrupted, truncated, foreign and duplicate pieces are set aside. If pieces
-/// from several blocks were mixed in, the best-represented block wins.
+/// from several blocks were mixed in, or a piece's footer was changed (its
+/// shared fields, security audit run 2, R2-F1), the most common block and
+/// footer win, whatever order the pieces came in; on a tie, the first.
 pub(crate) fn gather<R: Read + Seek>(pieces: Vec<R>) -> Result<Gathered<R>> {
     let mut rejected = Vec::new();
     let mut valid = Vec::new();
@@ -251,19 +253,22 @@ pub(crate) fn gather<R: Read + Seek>(pieces: Vec<R>) -> Result<Gathered<R>> {
         }
     }
 
-    let mut counts: HashMap<[u8; 16], usize> = HashMap::new();
+    let mut counts: HashMap<SharedFields, usize> = HashMap::new();
     for (_, f, _) in &valid {
-        *counts.entry(f.block_id).or_default() += 1;
+        *counts.entry(f.shared()).or_default() += 1;
     }
-    let Some((&block_id, _)) = counts.iter().max_by_key(|(_, n)| **n) else {
+    let most = counts.values().copied().max().unwrap_or(0);
+    let Some(reference) = valid.iter().map(|(_, f, _)| f).find(|f| counts[&f.shared()] == most).cloned() else {
         return Err(Error::NotEnoughPieces { have: 0, need: DATA_SHARDS });
     };
-    let reference = valid.iter().find(|(_, f, _)| f.block_id == block_id).map(|(_, f, _)| f.clone()).unwrap();
+    let block_id = reference.block_id;
 
     let mut slots: Vec<Option<R>> = (0..TOTAL_SHARDS).map(|_| None).collect();
     for (pos, f, r) in valid {
-        if !f.same_block(&reference) {
+        if f.block_id != block_id {
             rejected.push((pos, "belongs to a different block".into()));
+        } else if f.shared() != reference.shared() {
+            rejected.push((pos, "its footer disagrees with the block's other pieces".into()));
         } else if slots[f.index as usize].is_some() {
             rejected.push((pos, format!("duplicate of piece {}", f.index)));
         } else {

@@ -116,6 +116,37 @@ impl Footer {
             && self.sealed_len == other.sealed_len
             && self.payload_len == other.payload_len
     }
+
+    /// The fields every piece of a block has in common: everything but the
+    /// index and the payload hash. Only the footer's own unkeyed check
+    /// covers them, so one holder can change them in the piece it holds
+    /// (security audit run 2, R2-F1): pieces are rebuilt together only
+    /// when these agree, and the most common value wins.
+    pub fn shared(&self) -> SharedFields {
+        SharedFields {
+            suite: self.suite,
+            data_shards: self.data_shards,
+            parity_shards: self.parity_shards,
+            stripe_len: self.stripe_len,
+            block_id: self.block_id,
+            nonce_prefix: self.nonce_prefix,
+            sealed_len: self.sealed_len,
+            payload_len: self.payload_len,
+        }
+    }
+}
+
+/// See [`Footer::shared`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SharedFields {
+    pub suite: u8,
+    pub data_shards: u8,
+    pub parity_shards: u8,
+    pub stripe_len: u32,
+    pub block_id: [u8; 16],
+    pub nonce_prefix: [u8; NONCE_PREFIX_LEN],
+    pub sealed_len: u64,
+    pub payload_len: u64,
 }
 
 /// Bytes per piece in the final, shorter stripe (0 if every stripe is full).
