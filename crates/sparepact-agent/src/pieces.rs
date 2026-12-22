@@ -63,6 +63,8 @@ const MAX_PIECE: u64 = 1 << 30;
 
 /// Connection close code: this donor serves enough connections already.
 const CLOSE_BUSY: u32 = 1;
+/// Stream stop code: this donor already holds the piece being sent.
+const STOP_HELD: u32 = 1;
 
 /// Time limits and caps for serving other devices (security audit run 2,
 /// R2-F3 and R2-F5). Pieces can be up to 1 GiB and an owner's uplink a few
@@ -688,8 +690,11 @@ impl PieceStore {
             && len == h.piece_len
             && self.check(&existing, h).await.is_ok()
         {
-            drain(recv).await;
-            return Ok(receipt()); // already have exactly this piece
+            // Already have exactly this piece: stop the stream rather than
+            // read whatever follows, unbounded and unpaced (security audit
+            // run 2, R2-F6). Owners read this reply after a stopped send.
+            let _ = recv.stop(STOP_HELD.into());
+            return Ok(receipt());
         }
         let (i, tmp, dest) = {
             let mut locs = self.locs.lock().unwrap();
@@ -871,11 +876,6 @@ impl PieceStore {
         file.seek(std::io::SeekFrom::Start(start)).await?;
         Ok((footer, file))
     }
-}
-
-async fn drain(recv: &mut RecvStream) {
-    let mut buf = vec![0u8; 64 * 1024];
-    while let Ok(Some(_)) = recv.read(&mut buf).await {}
 }
 
 /// Owner side: send a piece file; returns the donor's signed receipt and

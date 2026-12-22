@@ -754,3 +754,65 @@ async fn connections_are_capped() {
     }
     assert!(again, "a freed seat is taken again");
 }
+
+/// R2-F6, inverted: a STORE for a piece the donor already holds used to be
+/// drained to its end, with no length bound and no download pacing (32 MB
+/// behind a 30 KB piece went through in about a second). Now the donor
+/// stops the stream at once and still answers with its receipt, which
+/// owners read after a stopped send.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_piece_is_not_read_again() {
+    let t = tempfile::tempdir().unwrap();
+    let (block, hs) = pieces(t.path());
+    let n = hs[3].piece_len;
+    let d = donor(t.path(), 10_000_000).await;
+    let (_ep, conn) = owner_conn(&d).await;
+    store_piece(&conn, &d.ticketed(&hs[3]), &t.path().join("p03.piece"), Lane::Free).await.unwrap();
+
+    let (mut send, mut recv) = raw_store(&conn, &d.ticketed(&hs[3]), &[]).await;
+    let junk = vec![0x5A; 64 * 1024];
+    let (mut written, mut stopped) = (0u64, false);
+    while written < 32_000_000 {
+        if send.write_all(&junk).await.is_err() {
+            stopped = true;
+            break;
+        }
+        written += junk.len() as u64;
+    }
+    let reply = raw_reply(&mut recv, 10).await;
+    assert!(stopped, "the donor stopped the stream (it took {written} bytes)");
+    assert!(written < n + 9 * 1024 * 1024, "no more than a stream window went: {written}");
+    let receipt = reply.as_ref().and_then(|r| r["receipt"].as_str()).expect("a receipt");
+    verify_receipt(&d.id, &block, 3, &hs[3].piece_hash, n, receipt).expect("receipt verifies");
+    assert_eq!(d.store.used(), n);
+
+    // The owner's own re-store of the held piece still gets its receipt.
+    let (r, _) = store_piece(&conn, &d.ticketed(&hs[3]), &t.path().join("p03.piece"), Lane::Free).await.unwrap();
+    verify_receipt(&d.id, &block, 3, &hs[3].piece_hash, n, &r).expect("receipt verifies");
+}
+
+/// R2-F6, what owners see (0.2.48 ones too: store_piece reads the reply
+/// after a stopped send, unchanged): re-storing a held piece bigger than
+/// the 8 MiB stream window, the owner's send is stopped part way, and it
+/// still gets the receipt and counts the piece as stored.
+#[tokio::test(flavor = "multi_thread")]
+async fn re_storing_a_large_held_piece_still_gets_its_receipt() {
+    let t = tempfile::tempdir().unwrap();
+    let bytes = self_consistent(10 << 20, 0x42);
+    let path = t.path().join("big.piece");
+    std::fs::write(&path, &bytes).unwrap();
+    let f = Footer::from_bytes(&bytes[bytes.len() - FOOTER_LEN..].try_into().unwrap()).unwrap();
+    let h = StoreHeader {
+        block_id: "cd".repeat(16),
+        index: 0,
+        piece_hash: f.payload_hash.to_hex().to_string(),
+        piece_len: bytes.len() as u64,
+        ticket: None,
+    };
+    let d = donor(t.path(), 100_000_000).await;
+    let (_ep, conn) = owner_conn(&d).await;
+    store_piece(&conn, &d.ticketed(&h), &path, Lane::Free).await.unwrap();
+    let (r, _) = store_piece(&conn, &d.ticketed(&h), &path, Lane::Free).await.expect("the re-store succeeds");
+    verify_receipt(&d.id, &h.block_id, 0, &h.piece_hash, h.piece_len, &r).expect("receipt verifies");
+    assert_eq!(d.store.used(), h.piece_len);
+}
