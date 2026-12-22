@@ -22,13 +22,13 @@
 //! anything without one, and everything until it knows the coordinator's key.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, RwLock,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -60,6 +60,61 @@ const OP_FETCH: u8 = 2;
 const OP_FETCH_RANGE: u8 = 3;
 const MAX_FRAME: usize = 64 * 1024;
 const MAX_PIECE: u64 = 1 << 30;
+
+/// Time limits for serving other devices (security audit run 2, R2-F3).
+/// Pieces can be up to 1 GiB and an owner's uplink a few hundred kbps, so
+/// a STORE has no total deadline; it must keep moving. Only time spent
+/// waiting for the owner's bytes counts, never this device's own download
+/// limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ServeRules {
+    /// A STORE that gets no bytes for this long is dropped.
+    pub stall: Duration,
+    /// After this long waiting for a STORE's bytes, they must have come at
+    /// `min_rate` bytes per second or better on average.
+    pub grace: Duration,
+    pub min_rate: u64,
+}
+
+impl Default for ServeRules {
+    /// An owner's own uploads keep at least 15% of its upload limit, which
+    /// can't go below 1 Mbps, while it serves others: about 18 kB/s for up
+    /// to ~50 piece streams at once (3 blocks of 16, plus moves), in 64 KiB
+    /// chunks. That is ~360 B/s and a chunk every few minutes per stream at
+    /// worst, so 128 B/s after 5 minutes, and no 5-minute gap.
+    fn default() -> Self {
+        Self { stall: Duration::from_secs(300), grace: Duration::from_secs(300), min_rate: 128 }
+    }
+}
+
+/// A STORE being received, so a second one for the same piece doesn't
+/// reserve its space again (R2-F3).
+struct Receiving {
+    remote: String,
+    id: u64,
+    cancel: Arc<tokio::sync::Notify>,
+}
+
+type ReceivingMap = Arc<Mutex<HashMap<(String, u8), Receiving>>>;
+
+/// Holds a piece's place in [`PieceStore::receiving`] while its STORE runs.
+struct ReceiveSlot {
+    map: ReceivingMap,
+    key: (String, u8),
+    id: u64,
+    cancel: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for ReceiveSlot {
+    fn drop(&mut self) {
+        let mut map = self.map.lock().unwrap();
+        if map.get(&self.key).is_some_and(|r| r.id == self.id) {
+            map.remove(&self.key);
+        }
+    }
+}
+
+static RECEIVE_IDS: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StoreHeader {
@@ -296,12 +351,29 @@ pub struct PieceStore {
     /// unchecked: the download cap relies on fetch tickets
     /// (docs/research/download-caps.md). Only tests without tickets leave it off.
     require_tickets: bool,
+    rules: ServeRules,
+    /// STOREs being received, by piece: one at a time each (R2-F3).
+    receiving: ReceivingMap,
 }
 
 impl PieceStore {
     pub fn open(cfgs: Vec<LocationConfig>, key: DeviceKey) -> Result<Self> {
         let locs = Locations::open(&cfgs);
-        Ok(Self { locs: Mutex::new(locs), cfgs, key, coordinator_key: RwLock::new(None), require_tickets: false })
+        Ok(Self {
+            locs: Mutex::new(locs),
+            cfgs,
+            key,
+            coordinator_key: RwLock::new(None),
+            require_tickets: false,
+            rules: ServeRules::default(),
+            receiving: ReceivingMap::default(),
+        })
+    }
+
+    /// Other time limits than [`ServeRules::default`] (tests use short ones).
+    pub fn with_rules(mut self, rules: ServeRules) -> Self {
+        self.rules = rules;
+        self
     }
 
     /// Require the coordinator's tickets for every STORE and FETCH.
@@ -470,7 +542,7 @@ impl PieceStore {
         match op[0] {
             OP_STORE => {
                 let h: StoreHeader = read_frame(recv).await?;
-                let receipt = self.store(&h, recv).await?;
+                let receipt = self.store(&h, recv, remote).await?;
                 Ok(Some(Reply { receipt: Some(receipt), ..Default::default() }))
             }
             OP_FETCH => {
@@ -487,7 +559,26 @@ impl PieceStore {
         }
     }
 
-    async fn store(&self, h: &StoreHeader, recv: &mut RecvStream) -> Result<String> {
+    /// Takes the piece's place among the STOREs being received (R2-F3): a
+    /// ticket is good for one upload at a time, not one per stream. The same
+    /// device again replaces its earlier upload, which is stale (a retry on
+    /// a new connection while the old one hasn't timed out here yet);
+    /// another device is refused while it runs.
+    fn begin_receiving(&self, h: &StoreHeader, remote: &str) -> Result<ReceiveSlot> {
+        let key = (h.block_id.clone(), h.index);
+        let mut map = self.receiving.lock().unwrap();
+        if let Some(r) = map.get(&key) {
+            if r.remote != remote {
+                bail!("piece {} is already being stored here", h.index);
+            }
+            r.cancel.notify_one();
+        }
+        let (id, cancel) = (RECEIVE_IDS.fetch_add(1, Ordering::Relaxed), Arc::new(tokio::sync::Notify::new()));
+        map.insert(key.clone(), Receiving { remote: remote.to_string(), id, cancel: cancel.clone() });
+        Ok(ReceiveSlot { map: self.receiving.clone(), key, id, cancel })
+    }
+
+    async fn store(&self, h: &StoreHeader, recv: &mut RecvStream, remote: &str) -> Result<String> {
         check_addr(&h.block_id, h.index)?;
         if !is_hex_id(&h.piece_hash, 32) || h.piece_len == 0 || h.piece_len > MAX_PIECE {
             bail!("invalid store request");
@@ -506,6 +597,7 @@ impl PieceStore {
             )
             .map_err(|e| anyhow!("store ticket refused: {e}"))?;
         }
+        let slot = self.begin_receiving(h, remote)?;
         let receipt = || self.key.sign_receipt(&h.block_id, h.index, &h.piece_hash, h.piece_len);
         if let Some((existing, len)) = self.locate(&h.block_id, h.index)?
             && len == h.piece_len
@@ -519,7 +611,7 @@ impl PieceStore {
             let i = locs.begin_store(h.piece_len)?;
             (i, locs.tmp_dir(i).join(hex::encode(random_bytes::<8>())), locs.piece_path(i, &h.block_id, h.index))
         };
-        let result = self.receive(h, recv, &tmp, &dest).await;
+        let result = self.receive(h, recv, &tmp, &dest, &slot.cancel).await;
         let mut locs = self.locs.lock().unwrap();
         match result {
             Ok(()) => {
@@ -534,14 +626,39 @@ impl PieceStore {
         }
     }
 
-    async fn receive(&self, h: &StoreHeader, recv: &mut RecvStream, tmp: &Path, dest: &Path) -> Result<()> {
+    /// Receives a piece into `tmp`, checks it and moves it to `dest`. A
+    /// stream that stalls or crawls (see [`ServeRules`]) or is replaced by
+    /// a newer upload of the piece (`cancel`) ends here, which gives back
+    /// its space, temp file and handle (R2-F3).
+    async fn receive(
+        &self,
+        h: &StoreHeader,
+        recv: &mut RecvStream,
+        tmp: &Path,
+        dest: &Path,
+        cancel: &tokio::sync::Notify,
+    ) -> Result<()> {
+        let rules = self.rules;
         let mut file = fs::File::create(tmp).await?;
         let mut buf = vec![0u8; 64 * 1024];
         let mut got = 0u64;
-        while let Some(n) = recv.read(&mut buf).await? {
+        // Time spent waiting for the owner's bytes, not in `limits::take`.
+        let mut waited = Duration::ZERO;
+        loop {
+            let asked = Instant::now();
+            let read = tokio::select! {
+                r = recv.read(&mut buf) => r?,
+                _ = tokio::time::sleep(rules.stall) => bail!("piece stalled: nothing came for {} s", rules.stall.as_secs()),
+                _ = cancel.notified() => bail!("piece replaced by a newer upload of it from the same device"),
+            };
+            waited += asked.elapsed();
+            let Some(n) = read else { break };
             got += n as u64;
             if got > h.piece_len {
                 bail!("piece is longer than announced");
+            }
+            if waited >= rules.grace && got < rules.min_rate.saturating_mul(waited.as_secs()) {
+                bail!("piece coming too slowly ({got} bytes in {} s)", waited.as_secs());
             }
             file.write_all(&buf[..n]).await?;
             // Reading slower makes QUIC slow the sender down.

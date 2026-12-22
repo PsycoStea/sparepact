@@ -1,12 +1,15 @@
 //! The piece protocol between two real iroh endpoints in one process.
 
-use std::{path::Path, sync::Arc};
+use std::{path::Path, sync::Arc, time::Duration};
 
-use iroh::{Endpoint, endpoint::Connection};
+use iroh::{
+    Endpoint,
+    endpoint::{Connection, RecvStream, SendStream},
+};
 use sparepact_agent::{
     device_endpoint,
     locations::LocationConfig,
-    pieces::{PIECE_ALPN, PieceStore, StoreHeader, fetch_piece, fetch_piece_range, store_piece},
+    pieces::{PIECE_ALPN, PieceStore, ServeRules, StoreHeader, fetch_piece, fetch_piece_range, store_piece},
     limits::Lane,
 };
 use sparepact_core::{
@@ -51,6 +54,10 @@ async fn donor(dir: &Path, quota: u64) -> Donor {
 /// A donor as the service runs it (tickets required), with the coordinator's
 /// key pinned or not yet.
 async fn donor_pinned(dir: &Path, quota: u64, pinned: bool) -> Donor {
+    donor_with(dir, quota, pinned, ServeRules::default()).await
+}
+
+async fn donor_with(dir: &Path, quota: u64, pinned: bool, rules: ServeRules) -> Donor {
     let key = DeviceKey::generate();
     let id = key.device_id();
     let ep = device_endpoint(&key, vec![PIECE_ALPN.to_vec()]).await.unwrap();
@@ -60,7 +67,8 @@ async fn donor_pinned(dir: &Path, quota: u64, pinned: bool) -> Donor {
         PieceStore::open(vec![loc], key)
             .unwrap()
             .with_coordinator_key(pinned.then(|| coord.device_id()))
-            .requiring_tickets(),
+            .requiring_tickets()
+            .with_rules(rules),
     );
     let (accept_ep, s) = (ep.clone(), store.clone());
     tokio::spawn(async move {
@@ -530,4 +538,142 @@ async fn a_whole_fetch_takes_only_the_recorded_length() {
     let (r, written) = hostile_fetch(big.len() as u64, big, Some((0, 4096))).await;
     assert!(r.unwrap_err().to_string().contains("donor announced"));
     assert_eq!(written, None);
+}
+
+/// A STORE as a hostile peer sends it: op, header, then `body`, and the
+/// stream left open. Returns the stream.
+async fn raw_store(conn: &Connection, h: &StoreHeader, body: &[u8]) -> (SendStream, RecvStream) {
+    let (mut send, recv) = conn.open_bi().await.unwrap();
+    let hb = serde_json::to_vec(h).unwrap();
+    send.write_all(&[1]).await.unwrap();
+    send.write_all(&(hb.len() as u32).to_le_bytes()).await.unwrap();
+    send.write_all(&hb).await.unwrap();
+    send.write_all(body).await.unwrap();
+    (send, recv)
+}
+
+/// The donor's reply on a raw stream, if one comes within `secs`.
+async fn raw_reply(recv: &mut RecvStream, secs: u64) -> Option<serde_json::Value> {
+    let read = async {
+        let mut len = [0u8; 4];
+        recv.read_exact(&mut len).await.ok()?;
+        let mut buf = vec![0u8; u32::from_le_bytes(len) as usize];
+        recv.read_exact(&mut buf).await.ok()?;
+        serde_json::from_slice(&buf).ok()
+    };
+    tokio::time::timeout(Duration::from_secs(secs), read).await.ok().flatten()
+}
+
+fn refusal(reply: &Option<serde_json::Value>) -> String {
+    reply.as_ref().and_then(|r| r["error"].as_str()).unwrap_or("(no reply)").to_string()
+}
+
+/// Uploads in progress on the donor (its temp files).
+fn tmp_files(dir: &Path) -> usize {
+    std::fs::read_dir(dir.join("pieces").join(".tmp")).map_or(0, |d| d.count())
+}
+
+/// Waits up to `secs` for `f`; returns whether it held.
+async fn wait_for(secs: u64, f: impl Fn() -> bool) -> bool {
+    let until = std::time::Instant::now() + Duration::from_secs(secs);
+    while std::time::Instant::now() < until {
+        if f() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    f()
+}
+
+/// R2-F3, inverted: one store ticket used to reserve the piece's space once
+/// per stream (three header-only streams filled a donor offered 3x the
+/// piece). Now it reserves once: the same device's newer stream replaces
+/// its older one, and another device is refused while one runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_ticket_reserves_its_piece_once() {
+    let t = tempfile::tempdir().unwrap();
+    let (block, hs) = pieces(t.path());
+    let n = hs[3].piece_len;
+    let d = donor(t.path(), 3 * n).await;
+    let (_a, conn_a) = owner_conn(&d).await;
+    let h = d.ticketed(&hs[3]);
+    let mut streams = Vec::new();
+    for _ in 0..3 {
+        streams.push(raw_store(&conn_a, &h, &[]).await);
+    }
+    // Whichever the donor took last is the upload; the other two end.
+    let replies = futures::future::join_all(streams.iter_mut().map(|(_, r)| raw_reply(r, 5))).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(d.store.used(), n, "three streams with one ticket reserve the piece once");
+    assert_eq!(tmp_files(t.path()), 1);
+    let replaced = replies.iter().filter(|r| refusal(r).contains("replaced by a newer upload")).count();
+    assert_eq!(replaced, 2, "{:?}", replies.iter().map(refusal).collect::<Vec<_>>());
+
+    // Another device with the same ticket is refused while the upload runs.
+    let (_b, conn_b) = owner_conn(&d).await;
+    let (_s, mut r) = raw_store(&conn_b, &h, &[]).await;
+    let other = raw_reply(&mut r, 5).await;
+    assert!(refusal(&other).contains("already being stored here"), "{}", refusal(&other));
+    assert_eq!(d.store.used(), n);
+    // The rest of the space still takes other pieces.
+    store_piece(&conn_b, &d.ticketed(&hs[4]), &t.path().join("p04.piece"), Lane::Free).await.unwrap();
+
+    // The upload left hanging ends with its connection: one piece held.
+    conn_a.close(0u32.into(), b"done");
+    drop(streams);
+    assert!(wait_for(10, || d.store.used() == n && tmp_files(t.path()) == 0).await, "used {}", d.store.used());
+    assert!(d.store.piece_file(&block, 3).unwrap().is_none());
+    assert!(d.store.piece_file(&block, 4).unwrap().is_some());
+}
+
+/// R2-F3, inverted: a STORE that stops sending used to keep its space,
+/// temp file and handle for as long as the connection lived. Now it is
+/// dropped once nothing comes for `stall`, the connection staying open.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stalled_store_gives_its_space_back() {
+    let t = tempfile::tempdir().unwrap();
+    let (_, hs) = pieces(t.path());
+    let n = hs[3].piece_len;
+    let rules = ServeRules { stall: Duration::from_secs(1), ..ServeRules::default() };
+    let d = donor_with(t.path(), 10_000_000, true, rules).await;
+    let (_ep, conn) = owner_conn(&d).await;
+    let bytes = std::fs::read(t.path().join("p03.piece")).unwrap();
+    let (_send, mut recv) = raw_store(&conn, &d.ticketed(&hs[3]), &bytes[..1000]).await;
+    assert!(wait_for(5, || tmp_files(t.path()) == 1).await, "the store began");
+    assert!(wait_for(10, || d.store.used() == 0 && tmp_files(t.path()) == 0).await, "the stalled store gave its space back");
+    let reply = raw_reply(&mut recv, 5).await;
+    assert!(refusal(&reply).contains("stalled"), "{}", refusal(&reply));
+    assert!(conn.close_reason().is_none(), "only the stream ended");
+
+    // An honest store under the same rules.
+    store_piece(&conn, &d.ticketed(&hs[3]), &t.path().join("p03.piece"), Lane::Free).await.unwrap();
+    assert_eq!(d.store.used(), n);
+}
+
+/// R2-F3, inverted: a STORE that trickles in just often enough to dodge
+/// the stall limit is dropped once it falls under the minimum rate.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_trickled_store_is_dropped() {
+    let t = tempfile::tempdir().unwrap();
+    let (_, hs) = pieces(t.path());
+    let rules = ServeRules { stall: Duration::from_secs(2), grace: Duration::from_secs(2), min_rate: 10_000 };
+    let d = donor_with(t.path(), 10_000_000, true, rules).await;
+    let (_ep, conn) = owner_conn(&d).await;
+    let bytes = std::fs::read(t.path().join("p03.piece")).unwrap();
+    let (mut send, mut recv) = raw_store(&conn, &d.ticketed(&hs[3]), &[]).await;
+    // About 330 B/s, a write every 300 ms, for up to 15 s.
+    let trickle = tokio::spawn(async move {
+        for c in bytes.chunks(100).take(50) {
+            if send.write_all(c).await.is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        send
+    });
+    assert!(wait_for(5, || tmp_files(t.path()) == 1).await, "the store began");
+    assert!(wait_for(12, || d.store.used() == 0 && tmp_files(t.path()) == 0).await, "a trickle doesn't keep the space");
+    let reply = raw_reply(&mut recv, 5).await;
+    assert!(refusal(&reply).contains("too slowly"), "{}", refusal(&reply));
+    trickle.abort();
 }

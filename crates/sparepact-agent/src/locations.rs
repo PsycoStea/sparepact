@@ -237,8 +237,21 @@ impl Locations {
         self.grow(i, n);
     }
 
+    /// Indexes a stored piece. One already indexed under the same address
+    /// (stored twice, or replaced) gives its space back, and its file too if
+    /// it was in another location; in the same one the new file replaced it
+    /// (security audit run 2, R2-F3: a second copy used to stay charged).
     pub fn commit_store(&mut self, i: usize, block_id: &str, index: u8, n: u64) {
-        self.index.insert((block_id.to_string(), index), (i, n));
+        let old = self.index.insert((block_id.to_string(), index), (i, n));
+        if let Some((j, len)) = old {
+            if j != i {
+                let path = self.piece_path(j, block_id, index);
+                let _ = fs::remove_file(&path);
+                let _ = fs::remove_dir(path.parent().unwrap()); // only if now empty
+            }
+            self.locs[j].used = self.locs[j].used.saturating_sub(len);
+            self.grow(j, len);
+        }
     }
 
     /// Deletes a held piece and gives its space back to the reservation.
@@ -371,6 +384,8 @@ impl Locations {
             let _ = fs::remove_file(&src);
             let _ = fs::remove_dir(src.parent().unwrap());
             self.locs[from].used = self.locs[from].used.saturating_sub(n);
+            // Its space at `from` is given back here, not by commit_store.
+            self.index.remove(&(block.clone(), idx));
             self.commit_store(to, &block, idx, n);
             moved += 1;
             bytes += n;
@@ -606,6 +621,39 @@ mod tests {
         assert!(p.starts_with(a.path()), "moved to the other drive");
         assert!(!b.path().join(RESERVATION_FILE).exists());
         assert_eq!(fs::metadata(a.path().join(RESERVATION_FILE)).unwrap().len(), 1_000_000);
+    }
+
+    /// R2-F3, inverted: a piece stored a second time (two full uploads at
+    /// once used to be both charged, and the copy in another location left
+    /// behind) leaves one copy, charged once, after reopening and deleting.
+    #[test]
+    fn storing_a_held_piece_again_keeps_one_copy_charged_once() {
+        // The same location: the second file replaced the first.
+        let t = tempfile::tempdir().unwrap();
+        let mut l = Locations::open(&[cfg(t.path(), 10_000_000)]);
+        put(&mut l, "hh", 2, 1_000_000);
+        put(&mut l, "hh", 2, 1_000_000);
+        assert_eq!((l.used(), l.free()), (1_000_000, 9_000_000), "charged once");
+        assert_eq!(fs::metadata(t.path().join(RESERVATION_FILE)).unwrap().len(), 9_000_000);
+
+        // Two locations: the second copy lands in the other one.
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let cfgs = [cfg(a.path(), 5_000_000), cfg(b.path(), 5_000_000)];
+        let mut l = Locations::open(&cfgs);
+        let first = put(&mut l, "ii", 4, 1_000_000);
+        let second = put(&mut l, "ii", 4, 1_000_000);
+        assert_ne!(first, second, "the roomier location took the second copy");
+        assert_eq!(l.used(), 1_000_000, "charged once");
+        assert_eq!((l.locations()[first].used, l.locations()[second].used), (0, 1_000_000));
+        assert!(!l.piece_path(first, "ii", 4).exists(), "the first copy is gone, not orphaned");
+        assert_eq!(l.inventory().len(), 1);
+        let reopened = Locations::open(&cfgs);
+        assert_eq!(reopened.used(), 1_000_000, "nothing extra on disk");
+        drop(reopened);
+        let mut l = Locations::open(&cfgs);
+        l.delete("ii", 4).unwrap();
+        assert_eq!(l.used(), 0);
+        assert_eq!(Locations::open(&cfgs).used(), 0, "no copy left behind");
     }
 
     #[test]
