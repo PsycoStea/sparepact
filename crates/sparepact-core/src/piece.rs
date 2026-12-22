@@ -132,6 +132,14 @@ pub fn expected_payload_len(sealed_len: u64, stripe_len: u32) -> u64 {
     full_stripes(sealed_len, stripe_len) * stripe_len as u64 + last_shard_len(sealed_len, stripe_len)
 }
 
+/// Read buffer for each piece of a block: a stripe, but never more than
+/// the payload and within 8 KiB..1 MiB. `stripe_len` is whatever the footer
+/// says, and the footer comes from whoever wrote the piece (security audit
+/// run 5, R5-F4: a 4 GiB stripe on a 104-byte piece).
+pub(crate) fn read_buf_len(f: &Footer) -> usize {
+    (f.stripe_len as u64).min(f.payload_len).clamp(8 * 1024, 1024 * 1024) as usize
+}
+
 /// Reads and checks a piece's footer, then hashes its payload to confirm the
 /// piece is intact. Leaves the reader at the start of the payload.
 pub fn verify_piece<R: Read + Seek>(r: &mut R) -> Result<Footer> {

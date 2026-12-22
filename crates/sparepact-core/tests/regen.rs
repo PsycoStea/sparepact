@@ -4,7 +4,9 @@
 use std::io::Cursor;
 
 use sparepact_core::{
-    EncodeOptions, Error, MasterKey, decode_block, encode_block, regenerate_pieces,
+    EncodeOptions, Error, MasterKey, decode_block, decode_prefix, encode_block,
+    piece::{FOOTER_LEN, Footer},
+    regenerate_pieces,
     suite::{DATA_SHARDS, TOTAL_SHARDS},
 };
 
@@ -115,6 +117,93 @@ fn bad_requests_are_refused() {
     let from: Vec<usize> = (0..10).collect();
     assert!(matches!(regen(&pieces, &from, &[16]), Err(Error::Options(_))));
     assert!(matches!(regen(&pieces, &from, &[12, 12]), Err(Error::Options(_))));
+}
+
+// ------------------------------------------- memory (security audit run 5, R5-F4)
+
+/// Footers rewritten as a block's owner can: a 4 GiB stripe on a small
+/// piece, the footer's own check recomputed. Every piece still passes
+/// `verify_piece`, with its hash, block and index unchanged.
+fn huge_stripe(pieces: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    pieces
+        .iter()
+        .map(|p| {
+            let n = p.len() - FOOTER_LEN;
+            let mut f = Footer::from_bytes(p[n..].try_into().unwrap()).unwrap();
+            f.stripe_len = 0xFFFF_FFFE;
+            f.sealed_len = 10 * f.payload_len;
+            let mut q = p[..n].to_vec();
+            q.extend_from_slice(&f.to_bytes());
+            q
+        })
+        .collect()
+}
+
+const RLIMIT_TEST: &str = "rebuilds_fit_in_512_mib_of_address_space";
+const RLIMIT_ENV: &str = "SPAREPACT_TEST_UNDER_RLIMIT";
+
+/// What the child runs under the limit, saying how far it got.
+fn under_the_limit() {
+    let limits = std::fs::read_to_string("/proc/self/limits").unwrap();
+    let line = limits.lines().find(|l| l.starts_with("Max address space")).unwrap();
+    assert!(line.split_whitespace().nth(3) == Some("536870912"), "{line}");
+    println!("MARK limit");
+
+    // An honest block as agents write it (several stripes): repair duty
+    // rebuilds a data and a parity piece, the owner restores through parity.
+    let key = MasterKey::from_bytes([3; 32]);
+    let data = random(1_500_000, 21);
+    let (info, pieces) = encode_block(&key, &mut &data[..], vec![Vec::new(); TOTAL_SHARDS], &EncodeOptions::default()).unwrap();
+    let (report, out) = regen(&pieces, &(1..=DATA_SHARDS).collect::<Vec<_>>(), &[0, 15]).unwrap();
+    assert_eq!((&out[0], &out[1]), (&pieces[0], &pieces[15]));
+    assert_eq!(report.rebuilt, vec![(0, info.piece_hashes[0]), (15, info.piece_hashes[15])]);
+    println!("MARK honest-regen");
+    let mut back = Vec::new();
+    decode_block(&key, (6..TOTAL_SHARDS).map(|i| Cursor::new(pieces[i].clone())).collect(), &mut back).unwrap();
+    assert_eq!(back, data);
+    println!("MARK honest-restore");
+
+    // A 4 GiB stripe in every footer: each place that sizes a read buffer
+    // from the footer comes back (whatever it returns) instead of aborting.
+    let (small, _) = encode(&random(999, 4), &EncodeOptions::default());
+    let forged = huge_stripe(&small);
+    let r = regen(&forged, &(1..=DATA_SHARDS).collect::<Vec<_>>(), &[0, 15]);
+    println!("MARK forged-regen {:?}", r.map(|(rep, _)| rep.rebuilt.len()));
+    let r = decode_block(&key, forged.iter().take(DATA_SHARDS).map(|p| Cursor::new(p.clone())).collect(), &mut Vec::new());
+    println!("MARK forged-decode {:?}", r.map(|rep| rep.plain_len));
+    let n = forged[0].len() - FOOTER_LEN;
+    let f = Footer::from_bytes(forged[0][n..].try_into().unwrap()).unwrap();
+    let readers = (0..DATA_SHARDS).map(|i| (i as u8, &forged[i][..n])).collect();
+    let r = decode_prefix(&key, &f, readers, f.payload_len, 0, u64::MAX, &mut Vec::new());
+    println!("MARK forged-prefix {r:?}");
+}
+
+/// R5-F4: rebuilding and restoring fit in a 512 MiB address space, and a
+/// footer's 4 GiB stripe no longer reserves 10 x 4 GiB of read buffers
+/// (the process aborted where memory was limited, even under
+/// catch_unwind). The limit is set in a child process (this test run
+/// again under `ulimit -v`), so only the child is limited.
+#[cfg(target_os = "linux")]
+#[test]
+fn rebuilds_fit_in_512_mib_of_address_space() {
+    if std::env::var_os(RLIMIT_ENV).is_some() {
+        under_the_limit();
+        return;
+    }
+    let out = std::process::Command::new("/bin/sh")
+        .args(["-c", "ulimit -v 524288 && exec \"$0\" \"$@\""])
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", RLIMIT_TEST, "--test-threads=1", "--nocapture"])
+        .env(RLIMIT_ENV, "1")
+        .env("MALLOC_ARENA_MAX", "1")
+        .output()
+        .unwrap();
+    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    println!("child {:?}\n{stdout}\n{stderr}", out.status);
+    for mark in ["limit", "honest-regen", "honest-restore", "forged-regen", "forged-decode", "forged-prefix"] {
+        assert!(stdout.contains(&format!("MARK {mark}")), "the child didn't get past {mark}: {:?}", out.status);
+    }
+    assert!(out.status.success(), "{:?}", out.status);
 }
 
 /// Speed at the real block size: `cargo test --release -p sparepact-core --test regen -- --ignored --nocapture`.

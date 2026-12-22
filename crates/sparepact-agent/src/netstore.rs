@@ -999,12 +999,7 @@ impl Inner {
         let footer = tokio::task::spawn_blocking(move || verify_piece(&mut File::open(check)?))
             .await?
             .map_err(|e| anyhow!("piece {}: {e}", p.index))?;
-        if footer.payload_hash.to_hex().as_str() != p.piece_hash
-            || hex::encode(footer.block_id) != block_id
-            || footer.index != p.index
-        {
-            bail!("piece {}: doesn't match the recorded fingerprint", p.index);
-        }
+        check_footer(&footer, block_id, p, NETWORK_STRIPE_LEN)?;
         if let Some(t) = transfer {
             self.stats.lock().unwrap().speeds.add(&t);
             self.holders.lock().unwrap().entry(p.device_id.clone()).or_default().add(&t, Instant::now());
@@ -1114,13 +1109,10 @@ impl Inner {
             (footer, Some(t))
         };
         let footer = Footer::from_bytes(&footer).map_err(|e| anyhow!("piece {}: {e}", p.index))?;
-        if footer.payload_hash.to_hex().as_str() != p.piece_hash
-            || hex::encode(footer.block_id) != block_id
-            || footer.index != p.index
-            || footer.payload_len + FOOTER_LEN as u64 != piece_len
-        {
+        if footer.payload_len + FOOTER_LEN as u64 != piece_len {
             bail!("piece {}: doesn't match the recorded fingerprint", p.index);
         }
+        check_footer(&footer, block_id, p, NETWORK_STRIPE_LEN)?;
         if let Some(t) = transfer {
             self.stats.lock().unwrap().speeds.add(&t);
             self.holders.lock().unwrap().entry(p.device_id.clone()).or_default().add(&t, Instant::now());
@@ -1295,6 +1287,31 @@ impl std::error::Error for OverCap {}
 /// Whether `e` is the coordinator refusing a fetch over the download cap.
 pub fn over_cap(e: &anyhow::Error) -> bool {
     e.chain().any(|c| c.is::<OverCap>())
+}
+
+/// The only stripe length a piece fetched from the network may have: the
+/// one every agent has always written (`EncodeOptions::default`, unchanged
+/// since the first release). The footer's own value sizes the rebuild's
+/// buffers and sets its stripe count, and whoever wrote the piece chose it
+/// (security audit run 5, R5-F4: a repair-duty peer rebuilding another
+/// account's block).
+const NETWORK_STRIPE_LEN: u32 = DEFAULT_STRIPE_LEN;
+
+/// Checks a fetched piece's footer against the coordinator's record (its
+/// hash, block and index) and against the stripe length allowed, before
+/// anything is rebuilt from it. A refusal fails this piece only: the next
+/// holder or a spare is tried.
+fn check_footer(footer: &Footer, block_id: &str, p: &PieceLocation, stripe_len: u32) -> Result<()> {
+    if footer.payload_hash.to_hex().as_str() != p.piece_hash
+        || hex::encode(footer.block_id) != block_id
+        || footer.index != p.index
+    {
+        bail!("piece {}: doesn't match the recorded fingerprint", p.index);
+    }
+    if footer.stripe_len != stripe_len {
+        bail!("piece {}: written with stripes of {} bytes, not {stripe_len}", p.index, footer.stripe_len);
+    }
+    Ok(())
 }
 
 /// Lab knob `SPAREPACT_LAB_FETCH=whole`: restores fetch whole pieces, as
@@ -2089,5 +2106,80 @@ mod tests {
         assert_eq!(r.spares, 0);
         assert_eq!(took, Duration::from_secs(2));
         assert!(troubled.is_empty());
+    }
+
+    // ------------------------------------------- footers (audit R5-F4, R2-F1)
+
+    /// A block of `n` random bytes encoded with `opts`: its record and pieces.
+    fn encoded(n: usize, opts: &EncodeOptions) -> (BlockInfo, Vec<Vec<u8>>, Vec<u8>) {
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        let plain: Vec<u8> = (0..n)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                s as u8
+            })
+            .collect();
+        let key = MasterKey::from_bytes([7u8; 32]);
+        let (info, pieces) =
+            sparepact_core::encode_block(&key, &mut &plain[..], vec![Vec::new(); TOTAL_SHARDS], opts).unwrap();
+        (info, pieces, plain)
+    }
+
+    /// A piece with its footer rewritten by `edit` and the footer's own
+    /// check recomputed, as any holder (or the block's owner) can.
+    fn reforged(piece: &[u8], edit: impl Fn(&mut Footer)) -> Vec<u8> {
+        let n = piece.len() - FOOTER_LEN;
+        let mut f = Footer::from_bytes(piece[n..].try_into().unwrap()).unwrap();
+        edit(&mut f);
+        let mut out = piece[..n].to_vec();
+        out.extend_from_slice(&f.to_bytes());
+        out
+    }
+
+    /// The coordinator's record of piece `index` of `info`, held by `device`.
+    fn located(info: &BlockInfo, index: u8, device: &str) -> PieceLocation {
+        PieceLocation {
+            index,
+            device_id: device.into(),
+            piece_hash: info.piece_hashes[index as usize].to_hex().to_string(),
+            dial: DialInfo { relay_url: None, direct_addrs: vec![] },
+            last_seen: None,
+            fetch_ticket: None,
+            range_ticket: None,
+            speed_kbps: None,
+        }
+    }
+
+    /// R5-F4: footers that a block's owner set to a 4 GiB or a 2-byte
+    /// stripe pass `verify_piece` and the recorded fingerprint, so only
+    /// the stripe check stands between them and the rebuild's buffers.
+    /// Honest pieces pass; another stripe length is allowed when asked for.
+    #[test]
+    fn a_fetched_piece_must_have_the_stripe_length_agents_write() {
+        let (info, pieces, _) = encoded(999, &EncodeOptions::default());
+        let block_id = hex::encode(info.block_id);
+        for (i, p) in pieces.iter().enumerate() {
+            let f = verify_piece(&mut std::io::Cursor::new(p)).unwrap();
+            check_footer(&f, &block_id, &located(&info, i as u8, "d"), NETWORK_STRIPE_LEN).unwrap();
+        }
+        for stripe in [0xFFFF_FFFE, 2] {
+            for (i, p) in pieces.iter().enumerate() {
+                let forged = reforged(p, |f| {
+                    f.stripe_len = stripe;
+                    f.sealed_len = 10 * f.payload_len;
+                });
+                let f = verify_piece(&mut std::io::Cursor::new(&forged)).expect("a forged footer is self-consistent");
+                assert_eq!((f.payload_hash, f.index, f.stripe_len), (info.piece_hashes[i], i as u8, stripe));
+                let e = check_footer(&f, &block_id, &located(&info, i as u8, "d"), NETWORK_STRIPE_LEN).unwrap_err();
+                assert!(e.to_string().contains(&format!("stripes of {stripe} bytes")), "{e}");
+            }
+        }
+        let (info, pieces, _) = encoded(999, &EncodeOptions { stripe_len: 64, ..Default::default() });
+        let f = verify_piece(&mut std::io::Cursor::new(&pieces[3])).unwrap();
+        let p = located(&info, 3, "d");
+        assert!(check_footer(&f, &hex::encode(info.block_id), &p, NETWORK_STRIPE_LEN).is_err());
+        check_footer(&f, &hex::encode(info.block_id), &p, 64).unwrap();
     }
 }

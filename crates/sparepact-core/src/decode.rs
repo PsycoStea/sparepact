@@ -17,7 +17,7 @@ use crate::{
     encode::aad,
     error::{DecryptFailed, from_io},
     keys::MasterKey,
-    piece::{Footer, NONCE_PREFIX_LEN, full_stripes, last_shard_len, verify_piece},
+    piece::{Footer, NONCE_PREFIX_LEN, full_stripes, last_shard_len, read_buf_len, verify_piece},
     suite::{DATA_SHARDS, PARITY_SHARDS, SEGMENT_LEN, TAG_LEN, TOTAL_SHARDS},
 };
 
@@ -48,7 +48,7 @@ pub fn decode_block<R: Read + Seek, W: Write>(master: &MasterKey, pieces: Vec<R>
 
     // Read data pieces where possible: if all 10 are present no decoding is needed.
     let used: Vec<usize> = (0..TOTAL_SHARDS).filter(|&i| slots[i].is_some()).take(DATA_SHARDS).collect();
-    let buf_len = (reference.stripe_len as usize).max(8 * 1024);
+    let buf_len = read_buf_len(&reference);
     let readers = used.iter().map(|&i| (i, BufReader::with_capacity(buf_len, slots[i].take().unwrap()))).collect();
 
     let cipher = XChaCha20Poly1305::new(&master.block_key(&block_id));
@@ -177,7 +177,7 @@ fn check_ten<R>(readers: &[(u8, R)]) -> Result<()> {
 }
 
 fn buffered<R: Read>(readers: Vec<(u8, R)>, footer: &Footer) -> Vec<(usize, BufReader<R>)> {
-    let buf_len = (footer.stripe_len as usize).max(8 * 1024);
+    let buf_len = read_buf_len(footer);
     let mut readers: Vec<(usize, BufReader<R>)> =
         readers.into_iter().map(|(i, r)| (i as usize, BufReader::with_capacity(buf_len, r))).collect();
     readers.sort_by_key(|(i, _)| *i);

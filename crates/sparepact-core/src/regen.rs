@@ -16,7 +16,7 @@ use crate::{
     Error, Result,
     decode::{Gathered, gather},
     error::from_io,
-    piece::{FOOTER_LEN, Footer, full_stripes, last_shard_len},
+    piece::{FOOTER_LEN, Footer, full_stripes, last_shard_len, read_buf_len},
     suite::{DATA_SHARDS, PARITY_SHARDS, TOTAL_SHARDS},
 };
 
@@ -62,7 +62,7 @@ pub fn regenerate_pieces<R: Read + Seek, W: Write>(
     }
     // Data pieces first: when all 10 are present no RS decoding is needed.
     let used: Vec<usize> = (0..TOTAL_SHARDS).filter(|&i| slots[i].is_some()).take(DATA_SHARDS).collect();
-    let buf_len = (reference.stripe_len as usize).max(8 * 1024);
+    let buf_len = read_buf_len(&reference);
     let mut readers: Vec<(usize, BufReader<R>)> =
         used.iter().map(|&i| (i, BufReader::with_capacity(buf_len, slots[i].take().unwrap()))).collect();
 
