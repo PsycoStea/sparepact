@@ -704,6 +704,30 @@ async fn a_request_must_arrive_in_time() {
     store_piece(&conn, &d.ticketed(&hs[3]), &t.path().join("p03.piece"), Lane::Free).await.unwrap();
 }
 
+/// Owner endpoints for the connection-cap tests: loopback only, no relay.
+/// They make several each, and endpoints with relays on open sockets by the
+/// hundred in the offline lab when tests run in parallel.
+async fn quiet_endpoint() -> Endpoint {
+    Endpoint::builder(iroh::endpoint::presets::N0).relay_mode(iroh::endpoint::RelayMode::Disabled).bind().await.unwrap()
+}
+
+fn loopback(d: &Donor) -> iroh::EndpointAddr {
+    let addrs = d
+        .ep
+        .bound_sockets()
+        .iter()
+        .filter(|s| s.is_ipv4())
+        .map(|s| iroh::TransportAddr::Ip(format!("127.0.0.1:{}", s.port()).parse().unwrap()))
+        .collect::<Vec<_>>();
+    iroh::EndpointAddr::from_parts(d.ep.id(), addrs)
+}
+
+async fn quiet_conn(d: &Donor) -> (Endpoint, Connection) {
+    let ep = quiet_endpoint().await;
+    let conn = ep.connect(loopback(d), PIECE_ALPN).await.unwrap();
+    (ep, conn)
+}
+
 /// A complete request the donor answers ("unknown op"): whether it serves
 /// this connection.
 async fn served(conn: &Connection) -> bool {
@@ -716,39 +740,105 @@ async fn served(conn: &Connection) -> bool {
 }
 
 /// R2-F5, inverted: the donor served any number of connections. Now it
-/// serves `conns_per_peer` from one device and `conns` in all; others are
-/// closed at once, and a seat frees when its connection ends.
+/// serves `conns_per_peer` from one device and `conns` in all. Past the
+/// total, the oldest connection that never made a ticketed request makes
+/// way for the new one (decision D17); a ticketed one keeps its seat.
 #[tokio::test(flavor = "multi_thread")]
 async fn connections_are_capped() {
     let t = tempfile::tempdir().unwrap();
-    let (_, hs) = pieces(t.path());
+    let (block, hs) = pieces(t.path());
     let rules = ServeRules { conns: 3, conns_per_peer: 2, ..ServeRules::default() };
     let d = donor_with(t.path(), 10_000_000, true, rules).await;
-    let a = Endpoint::builder(iroh::endpoint::presets::N0).bind().await.unwrap();
+    let a = quiet_endpoint().await;
     let mut a_conns = Vec::new();
     for _ in 0..2 {
-        let c = a.connect(d.ep.addr(), PIECE_ALPN).await.unwrap();
+        let c = a.connect(loopback(&d), PIECE_ALPN).await.unwrap();
         assert!(served(&c).await, "the first two from one device are served");
         a_conns.push(c);
     }
-    let a3 = a.connect(d.ep.addr(), PIECE_ALPN).await.unwrap();
+    let a3 = a.connect(loopback(&d), PIECE_ALPN).await.unwrap();
     assert!(a_conns.iter().all(|c| c.stable_id() != a3.stable_id()), "a new connection each time");
     assert!(!served(&a3).await, "a third connection from one device is refused");
     let why = tokio::time::timeout(Duration::from_secs(5), a3.closed()).await.expect("closed");
     assert!(why.to_string().contains("too many connections"), "{why}");
+    // The older of a's two makes a ticketed request.
+    store_piece(&a_conns[0], &d.ticketed(&hs[3]), &t.path().join("p03.piece"), Lane::Free).await.unwrap();
 
-    let (b, b1) = owner_conn(&d).await;
+    let (b, b1) = quiet_conn(&d).await;
     assert!(served(&b1).await, "another device's first connection fills the last seat");
-    let b2 = b.connect(d.ep.addr(), PIECE_ALPN).await.unwrap();
-    assert!(!served(&b2).await, "past the total, refused");
-    // Those served still work.
-    store_piece(&a_conns[1], &d.ticketed(&hs[3]), &t.path().join("p03.piece"), Lane::Free).await.unwrap();
+    let b2 = b.connect(loopback(&d), PIECE_ALPN).await.unwrap();
+    assert!(served(&b2).await, "past the total, an unticketed connection makes way");
+    let why = tokio::time::timeout(Duration::from_secs(5), a_conns[1].closed()).await.expect("closed");
+    assert!(why.to_string().contains("evicted"), "the oldest unticketed one went: {why}");
+    assert!(a_conns[0].close_reason().is_none(), "the ticketed one stays");
+    let back = t.path().join("back");
+    fetch_piece(&a_conns[0], &block, 3, hs[3].piece_len, Some(&d.fetch_ticket(&block, 3, &a)), &back, Lane::Free)
+        .await
+        .unwrap();
+}
+
+/// Decision D17, inverted against a refusing cap: peers with free device
+/// IDs that fill every seat with connections that never make a ticketed
+/// request used to lock honest owners out ("too many connections"). Now an
+/// honest owner's connection takes the oldest such seat, and it stores and
+/// fetches with its tickets.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_owner_is_served_when_unticketed_peers_fill_the_seats() {
+    let t = tempfile::tempdir().unwrap();
+    let (block, hs) = pieces(t.path());
+    let rules = ServeRules { conns: 4, ..ServeRules::default() };
+    let d = donor_with(t.path(), 10_000_000, true, rules).await;
+    let mut squatters = Vec::new();
+    for _ in 0..4 {
+        let (ep, c) = quiet_conn(&d).await;
+        assert!(served(&c).await, "a squatter takes a seat");
+        squatters.push((ep, c));
+    }
+    let (ep, conn) = quiet_conn(&d).await;
+    store_piece(&conn, &d.ticketed(&hs[3]), &t.path().join("p03.piece"), Lane::Free)
+        .await
+        .expect("an honest owner is served at the cap");
+    let back = t.path().join("back");
+    fetch_piece(&conn, &block, 3, hs[3].piece_len, Some(&d.fetch_ticket(&block, 3, &ep)), &back, Lane::Free)
+        .await
+        .unwrap();
+    let why = tokio::time::timeout(Duration::from_secs(5), squatters[0].1.closed()).await.expect("closed");
+    assert!(why.to_string().contains("evicted"), "the oldest squatter made way: {why}");
+    assert!(squatters[1..].iter().all(|(_, c)| c.close_reason().is_none()), "only one made way");
+}
+
+/// Decision D17: when every seat has made a ticketed request, a new
+/// connection is refused and those served keep working; a seat that ends
+/// is taken again.
+#[tokio::test(flavor = "multi_thread")]
+async fn when_every_seat_is_ticketed_a_new_connection_is_refused() {
+    let t = tempfile::tempdir().unwrap();
+    let (block, hs) = pieces(t.path());
+    let rules = ServeRules { conns: 2, ..ServeRules::default() };
+    let d = donor_with(t.path(), 10_000_000, true, rules).await;
+    let mut owners = Vec::new();
+    for i in [3usize, 4] {
+        let (ep, c) = quiet_conn(&d).await;
+        store_piece(&c, &d.ticketed(&hs[i]), &t.path().join(format!("p{i:02}.piece")), Lane::Free).await.unwrap();
+        owners.push((ep, c));
+    }
+    let (late, c3) = quiet_conn(&d).await;
+    assert!(!served(&c3).await, "every seat is ticketed: refused");
+    let why = tokio::time::timeout(Duration::from_secs(5), c3.closed()).await.expect("closed");
+    assert!(why.to_string().contains("too many connections"), "{why}");
+    for (i, (ep, c)) in [3u8, 4].into_iter().zip(&owners) {
+        let back = t.path().join(format!("back{i}"));
+        let piece_len = hs[i as usize].piece_len;
+        fetch_piece(c, &block, i, piece_len, Some(&d.fetch_ticket(&block, i, ep)), &back, Lane::Free).await.unwrap();
+    }
 
     // A connection that ends gives its seat back.
-    a_conns.remove(0).close(0u32.into(), b"done");
+    let (ep, c) = owners.remove(0);
+    c.close(0u32.into(), b"done");
+    ep.close().await;
     let mut again = false;
     for _ in 0..50 {
-        let c = b.connect(d.ep.addr(), PIECE_ALPN).await.unwrap();
+        let c = late.connect(loopback(&d), PIECE_ALPN).await.unwrap();
         if served(&c).await {
             again = true;
             break;

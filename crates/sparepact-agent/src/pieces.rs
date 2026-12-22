@@ -26,7 +26,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -61,8 +61,11 @@ const OP_FETCH_RANGE: u8 = 3;
 const MAX_FRAME: usize = 64 * 1024;
 const MAX_PIECE: u64 = 1 << 30;
 
-/// Connection close code: this donor serves enough connections already.
+/// Connection close codes: this donor serves enough connections already;
+/// this connection made way for a new one, having never made a request
+/// with a valid ticket (decision D17).
 const CLOSE_BUSY: u32 = 1;
+const CLOSE_EVICTED: u32 = 2;
 /// How long an owner waits for a donor to acknowledge a stored piece's last
 /// bytes, to time the store (security audit run 2, R2-F8).
 const ACK_WAIT: Duration = Duration::from_secs(30);
@@ -123,26 +126,49 @@ impl Default for ServeRules {
     }
 }
 
-/// Connections being served: in all, and per device.
-type ServingMap = Arc<Mutex<(usize, HashMap<String, usize>)>>;
+/// A connection being served.
+struct Seated {
+    remote: String,
+    conn: Connection,
+    /// It has made a request with a valid coordinator ticket: a seat that
+    /// cost a real placement or fetch ticket, never evicted.
+    verified: Arc<AtomicBool>,
+}
+
+/// Connections being served, oldest first, and how many per device.
+#[derive(Default)]
+struct Serving {
+    seats: BTreeMap<u64, Seated>,
+    per: HashMap<String, usize>,
+    next: u64,
+}
+
+impl Serving {
+    /// Takes a connection off the books (closed, or evicted).
+    fn remove(&mut self, seq: u64) -> Option<Seated> {
+        let s = self.seats.remove(&seq)?;
+        if let Some(c) = self.per.get_mut(&s.remote) {
+            *c = c.saturating_sub(1);
+            if *c == 0 {
+                self.per.remove(&s.remote);
+            }
+        }
+        Some(s)
+    }
+}
+
+type ServingMap = Arc<Mutex<Serving>>;
 
 /// Holds a connection's seat in [`PieceStore::serving`] while it is served.
 struct Seat {
     map: ServingMap,
-    remote: String,
+    seq: u64,
+    verified: Arc<AtomicBool>,
 }
 
 impl Drop for Seat {
     fn drop(&mut self) {
-        let mut s = self.map.lock().unwrap();
-        let (all, per) = &mut *s;
-        *all = all.saturating_sub(1);
-        if let Some(c) = per.get_mut(&self.remote) {
-            *c = c.saturating_sub(1);
-            if *c == 0 {
-                per.remove(&self.remote);
-            }
-        }
+        self.map.lock().unwrap().remove(self.seq);
     }
 }
 
@@ -596,25 +622,34 @@ impl PieceStore {
         Ok(proof)
     }
 
-    /// A seat for a connection from `remote`, unless this donor already
-    /// serves its fill of connections, in all or from that device (R2-F5).
-    fn seat(&self, remote: &str) -> Option<Seat> {
+    /// A seat for a connection from `remote`, unless that device already
+    /// has its fill of connections (R2-F5). When every seat is taken, the
+    /// oldest connection that never made a ticketed request makes way
+    /// (decision D17: unticketed seats are free to take, so refusing when
+    /// full would let anyone lock honest owners out); if all are
+    /// ticketed, the new one is refused.
+    fn seat(&self, remote: &str, conn: &Connection) -> Option<Seat> {
         let mut s = self.serving.lock().unwrap();
-        let (all, per) = &mut *s;
-        let mine = per.get(remote).copied().unwrap_or(0);
-        if *all >= self.rules.conns || mine >= self.rules.conns_per_peer {
+        if s.per.get(remote).copied().unwrap_or(0) >= self.rules.conns_per_peer {
             return None;
         }
-        *all += 1;
-        per.insert(remote.to_string(), mine + 1);
-        Some(Seat { map: self.serving.clone(), remote: remote.to_string() })
+        if s.seats.len() >= self.rules.conns {
+            let oldest = s.seats.iter().find(|(_, c)| !c.verified.load(Ordering::Relaxed)).map(|(seq, _)| *seq);
+            let evicted = s.remove(oldest?)?;
+            evicted.conn.close(CLOSE_EVICTED.into(), b"evicted: too many connections");
+        }
+        let (seq, verified) = (s.next, Arc::new(AtomicBool::new(false)));
+        s.next += 1;
+        *s.per.entry(remote.to_string()).or_default() += 1;
+        s.seats.insert(seq, Seated { remote: remote.to_string(), conn: conn.clone(), verified: verified.clone() });
+        Some(Seat { map: self.serving.clone(), seq, verified })
     }
 
     /// Serves one peer connection until it closes.
     pub async fn serve(self: Arc<Self>, conn: Connection) {
         // Authenticated by iroh's handshake: who is really on the other end.
         let remote = hex::encode(conn.remote_id().as_bytes());
-        let Some(_seat) = self.seat(&remote) else {
+        let Some(seat) = self.seat(&remote, &conn) else {
             conn.close(CLOSE_BUSY.into(), b"too many connections");
             return;
         };
@@ -624,9 +659,9 @@ impl PieceStore {
                 Err(_) => return, // peer closed
             };
             let store = self.clone();
-            let remote = remote.clone();
+            let (remote, verified) = (remote.clone(), seat.verified.clone());
             tokio::spawn(async move {
-                let reply = match store.handle(&mut send, &mut recv, &remote).await {
+                let reply = match store.handle(&mut send, &mut recv, &remote, &verified).await {
                     Ok(None) => return,
                     Ok(Some(r)) => r,
                     Err(e) => Reply { error: Some(format!("{e:#}")), ..Default::default() },
@@ -639,7 +674,13 @@ impl PieceStore {
     }
 
     /// Returns a reply to send, or `None` if the handler already replied.
-    async fn handle(&self, send: &mut SendStream, recv: &mut RecvStream, remote: &str) -> Result<Option<Reply>> {
+    async fn handle(
+        &self,
+        send: &mut SendStream,
+        recv: &mut RecvStream,
+        remote: &str,
+        verified: &AtomicBool,
+    ) -> Result<Option<Reply>> {
         // A peer that opens a stream and sends nothing (or half a header)
         // used to hold its task and buffer as long as it liked (R2-F5).
         let wait = self.rules.header;
@@ -648,15 +689,15 @@ impl PieceStore {
             .map_err(|_| anyhow!("no request within {} s", wait.as_secs()))??;
         match request {
             Request::Store(h) => {
-                let receipt = self.store(&h, recv, remote).await?;
+                let receipt = self.store(&h, recv, remote, verified).await?;
                 Ok(Some(Reply { receipt: Some(receipt), ..Default::default() }))
             }
             Request::Fetch(h) => {
-                self.fetch(&h, send, remote).await?;
+                self.fetch(&h, send, remote, verified).await?;
                 Ok(None)
             }
             Request::Range(h) => {
-                self.fetch_range(&h, send, remote).await?;
+                self.fetch_range(&h, send, remote, verified).await?;
                 Ok(None)
             }
         }
@@ -681,7 +722,7 @@ impl PieceStore {
         Ok(ReceiveSlot { map: self.receiving.clone(), key, id, cancel })
     }
 
-    async fn store(&self, h: &StoreHeader, recv: &mut RecvStream, remote: &str) -> Result<String> {
+    async fn store(&self, h: &StoreHeader, recv: &mut RecvStream, remote: &str, verified: &AtomicBool) -> Result<String> {
         check_addr(&h.block_id, h.index)?;
         if !is_hex_id(&h.piece_hash, 32) || h.piece_len == 0 || h.piece_len > MAX_PIECE {
             bail!("invalid store request");
@@ -699,6 +740,7 @@ impl PieceStore {
                 now(),
             )
             .map_err(|e| anyhow!("store ticket refused: {e}"))?;
+            verified.store(true, Ordering::Relaxed);
         }
         let slot = self.begin_receiving(h, remote)?;
         let receipt = || self.key.sign_receipt(&h.block_id, h.index, &h.piece_hash, h.piece_len);
@@ -823,12 +865,13 @@ impl PieceStore {
         Ok(())
     }
 
-    async fn fetch(&self, h: &FetchHeader, send: &mut SendStream, remote: &str) -> Result<()> {
+    async fn fetch(&self, h: &FetchHeader, send: &mut SendStream, remote: &str, verified: &AtomicBool) -> Result<()> {
         check_addr(&h.block_id, h.index)?;
         let allowed = self.ticket_key().and_then(|coord| match coord {
             None => Ok(()),
             Some(coord) => h.ticket.as_ref().map_or(Err("no fetch ticket from the coordinator".to_string()), |t| {
                 verify_fetch_ticket(&coord, &h.block_id, h.index, &self.key.device_id(), remote, t, now())
+                    .map(|()| verified.store(true, Ordering::Relaxed))
                     .map_err(|e| format!("fetch ticket refused: {e}"))
             }),
         });
@@ -864,13 +907,20 @@ impl PieceStore {
         Ok(())
     }
 
-    async fn fetch_range(&self, h: &FetchRangeHeader, send: &mut SendStream, remote: &str) -> Result<()> {
+    async fn fetch_range(
+        &self,
+        h: &FetchRangeHeader,
+        send: &mut SendStream,
+        remote: &str,
+        verified: &AtomicBool,
+    ) -> Result<()> {
         check_addr(&h.block_id, h.index)?;
         let refuse = |why: String| Reply { error: Some(why), ..Default::default() };
         let allowed = self.ticket_key().and_then(|coord| match coord {
             None => Ok(()),
             Some(coord) => h.ticket.as_ref().map_or(Err("no range ticket from the coordinator".to_string()), |t| {
                 verify_fetch_range_ticket(&coord, &h.block_id, h.index, &self.key.device_id(), remote, h.start, h.end, t, now())
+                    .map(|()| verified.store(true, Ordering::Relaxed))
                     .map_err(|e| format!("range ticket refused: {e}"))
             }),
         });
