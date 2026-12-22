@@ -1030,12 +1030,12 @@ impl Inner {
     }
 
     /// One piece: dial its holder (unless it didn't answer earlier for this
-    /// block), fetch it (or copy it, if held here), check it. Returns its
-    /// length and footer.
+    /// block), fetch it (or copy it, if held here), check it. `piece_len`
+    /// is the coordinator's record. Returns its length and footer.
     async fn fetch_one(
         &self,
         block_id: &str,
-        p: &PieceLocation,
+        (p, piece_len): (&PieceLocation, u64),
         dest: &Path,
         me: Option<&str>,
         gone: &Mutex<BTreeSet<String>>,
@@ -1047,7 +1047,7 @@ impl Inner {
                 .connection_noting(&p.device_id, &p.dial, Some((gone, "for this block")))
                 .await
                 .map_err(|e| anyhow!("piece {}: {e:#}", p.index))?;
-            let t = fetch_piece(&conn, block_id, p.index, p.fetch_ticket.as_ref(), dest, self.lane).await?;
+            let t = fetch_piece(&conn, block_id, p.index, piece_len, p.fetch_ticket.as_ref(), dest, self.lane).await?;
             (t.bytes, Some(t))
         };
         let check = dest.to_path_buf();
@@ -1102,7 +1102,7 @@ impl Inner {
             let dest = dir.join(format!("p{:02}.piece", p.index));
             let gone = &gone;
             async move {
-                let r = self.fetch_one(block_id, p, &dest, me, gone).await;
+                let r = self.fetch_one(block_id, (p, loc.piece_len), &dest, me, gone).await;
                 (i, r.map(|(len, f)| (dest, len, f)))
             }
         };

@@ -85,19 +85,19 @@ async fn transfers_keep_to_the_limits_and_own_restores_dont() {
     // Serving a piece to someone else: the donor's upload limit (same
     // process here), even for an unlimited fetcher.
     let t0 = Instant::now();
-    let tr = fetch_piece(&conn, &block, 0, None, &back, Lane::Free).await.unwrap();
+    let tr = fetch_piece(&conn, &block, 0, h.piece_len, None, &back, Lane::Free).await.unwrap();
     within(t0.elapsed().as_secs_f64(), "serving at 2 Mbps");
     assert!(!tr.limited, "the fetcher itself wasn't limited");
 
     // This device's own background download (repair): its download limit.
     set(None, Some(2_000));
     let t0 = Instant::now();
-    fetch_piece(&conn, &block, 0, None, &back, Lane::Own).await.unwrap();
+    fetch_piece(&conn, &block, 0, h.piece_len, None, &back, Lane::Own).await.unwrap();
     within(t0.elapsed().as_secs_f64(), "own download at 2 Mbps");
 
     // A restore the user started ignores the limit.
     let t0 = Instant::now();
-    fetch_piece(&conn, &block, 0, None, &back, Lane::Free).await.unwrap();
+    fetch_piece(&conn, &block, 0, h.piece_len, None, &back, Lane::Free).await.unwrap();
     let secs = t0.elapsed().as_secs_f64();
     assert!(secs < expected * 0.3, "an own restore took {secs:.2} s");
     assert_eq!(std::fs::read(&back).unwrap(), std::fs::read(&path).unwrap());

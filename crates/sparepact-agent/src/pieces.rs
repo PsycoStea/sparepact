@@ -717,11 +717,15 @@ pub async fn store_piece(conn: &Connection, h: &StoreHeader, file: &Path, lane: 
 }
 
 /// Owner side: fetch a piece into `dest`, with the coordinator's fetch
-/// ticket for this endpoint. Returns how the transfer went.
+/// ticket for this endpoint. `piece_len` is the length the coordinator
+/// recorded for the block's pieces: the donor must announce exactly that,
+/// or nothing is written (security audit run 2, R2-F4). Returns how the
+/// transfer went.
 pub async fn fetch_piece(
     conn: &Connection,
     block_id: &str,
     index: u8,
+    piece_len: u64,
     ticket: Option<&Ticket>,
     dest: &Path,
     lane: Lane,
@@ -738,6 +742,10 @@ pub async fn fetch_piece(
     let len = reply.len.context("donor sent no length")?;
     if len > MAX_PIECE {
         bail!("piece {index} too large");
+    }
+    if len != piece_len {
+        let why = format!("donor announced {len} bytes, the record says {piece_len}");
+        return Err(BadPiece { index, why }.into());
     }
     let mut file = fs::File::create(dest).await?;
     let mut buf = vec![0u8; 64 * 1024];

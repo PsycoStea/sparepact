@@ -9,7 +9,11 @@ use sparepact_agent::{
     pieces::{PIECE_ALPN, PieceStore, StoreHeader, fetch_piece, fetch_piece_range, store_piece},
     limits::Lane,
 };
-use sparepact_core::{EncodeOptions, MasterKey, encode_block, piece::FOOTER_LEN, suite::TOTAL_SHARDS};
+use sparepact_core::{
+    EncodeOptions, MasterKey, encode_block,
+    piece::{FOOTER_LEN, Footer, expected_payload_len},
+    suite::TOTAL_SHARDS,
+};
 use sparepact_protocol::{
     Ticket,
     auth::{DeviceKey, verify_receipt},
@@ -128,14 +132,14 @@ async fn store_receipt_fetch_and_delete() {
     assert_eq!(d.store.used(), hs[3].piece_len);
 
     let back = t.path().join("fetched");
-    let len = fetch_piece(&conn, &block, 3, Some(&d.fetch_ticket(&block, 3, &ep)), &back, Lane::Free).await.unwrap().bytes;
+    let len = fetch_piece(&conn, &block, 3, hs[3].piece_len, Some(&d.fetch_ticket(&block, 3, &ep)), &back, Lane::Free).await.unwrap().bytes;
     assert_eq!(len, hs[3].piece_len);
     assert_eq!(std::fs::read(&back).unwrap(), std::fs::read(t.path().join("p03.piece")).unwrap());
 
     d.store.delete(&block, 3).unwrap();
     assert_eq!(d.store.used(), 0);
     assert!(
-        fetch_piece(&conn, &block, 3, Some(&d.fetch_ticket(&block, 3, &ep)), &back, Lane::Free)
+        fetch_piece(&conn, &block, 3, hs[3].piece_len, Some(&d.fetch_ticket(&block, 3, &ep)), &back, Lane::Free)
             .await
             .unwrap_err()
             .to_string()
@@ -175,7 +179,7 @@ async fn a_range_ticket_fetches_that_range_only() {
     let f = d.fetch_ticket(&block, 5, &ep);
     let r = fetch_piece_range(&conn, &block, 5, 0, 1000, Some(&f), &back, Lane::Free).await;
     assert!(refused(r.unwrap_err()).contains("range ticket refused"));
-    let r = fetch_piece(&conn, &block, 5, Some(&ticket(0, payload)), &t.path().join("whole"), Lane::Free).await;
+    let r = fetch_piece(&conn, &block, 5, hs[5].piece_len, Some(&ticket(0, payload)), &t.path().join("whole"), Lane::Free).await;
     assert!(refused(r.unwrap_err()).contains("fetch ticket refused"));
     // Nothing past the payload (the footer isn't payload), and a ticket is needed.
     let r = fetch_piece_range(&conn, &block, 5, 0, payload + 1, Some(&ticket(0, payload + 1)), &back, Lane::Free).await;
@@ -329,16 +333,16 @@ async fn tickets_are_required_to_store_and_fetch() {
 
     store_piece(&conn, &d.ticketed(&hs[1]), &file, Lane::Free).await.unwrap();
     let back = t.path().join("back");
-    let err = fetch_piece(&conn, &block, 1, None, &back, Lane::Free).await.unwrap_err();
+    let err = fetch_piece(&conn, &block, 1, hs[1].piece_len, None, &back, Lane::Free).await.unwrap_err();
     assert!(err.to_string().contains("no fetch ticket"), "{err}");
     // A ticket issued to another endpoint doesn't work for this one.
     let stranger = Endpoint::builder(iroh::endpoint::presets::N0).bind().await.unwrap();
     let theirs = d.fetch_ticket(&block, 1, &stranger);
     assert!(
-        fetch_piece(&conn, &block, 1, Some(&theirs), &back, Lane::Free).await.unwrap_err().to_string().contains("ticket refused")
+        fetch_piece(&conn, &block, 1, hs[1].piece_len, Some(&theirs), &back, Lane::Free).await.unwrap_err().to_string().contains("ticket refused")
     );
     assert_eq!(
-        fetch_piece(&conn, &block, 1, Some(&d.fetch_ticket(&block, 1, &ep)), &back, Lane::Free).await.unwrap().bytes,
+        fetch_piece(&conn, &block, 1, hs[1].piece_len, Some(&d.fetch_ticket(&block, 1, &ep)), &back, Lane::Free).await.unwrap().bytes,
         hs[1].piece_len
     );
 }
@@ -358,14 +362,14 @@ async fn without_the_coordinators_key_nothing_is_served() {
         assert!(err.to_string().contains("doesn't know the coordinator's key"), "{err}");
     }
     let back = t.path().join("back");
-    let err = fetch_piece(&conn, &block, 2, None, &back, Lane::Free).await.unwrap_err();
+    let err = fetch_piece(&conn, &block, 2, hs[2].piece_len, None, &back, Lane::Free).await.unwrap_err();
     assert!(err.to_string().contains("doesn't know the coordinator's key"), "{err}");
 
     d.store.set_coordinator_key(d.coord.device_id());
     store_piece(&conn, &d.ticketed(&hs[2]), &file, Lane::Free).await.unwrap();
-    assert!(fetch_piece(&conn, &block, 2, None, &back, Lane::Free).await.unwrap_err().to_string().contains("no fetch ticket"));
+    assert!(fetch_piece(&conn, &block, 2, hs[2].piece_len, None, &back, Lane::Free).await.unwrap_err().to_string().contains("no fetch ticket"));
     assert_eq!(
-        fetch_piece(&conn, &block, 2, Some(&d.fetch_ticket(&block, 2, &ep)), &back, Lane::Free).await.unwrap().bytes,
+        fetch_piece(&conn, &block, 2, hs[2].piece_len, Some(&d.fetch_ticket(&block, 2, &ep)), &back, Lane::Free).await.unwrap().bytes,
         hs[2].piece_len
     );
 }
@@ -398,4 +402,132 @@ async fn a_connection_is_counted_once_as_direct_when_it_closes() {
     let r = &conns[0];
     assert_eq!((r.kind.as_str(), r.conns, r.conns_direct), ("store", 1, 1), "{r:?}");
     assert_eq!(r.device_id, d.id);
+}
+
+// ------------------------------- a donor's announced length (audit run 2, R2-F4)
+
+/// The recorded piece length in `a_whole_fetch_takes_only_the_recorded_length`:
+/// a 64 KiB payload and its footer.
+const RECORDED_PAYLOAD: u64 = 64 * 1024;
+const RECORDED_PIECE_LEN: u64 = RECORDED_PAYLOAD + FOOTER_LEN as u64;
+
+/// A self-consistent piece (valid footer and payload hash) of `payload` bytes.
+fn self_consistent(payload: u64, fill: u8) -> Vec<u8> {
+    let stripe: u32 = 64 * 1024;
+    let mut body = vec![fill; payload as usize];
+    let f = Footer {
+        suite: 1,
+        index: 0,
+        data_shards: 10,
+        parity_shards: 6,
+        stripe_len: stripe,
+        block_id: [0xcd; 16],
+        nonce_prefix: [7; 19],
+        sealed_len: 10 * payload,
+        payload_len: payload,
+        payload_hash: blake3::hash(&body),
+    };
+    assert_eq!(expected_payload_len(f.sealed_len, stripe), payload);
+    body.extend_from_slice(&f.to_bytes());
+    body
+}
+
+/// A hostile donor (it skips every check: it is the attacker) that answers
+/// one FETCH or FETCH_RANGE with `{"len": announce}` and then streams
+/// `data`. Endpoints on loopback without relays, so this runs offline.
+/// Returns what the owner's call said and how many bytes reached `dest`
+/// (None: no file).
+async fn hostile_fetch(announce: u64, data: Vec<u8>, range: Option<(u64, u64)>) -> (anyhow::Result<u64>, Option<u64>) {
+    use iroh::{EndpointAddr, TransportAddr, endpoint::RelayMode};
+    let bind = |alpn: bool| async move {
+        let mut b = Endpoint::builder(iroh::endpoint::presets::N0).relay_mode(RelayMode::Disabled);
+        if alpn {
+            b = b.alpns(vec![PIECE_ALPN.to_vec()]);
+        }
+        b.bind().await.unwrap()
+    };
+    let (donor, owner) = (bind(true).await, bind(false).await);
+    let d = donor.clone();
+    tokio::spawn(async move {
+        let conn = d.accept().await.unwrap().accept().unwrap().await.unwrap();
+        let (mut tx, mut rx) = conn.accept_bi().await.unwrap();
+        let mut op = [0u8; 1];
+        rx.read_exact(&mut op).await.unwrap();
+        let mut l = [0u8; 4];
+        rx.read_exact(&mut l).await.unwrap();
+        let mut h = vec![0u8; u32::from_le_bytes(l) as usize];
+        rx.read_exact(&mut h).await.unwrap();
+        let reply = format!("{{\"len\":{announce}}}");
+        tx.write_all(&(reply.len() as u32).to_le_bytes()).await.unwrap();
+        tx.write_all(reply.as_bytes()).await.unwrap();
+        for c in data.chunks(64 * 1024) {
+            if tx.write_all(c).await.is_err() {
+                break;
+            }
+        }
+        let _ = tx.finish();
+        conn.closed().await;
+    });
+    let addrs: Vec<TransportAddr> = donor
+        .bound_sockets()
+        .iter()
+        .filter(|s| s.is_ipv4())
+        .map(|s| TransportAddr::Ip(format!("127.0.0.1:{}", s.port()).parse().unwrap()))
+        .collect();
+    let connect = owner.connect(EndpointAddr::from_parts(donor.id(), addrs), PIECE_ALPN);
+    let conn = tokio::time::timeout(std::time::Duration::from_secs(60), connect).await.expect("connect in time").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("p00.piece");
+    let block = "cd".repeat(16);
+    let wait = |secs| std::time::Duration::from_secs(secs);
+    let r = match range {
+        None => {
+            let f = fetch_piece(&conn, &block, 0, RECORDED_PIECE_LEN, None, &dest, Lane::Free);
+            tokio::time::timeout(wait(120), f).await.expect("in time").map(|t| t.bytes)
+        }
+        Some((s, e)) => {
+            let f = fetch_piece_range(&conn, &block, 0, s, e, None, &dest, Lane::Free);
+            tokio::time::timeout(wait(120), f).await.expect("in time").map(|(_, t)| t.bytes)
+        }
+    };
+    let written = std::fs::metadata(&dest).ok().map(|m| m.len());
+    owner.close().await;
+    donor.close().await;
+    (r, written)
+}
+
+/// R2-F4, inverted: a whole-piece fetch takes the coordinator's recorded
+/// length and refuses any other announcement before writing a byte (it
+/// used to write up to 1 GiB, 128x here, before the hash check). The
+/// honest fetch still works, sending more than announced still fails, and
+/// ranged fetches were already bound to the range.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_whole_fetch_takes_only_the_recorded_length() {
+    let real = self_consistent(RECORDED_PAYLOAD, 0x11);
+    assert_eq!(real.len() as u64, RECORDED_PIECE_LEN);
+    let (r, written) = hostile_fetch(RECORDED_PIECE_LEN, real.clone(), None).await;
+    assert_eq!(r.unwrap(), RECORDED_PIECE_LEN, "the honest fetch");
+    assert_eq!(written, Some(RECORDED_PIECE_LEN));
+
+    let big = self_consistent(128 * RECORDED_PAYLOAD, 0xAB);
+    for (what, announce, data) in [
+        ("128x", big.len() as u64, big.clone()),
+        ("one byte more", RECORDED_PIECE_LEN + 1, [real.clone(), vec![0]].concat()),
+        ("one byte less", RECORDED_PIECE_LEN - 1, real[..real.len() - 1].to_vec()),
+    ] {
+        let (r, written) = hostile_fetch(announce, data, None).await;
+        let e = r.expect_err(what);
+        assert!(e.to_string().contains(&format!("donor announced {announce} bytes")), "{what}: {e:#}");
+        assert!(sparepact_agent::pieces::is_bad_piece(&e), "{what}: a piece the donor got wrong");
+        assert_eq!(written, None, "{what}: nothing written");
+    }
+
+    // The guard that was already there: no more than announced.
+    let (r, written) = hostile_fetch(RECORDED_PIECE_LEN, vec![0xEE; 8 * RECORDED_PIECE_LEN as usize], None).await;
+    assert!(r.unwrap_err().to_string().contains("more data than announced"));
+    assert!(written.unwrap() <= RECORDED_PIECE_LEN);
+    // Ranged fetches: the announcement must be the range and its footer.
+    let (r, written) = hostile_fetch(big.len() as u64, big, Some((0, 4096))).await;
+    assert!(r.unwrap_err().to_string().contains("donor announced"));
+    assert_eq!(written, None);
 }
