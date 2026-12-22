@@ -63,8 +63,21 @@ const MAX_PIECE: u64 = 1 << 30;
 
 /// Connection close code: this donor serves enough connections already.
 const CLOSE_BUSY: u32 = 1;
-/// Stream stop code: this donor already holds the piece being sent.
+/// Stream stop codes: this donor already holds the piece being sent, or
+/// holds a different one at its address.
 const STOP_HELD: u32 = 1;
+const STOP_REFUSED: u32 = 2;
+
+/// What a donor holds at the address a STORE names.
+enum Held {
+    Nothing,
+    /// Exactly the piece described, intact.
+    Same,
+    /// An intact piece with another fingerprint or length.
+    Other,
+    /// A copy that is damaged, missing from disk or misfiled.
+    Broken,
+}
 
 /// Time limits and caps for serving other devices (security audit run 2,
 /// R2-F3 and R2-F5). Pieces can be up to 1 GiB and an owner's uplink a few
@@ -686,15 +699,25 @@ impl PieceStore {
         }
         let slot = self.begin_receiving(h, remote)?;
         let receipt = || self.key.sign_receipt(&h.block_id, h.index, &h.piece_hash, h.piece_len);
-        if let Some((existing, len)) = self.locate(&h.block_id, h.index)?
-            && len == h.piece_len
-            && self.check(&existing, h).await.is_ok()
-        {
-            // Already have exactly this piece: stop the stream rather than
-            // read whatever follows, unbounded and unpaced (security audit
-            // run 2, R2-F6). Owners read this reply after a stopped send.
-            let _ = recv.stop(STOP_HELD.into());
-            return Ok(receipt());
+        match self.held(h).await? {
+            Held::Nothing => {}
+            Held::Same => {
+                // Already have exactly this piece: stop the stream rather than
+                // read whatever follows, unbounded and unpaced (security audit
+                // run 2, R2-F6). Owners read this reply after a stopped send.
+                let _ = recv.stop(STOP_HELD.into());
+                return Ok(receipt());
+            }
+            // An intact piece with another fingerprint is never replaced:
+            // honest re-stores (a retry, a repair, a move) carry the same
+            // bytes (security audit run 2, R2-F7).
+            Held::Other => {
+                let _ = recv.stop(STOP_REFUSED.into());
+                bail!("a different piece is already held here for this block and index");
+            }
+            // A damaged or missing copy is replaced once the new one is in
+            // (commit_store gives its space back), and kept if that fails.
+            Held::Broken => {}
         }
         let (i, tmp, dest) = {
             let mut locs = self.locs.lock().unwrap();
@@ -763,6 +786,19 @@ impl PieceStore {
         fs::create_dir_all(dest.parent().unwrap()).await?;
         fs::rename(tmp, dest).await?;
         Ok(())
+    }
+
+    /// What this device holds at the address a STORE names.
+    async fn held(&self, h: &StoreHeader) -> Result<Held> {
+        let Some((path, len)) = self.locate(&h.block_id, h.index)? else { return Ok(Held::Nothing) };
+        let footer = tokio::task::spawn_blocking(move || verify_piece(&mut std::fs::File::open(path)?)).await?;
+        Ok(match footer {
+            Ok(f) if hex::encode(f.block_id) == h.block_id && f.index == h.index => {
+                let same = f.payload_hash.to_hex().as_str() == h.piece_hash && len == h.piece_len;
+                if same { Held::Same } else { Held::Other }
+            }
+            _ => Held::Broken,
+        })
     }
 
     /// The piece on disk must be intact and be exactly the piece described.

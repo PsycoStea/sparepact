@@ -816,3 +816,45 @@ async fn re_storing_a_large_held_piece_still_gets_its_receipt() {
     verify_receipt(&d.id, &h.block_id, 0, &h.piece_hash, h.piece_len, &r).expect("receipt verifies");
     assert_eq!(d.store.used(), h.piece_len);
 }
+
+/// R2-F7, inverted: a ticket for a held piece's address with another
+/// fingerprint (another account can get one in recovery mode) used to
+/// replace the intact piece, and leave its space charged. Now it is
+/// refused and the held piece kept; a damaged copy is still replaced,
+/// charged once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_piece_is_not_replaced_by_a_different_one() {
+    let t = tempfile::tempdir().unwrap();
+    let (block, hs) = pieces(t.path());
+    let n = hs[3].piece_len;
+    // Forged from what another of the block's donors knows: piece 5's
+    // footer, relabelled 3, over a payload of its own.
+    let p5 = std::fs::read(t.path().join("p05.piece")).unwrap();
+    let mut f = Footer::from_bytes(&p5[p5.len() - FOOTER_LEN..].try_into().unwrap()).unwrap();
+    let mut forged: Vec<u8> = (0..f.payload_len).map(|i| (i as u8) ^ 0x5a).collect();
+    f.index = 3;
+    f.payload_hash = blake3::hash(&forged);
+    forged.extend_from_slice(&f.to_bytes());
+    assert_eq!(forged.len() as u64, n);
+    std::fs::write(t.path().join("forged.piece"), &forged).unwrap();
+    let other = StoreHeader { piece_hash: f.payload_hash.to_hex().to_string(), ..hs[3].clone() };
+
+    let d = donor(t.path(), 10_000_000).await;
+    let (_ep, conn) = owner_conn(&d).await;
+    let original = std::fs::read(t.path().join("p03.piece")).unwrap();
+    store_piece(&conn, &d.ticketed(&hs[3]), &t.path().join("p03.piece"), Lane::Free).await.unwrap();
+    let (held, _) = d.store.piece_file(&block, 3).unwrap().unwrap();
+    let r = store_piece(&conn, &d.ticketed(&other), &t.path().join("forged.piece"), Lane::Free).await;
+    assert_eq!(std::fs::read(&held).unwrap(), original, "the held piece is kept");
+    let e = r.expect_err("the different piece is refused");
+    assert!(e.to_string().contains("a different piece is already held here"), "{e:#}");
+    assert_eq!(d.store.used(), n);
+
+    // A damaged copy is replaced by the real piece, charged once.
+    let mut bad = original.clone();
+    bad[10] ^= 0xFF;
+    std::fs::write(&held, &bad).unwrap();
+    store_piece(&conn, &d.ticketed(&hs[3]), &t.path().join("p03.piece"), Lane::Free).await.unwrap();
+    assert_eq!(std::fs::read(&held).unwrap(), original);
+    assert_eq!(d.store.used(), n);
+}
