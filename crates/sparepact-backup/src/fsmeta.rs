@@ -58,6 +58,23 @@ pub(crate) fn ino_ctime(_: &Metadata, ids: &DirIds, name: &str) -> (Option<u64>,
     ids.ids.get(name).copied().unwrap_or((None, None))
 }
 
+/// [`ino_ctime`] of a file now open, `listed` when it was looked at.
+#[cfg(unix)]
+pub(crate) fn ino_ctime_open(_: &std::fs::File, meta: &Metadata, _: (Option<u64>, Option<i64>)) -> (Option<u64>, Option<i64>) {
+    ino_ctime(meta, &DirIds::default(), "")
+}
+
+/// The listing's as long as it's that file: a folder's listing can show a
+/// change time later than the file itself does, and the next backup compares
+/// with a listing again. A listing without them (the old rule) stays so.
+#[cfg(windows)]
+pub(crate) fn ino_ctime_open(f: &std::fs::File, _: &Metadata, listed: (Option<u64>, Option<i64>)) -> (Option<u64>, Option<i64>) {
+    match (listed.0, crate::beneath::index_and_change_time(f)) {
+        (Some(was), Ok((now, changed))) if was != now => (Some(now), Some(filetime_ns(changed))),
+        _ => listed,
+    }
+}
+
 #[cfg(windows)]
 fn windows_dir_ids(dir: &Path) -> std::io::Result<Ids> {
     use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};

@@ -29,8 +29,8 @@ use anyhow::{Context, Result, bail};
 use sparepact_core::{EncodeOptions, MasterKey, keys::random_bytes, suite::DEFAULT_BLOCK_LEN};
 
 use crate::{
-    beneath::{Beneath, Id, is_swapped, still},
-    fsmeta::{DirIds, LinkOf, attrs, dir_ids, ino_ctime, link_of, mode, mtime, online_only, windows_own},
+    beneath::{Beneath, is_swapped, renumbers},
+    fsmeta::{DirIds, LinkOf, attrs, dir_ids, ino_ctime, ino_ctime_open, link_of, mode, mtime, online_only, windows_own},
     repo::SnapshotIndex,
     repo::{Repo, SnapshotRef, source_tag},
     store::{BlockId, BlockKind, BlockSink, BlockStore, parse_block_id},
@@ -527,10 +527,12 @@ impl Walker<'_> {
             let prev_subs = previous_dirs.get(name).cloned().unwrap_or_default();
             // Changed between being looked at and being opened (saved anew,
             // or swapped for a link): looked at again.
+            let mut anew = None;
             for last in [false, false, true] {
-                if self.child(&path, &child_rel, name, &ids, prev, &prev_subs, last)? {
+                if self.child(&path, &child_rel, name, anew.as_ref().unwrap_or(&ids), prev, &prev_subs, last)? {
                     break;
                 }
+                anew = Some(dir_ids(abs));
             }
         }
 
@@ -661,11 +663,13 @@ impl Walker<'_> {
                     return Ok(true);
                 }
             };
-            if !still(&file, Id::of(&meta), Id::of(&now)) || (now.len(), mtime(&now)) != (meta.len(), mtime(&meta)) {
+            let listed = (base.ino, base.ctime_ns);
+            let (ino, ctime_ns) = ino_ctime_open(&file, &now, listed);
+            base = Entry { ino, ctime_ns, ..entry(&now) };
+            if (ino != listed.0 && !renumbers(&file)) || (now.len(), mtime(&now)) != (meta.len(), mtime(&meta)) {
                 if !last {
                     return Ok(false);
                 }
-                base = entry(&now);
                 // Never kept unread: it's a file that won't hold still.
                 same = match prev.map_or(Same::Changed, |p| same_file(p, &base, now.len())) {
                     Same::Unchanged => Same::Recheck,
@@ -1615,6 +1619,47 @@ mod tests {
         assert_ne!(text, "busy 0");
         assert_eq!(got("calm").0, "calm");
         assert_eq!((st.skipped, st.links), (0, 2), "{h:?}");
+    }
+
+    /// The same on Windows, with a junction.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_or_file_swapped_as_it_is_opened_is_never_read_through_a_link() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        let (shared, home) = (root.join("shared"), root.join("home"));
+        fs::create_dir_all(shared.join("dir")).unwrap();
+        fs::create_dir(&home).unwrap();
+        fs::write(home.join("key"), "OWNER KEY").unwrap();
+        fs::write(shared.join("dir").join("key"), "decoy").unwrap();
+        for n in ["link", "calm"] {
+            fs::write(shared.join(n), n).unwrap();
+        }
+        let (r, h2) = (root.clone(), home.clone());
+        let swaps = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = swaps.clone();
+        LOOKED_AT.set(Some(Box::new(move |p| {
+            let name = p.file_name().unwrap().to_str().unwrap();
+            if p.is_symlink() || !matches!(name, "dir" | "link") {
+                return;
+            }
+            fs::rename(p, r.join(format!("moved {name}"))).unwrap();
+            match name {
+                "dir" => crate::beneath::junction(&h2, p),
+                _ => std::os::windows::fs::symlink_file(h2.join("key"), p).unwrap(),
+            }
+            count.set(count.get() + 1);
+        })));
+        let (repo, key) = (Repo::open(root.join("repo")).unwrap(), MasterKey::generate());
+        let (_, h, st) = backup(&repo, &key, &shared, &BackupOptions::default(), 1_790_000_000).unwrap();
+        LOOKED_AT.set(None);
+        assert_eq!(swaps.get(), 2, "both swaps happened");
+        let out = root.join("out");
+        crate::restore(&repo, &key, &h, &out, None).unwrap();
+        assert!(!out.join("dir").exists(), "a junction isn't backed up");
+        assert!(out.join("link").is_symlink(), "backed up as the link it is now");
+        assert_eq!(fs::read_to_string(out.join("calm")).unwrap(), "calm");
+        assert_eq!((st.files, st.links), (1, 1), "{st:?}");
     }
 
     /// A file that's another one each time it's opened, with the same size

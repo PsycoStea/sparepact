@@ -501,7 +501,7 @@ fn run<S: BlockStore, I: SnapshotIndex>(
     // Not fatal: the files themselves are fine.
     for Placement { path, entry: e, made, .. } in std::mem::take(&mut r.dir_meta) {
         let usual = made.and_then(|_| r.usual_mode(&e));
-        let set = r.disk().dir(&path).and_then(|d| set_metadata(&d, &e, usual).map(|()| d));
+        let set = r.disk().dir_to_set(&path).and_then(|d| set_metadata(&d, &e, usual).map(|()| d));
         match set {
             Ok(d) => r.attrs_on(&d, &path, &e),
             Err(err) => r.stats.warnings.push(format!("{}: couldn't restore folder timestamp/permissions: {err}", path.display())),
@@ -736,7 +736,7 @@ impl Restorer<'_> {
             return;
         }
         self.stats.links += 1;
-        if let Err(err) = modified(e).and_then(|t| set_link_time(self.disk(), path, t)) {
+        if let Err(err) = modified(e).and_then(|t| self.disk().set_link_time(path, t)) {
             self.stats.warnings.push(format!("{}: couldn't restore the link's modified time: {err}", path.display()));
         }
     }
@@ -784,7 +784,8 @@ impl Restorer<'_> {
             // From here on, the open file: the name may be another's by now.
             let Ok(mut f) = disk.file(&path, false) else { continue };
             let Ok(m) = f.metadata() else { continue };
-            let seen = (Id::of(&m), m.len(), m.modified().ok());
+            let Ok(id) = Id::of(&f) else { continue };
+            let seen = (id, m.len(), m.modified().ok());
             let known = match &self.mode {
                 Mode::Restore { known: Some(known), .. } => match known.get(&path) {
                     Some(k) if *k == seen => Some(true),
@@ -993,7 +994,7 @@ impl Restorer<'_> {
                 }
                 (None, Some(t)) => {
                     self.stats.verified += 1;
-                    match replace_with(self.disk(), &path, &t, id) {
+                    match self.disk().replace(&path, &t, id) {
                         Ok(()) => {
                             self.stats.choices.push(format!("{}: replaced with the backup's, as you chose", t.display()));
                             attrs(self, &t);
@@ -1017,34 +1018,6 @@ impl Restorer<'_> {
         }
         Ok(())
     }
-}
-
-/// Renames the verified copy `from` over `to`. Windows refuses to replace a
-/// read-only file, which Linux and macOS don't: the user chose to replace
-/// it, so the flag is cleared first, and put back if the rename still fails.
-///
-/// `id` is the copy. Renaming goes by name, so another file could take the
-/// copy's name just before: what arrived is compared, and reported if so.
-fn replace_with(disk: &Beneath, from: &Path, to: &Path, id: Id) -> io::Result<()> {
-    rename_over(disk, from, to)?;
-    if disk.is(to, id)? { Ok(()) } else { Err(io::Error::other("another file took the verified copy's name meanwhile")) }
-}
-
-fn rename_over(disk: &Beneath, from: &Path, to: &Path) -> io::Result<()> {
-    let r = disk.rename(from, to);
-    #[cfg(windows)]
-    if r.is_err()
-        && let Ok(m) = fs::metadata(to)
-        && m.permissions().readonly()
-    {
-        let mut p = m.permissions();
-        p.set_readonly(false);
-        fs::set_permissions(to, p)?;
-        return disk.rename(from, to).inspect_err(|_| {
-            let _ = fs::set_permissions(to, m.permissions());
-        });
-    }
-    r
 }
 
 /// `snap/name`, a path in the snapshot.
@@ -1160,15 +1133,14 @@ fn make(disk: &Beneath, path: &Path, e: &Entry, merge: bool) -> io::Result<Optio
     match e.kind {
         Kind::Dir if merge => Ok(None),
         Kind::Dir => {
-            disk.create_dir(path)?;
-            Ok(Some(Id::of(&disk.dir(path)?.metadata()?)))
+            disk.create_dir(path).map(Some)
         }
         Kind::File => match &e.link {
             Some(l) => disk.symlink(&os_target(&l.target), path, l.dir).map(|()| None),
             None => {
                 let f = disk.create_file(path)?;
                 f.set_len(e.size)?;
-                Ok(Some(Id::of(&f.metadata()?)))
+                Id::of(&f).map(Some)
             }
         },
     }
@@ -1177,25 +1149,6 @@ fn make(disk: &Beneath, path: &Path, e: &Entry, merge: bool) -> io::Result<Optio
 /// `path` is a link pointing where `l` does.
 fn same_link(disk: &Beneath, path: &Path, l: &Link) -> bool {
     disk.read_link(path).is_ok_and(|t| t.to_str().is_some_and(|t| as_stored(t) == l.target))
-}
-
-/// Sets a link's own modified time, never its target's.
-fn set_link_time(disk: &Beneath, path: &Path, t: SystemTime) -> io::Result<()> {
-    let (sec, nsec) = match t.duration_since(UNIX_EPOCH) {
-        Ok(d) => (d.as_secs() as i64, i64::from(d.subsec_nanos())),
-        Err(e) => {
-            let d = e.duration();
-            match d.subsec_nanos() {
-                0 => (-(d.as_secs() as i64), 0),
-                n => (-(d.as_secs() as i64) - 1, 1_000_000_000 - i64::from(n)),
-            }
-        }
-    };
-    let times = [
-        libc::timespec { tv_sec: 0, tv_nsec: libc::UTIME_OMIT },
-        libc::timespec { tv_sec: sec as libc::time_t, tv_nsec: nsec as _ },
-    ];
-    disk.set_link_time(path, &times)
 }
 
 /// Sets the modified time and, on Unix, the permissions: the backup's, or
@@ -1238,7 +1191,7 @@ fn set_attrs(f: &File, e: &Entry) -> io::Result<()> {
     let Some(want) = e.attrs.map(|a| a & ATTRS_KEPT) else { return Ok(()) };
     #[cfg(windows)]
     {
-        win::set_attributes(f, want)
+        crate::beneath::set_attributes(f, ATTRS_KEPT, want)
     }
     #[cfg(not(windows))]
     {
@@ -1249,44 +1202,6 @@ fn set_attrs(f: &File, e: &Entry) -> io::Result<()> {
             let mut p = f.metadata()?.permissions();
             p.set_readonly(true);
             f.set_permissions(p)?;
-        }
-        Ok(())
-    }
-}
-
-#[cfg(windows)]
-mod win {
-    use std::{io, os::windows::ffi::OsStrExt, path::Path};
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetFileAttributesW(name: *const u16) -> u32;
-        fn SetFileAttributesW(name: *const u16, attrs: u32) -> i32;
-    }
-
-    /// Sets read-only, hidden and system to `want`, keeping the others.
-    pub(super) fn set_attributes(path: &Path, want: u32) -> io::Result<()> {
-        // The `\\?\` form: these calls get no long-path help from std.
-        let full: Vec<u16> = std::path::absolute(path)?.as_os_str().encode_wide().collect();
-        let starts = |p: &str| full.starts_with(&p.encode_utf16().collect::<Vec<_>>());
-        let mut wide: Vec<u16> = if starts(r"\\?\") {
-            full
-        } else if starts(r"\\") {
-            // A share, `\\server\share\...`: `\\?\UNC\server\share\...`.
-            r"\\?\UNC\".encode_utf16().chain(full[2..].iter().copied()).collect()
-        } else {
-            r"\\?\".encode_utf16().chain(full).collect()
-        };
-        wide.push(0);
-        // SAFETY: `wide` is a NUL-terminated UTF-16 path that outlives both calls.
-        let now = unsafe { GetFileAttributesW(wide.as_ptr()) };
-        if now == u32::MAX {
-            return Err(io::Error::last_os_error());
-        }
-        let new = (now & !super::ATTRS_KEPT) | want;
-        // SAFETY: as above.
-        if new != now && unsafe { SetFileAttributesW(wide.as_ptr(), new) } == 0 {
-            return Err(io::Error::last_os_error());
         }
         Ok(())
     }
@@ -1495,7 +1410,7 @@ mod tests {
             .map(|i| {
                 let path = d.path().join(format!("f{i}"));
                 let f = File::create(&path).unwrap();
-                Placement { path, entry: entry(0), replace: None, made: Some(Id::of(&f.metadata().unwrap())) }
+                Placement { path, entry: entry(0), replace: None, made: Some(Id::of(&f).unwrap()) }
             })
             .collect();
         // Each file 4 bytes of one block; the last spans two writes.
@@ -1583,14 +1498,14 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let (copy, to) = (d.path().join("f (2)"), d.path().join("f"));
         let disk = Beneath::new(d.path()).unwrap();
-        let id = Id::of(&disk.create_file(&copy).unwrap().metadata().unwrap());
+        let id = Id::of(&disk.create_file(&copy).unwrap()).unwrap();
         fs::write(&to, "old").unwrap();
         fs::rename(&copy, d.path().join("aside")).unwrap();
         fs::write(&copy, "someone else's").unwrap();
-        assert!(replace_with(&disk, &copy, &to, id).is_err());
+        assert!(disk.replace(&copy, &to, id).is_err());
         // The control: the copy itself.
         fs::rename(d.path().join("aside"), &copy).unwrap();
-        replace_with(&disk, &copy, &to, id).unwrap();
+        disk.replace(&copy, &to, id).unwrap();
         assert_eq!(fs::read_to_string(&to).unwrap(), "");
     }
 

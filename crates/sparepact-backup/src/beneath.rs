@@ -9,40 +9,37 @@
 //!
 //! The top folder is the user's own choice: a link there, or above it, is
 //! followed once, when it's opened.
+//!
+//! The rules are here; `sys` has each system's calls, which take an open
+//! folder and one name in it.
 
 use std::{
     cell::RefCell,
     collections::HashMap,
-    ffi::{CString, OsStr, OsString},
-    fs::{File, Metadata},
+    ffi::{OsStr, OsString},
+    fs::File,
     io,
-    os::{
-        fd::{AsRawFd, FromRawFd},
-        unix::{ffi::OsStrExt, ffi::OsStringExt, fs::MetadataExt},
-    },
     path::{Component, Path, PathBuf},
     rc::Rc,
+    time::SystemTime,
 };
+
+#[cfg(unix)]
+#[path = "beneath/unix.rs"]
+mod sys;
+#[cfg(windows)]
+#[path = "beneath/windows.rs"]
+mod sys;
+
+#[cfg(windows)]
+pub(crate) use sys::{index_and_change_time, set_attributes};
+#[cfg(all(test, windows))]
+pub(crate) use sys::tests::junction;
+pub(crate) use sys::{Id, renumbers};
 
 /// Folders kept open along the path last used. Deeper ones are opened each
 /// time: macOS allows a process 256 open files by default.
 const KEPT: usize = 32;
-
-/// Which file or folder this is. The owner too: a deleted file's number is
-/// given out again, perhaps to another user's file.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Id {
-    dev: u64,
-    ino: u64,
-    uid: u32,
-}
-
-impl Id {
-    #[allow(clippy::unnecessary_wraps)]
-    pub(crate) fn of(m: &Metadata) -> Id {
-        Id { dev: m.dev(), ino: m.ino(), uid: m.uid() }
-    }
-}
 
 /// The name isn't the file or folder it was any more (or it's a link now).
 #[derive(Debug)]
@@ -82,10 +79,7 @@ pub(crate) struct Beneath {
 
 impl Beneath {
     pub(crate) fn new(root: &Path) -> io::Result<Self> {
-        let top = Rc::new(File::open(root)?);
-        if !top.metadata()?.is_dir() {
-            return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
-        }
+        let top = Rc::new(sys::open_top(root)?);
         Ok(Self { root: root.to_path_buf(), top, open: RefCell::default(), ids: RefCell::default() })
     }
 
@@ -101,11 +95,8 @@ impl Beneath {
         full.extend(&parts[..same]);
         for (depth, name) in parts.iter().enumerate().skip(same) {
             full.push(name);
-            let f = open_at(&at, name, libc::O_RDONLY | libc::O_DIRECTORY, 0).map_err(|e| match e.raw_os_error() {
-                Some(libc::ENOTDIR | libc::ELOOP) => swapped(),
-                _ => e,
-            })?;
-            let id = Id::of(&f.metadata()?);
+            let f = sys::open_dir(&at, name, false)?;
+            let id = Id::of(&f)?;
             let known = *self.ids.borrow_mut().entry(full.clone()).or_insert(id);
             check(&f, known, id)?;
             at = Rc::new(f);
@@ -116,6 +107,16 @@ impl Beneath {
         Ok(at)
     }
 
+    /// The folder at `path`, below the top, open for setting its time and
+    /// permissions. It must be the one met before.
+    pub(crate) fn dir_to_set(&self, path: &Path) -> io::Result<File> {
+        let known = Id::of(&*self.dir(path)?)?;
+        let (d, name) = self.parent(path)?;
+        let f = sys::open_dir(&d, name, true)?;
+        check(&f, known, Id::of(&f)?)?;
+        Ok(f)
+    }
+
     /// Done with the folder at `path`: forgets which one it was.
     pub(crate) fn forget(&self, path: &Path) {
         self.ids.borrow_mut().remove(path);
@@ -123,94 +124,69 @@ impl Beneath {
 
     /// The names in the folder `dir`, and whether each is a folder.
     pub(crate) fn list(&self, dir: &Path) -> io::Result<Vec<(OsString, bool)>> {
-        let d = self.dir(dir)?;
-        // Opened anew: reading a folder moves its handle's position.
-        let fresh = open_at(&d, OsStr::new("."), libc::O_RDONLY | libc::O_DIRECTORY, 0)?;
-        read_names(fresh, &d)
+        sys::list(&*self.dir(dir)?)
     }
 
     /// Opens the plain file at `path`, to read or to read and write.
     pub(crate) fn file(&self, path: &Path, write: bool) -> io::Result<File> {
         let (d, name) = self.parent(path)?;
-        // O_NONBLOCK: opening a named pipe would wait for its other end. It
-        // changes nothing for the plain files let through below.
-        let how = if write { libc::O_RDWR } else { libc::O_RDONLY };
-        let f = open_at(&d, name, how | libc::O_NONBLOCK, 0).map_err(|e| match e.raw_os_error() {
-            Some(libc::ELOOP | libc::EISDIR | libc::ENXIO) => swapped(),
-            _ => e,
-        })?;
-        if !f.metadata()?.is_file() {
-            return Err(swapped());
-        }
-        Ok(f)
+        sys::open_file(&d, name, write)
     }
 
     /// [`file`](Self::file), if it's still the file `id`.
     pub(crate) fn same_file(&self, path: &Path, id: Id, write: bool) -> io::Result<File> {
         let f = self.file(path, write)?;
-        check(&f, id, Id::of(&f.metadata()?))?;
+        check(&f, id, Id::of(&f)?)?;
         Ok(f)
     }
 
-    /// Whether the file or folder at `path` is `id`. Nothing is opened, so
-    /// this works whatever its permissions are.
+    /// Whether the file or folder at `path` is `id`, whatever its
+    /// permissions are. A link never is.
     pub(crate) fn is(&self, path: &Path, id: Id) -> io::Result<bool> {
         let (d, name) = self.parent(path)?;
-        let c = c(name)?;
-        // SAFETY: all zeroes is a valid stat; the call fills it in.
-        let mut s: libc::stat = unsafe { std::mem::zeroed() };
-        // SAFETY: as in `mkdir`, and a stat.
-        done(unsafe { libc::fstatat(d.as_raw_fd(), c.as_ptr(), &mut s, libc::AT_SYMLINK_NOFOLLOW) })?;
-        #[allow(clippy::unnecessary_cast)] // their sizes differ by system
-        let now = Id { dev: s.st_dev as u64, ino: s.st_ino as u64, uid: s.st_uid };
-        Ok(still(&d, id, now) && s.st_mode & libc::S_IFMT != libc::S_IFLNK)
+        Ok(sys::id_at(&d, name)?.is_some_and(|now| still(&d, id, now)))
     }
 
     /// Makes a new file, readable only by this user until its permissions
-    /// are set. A name that's there already is an error.
+    /// are set. A name that's there already is an error. (On Windows it has
+    /// the folder's permissions from the start, which are also its last.)
     pub(crate) fn create_file(&self, path: &Path) -> io::Result<File> {
-        self.create(path, 0o600)
+        let (d, name) = self.parent(path)?;
+        sys::create_file(&d, name, true)
     }
 
     /// Makes a new file with this user's usual permissions.
     pub(crate) fn create_usual(&self, path: &Path) -> io::Result<File> {
-        self.create(path, 0o666)
-    }
-
-    fn create(&self, path: &Path, mode: libc::c_uint) -> io::Result<File> {
         let (d, name) = self.parent(path)?;
-        open_at(&d, name, libc::O_RDWR | libc::O_CREAT | libc::O_EXCL, mode)
+        sys::create_file(&d, name, false)
     }
 
-    /// Makes a folder, open only to this user until its permissions are set.
-    pub(crate) fn create_dir(&self, path: &Path) -> io::Result<()> {
-        self.mkdir(path, 0o700)?;
-        self.ids.borrow_mut().remove(path);
-        let d = self.dir(path)?;
+    /// Makes a folder, open only to this user until its permissions are set
+    /// (Windows: as for a file), and says which one it is.
+    pub(crate) fn create_dir(&self, path: &Path) -> io::Result<Id> {
+        let (d, name) = self.parent(path)?;
+        sys::create_dir(&d, name, true)?;
+        self.forget(path);
+        let new = self.dir(path)?;
         // Between the two calls it could have been swapped for another
         // user's folder (FAT and such show one owner for everything).
-        // SAFETY: no arguments, can't fail.
-        if d.metadata()?.uid() != unsafe { libc::geteuid() } && !renumbers(&d) {
+        if !sys::mine(&new)? && !renumbers(&new) {
             self.forget(path);
             return Err(swapped());
         }
-        Ok(())
-    }
-
-    fn mkdir(&self, path: &Path, mode: libc::mode_t) -> io::Result<()> {
-        let (d, name) = self.parent(path)?;
-        let c = c(name)?;
-        // SAFETY: an open folder and a NUL-terminated name, alive for the call.
-        done(unsafe { libc::mkdirat(d.as_raw_fd(), c.as_ptr(), mode) })
+        Id::of(&new)
     }
 
     /// The permissions a new file and a new folder get in the top folder
     /// (the umask, or the folder's default ACL), found by making one of each.
+    #[cfg(unix)]
     pub(crate) fn usual_modes(&self) -> io::Result<(u32, u32)> {
+        use std::os::unix::fs::MetadataExt;
         let probe = self.root.join(format!(".sparepact-probe-{:016x}", u64::from_le_bytes(sparepact_core::keys::random_bytes::<8>())));
         let f = self.create_usual(&probe)?.metadata();
         self.remove(&probe, false)?;
-        self.mkdir(&probe, 0o777)?;
+        let (top, name) = self.parent(&probe)?;
+        sys::create_dir(&top, name, false)?;
         let d = self.dir(&probe).and_then(|d| d.metadata());
         self.open.borrow_mut().clear();
         self.forget(&probe);
@@ -218,54 +194,44 @@ impl Beneath {
         Ok((f?.mode() & 0o7777, d?.mode() & 0o7777))
     }
 
+    /// Windows has no such permissions, and nothing asks there.
+    #[cfg(windows)]
+    pub(crate) fn usual_modes(&self) -> io::Result<(u32, u32)> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
     pub(crate) fn remove(&self, path: &Path, dir: bool) -> io::Result<()> {
         let (d, name) = self.parent(path)?;
-        let c = c(name)?;
-        // SAFETY: as in `mkdir`.
-        done(unsafe { libc::unlinkat(d.as_raw_fd(), c.as_ptr(), if dir { libc::AT_REMOVEDIR } else { 0 }) })
+        sys::remove(&d, name, dir)
     }
 
-    /// Renames `from` over `to`. Neither is followed if it's a link.
-    pub(crate) fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+    /// Renames the file `from`, which is `id`, over `to`. Neither is followed
+    /// if it's a link. Unix renames by name, so another file could take the
+    /// name `from` just before: what arrived is compared, and reported.
+    pub(crate) fn replace(&self, from: &Path, to: &Path, id: Id) -> io::Result<()> {
         let ((fd, f), (td, t)) = (self.parent(from)?, self.parent(to)?);
-        let (f, t) = (c(f)?, c(t)?);
-        // SAFETY: as in `mkdir`, twice.
-        done(unsafe { libc::renameat(fd.as_raw_fd(), f.as_ptr(), td.as_raw_fd(), t.as_ptr()) })
+        sys::replace((&fd, f), (&td, t), id)?;
+        if self.is(to, id)? { Ok(()) } else { Err(io::Error::other("another file took the verified copy's name meanwhile")) }
     }
 
-    /// Makes a link at `path`. A name that's there already is an error.
-    /// (`_dir`: it points at a folder, which only Windows asks.)
-    pub(crate) fn symlink(&self, target: &Path, path: &Path, _dir: bool) -> io::Result<()> {
+    /// Makes a link at `path`; `dir`: it points at a folder, which only
+    /// Windows asks. A name that's there already is an error.
+    pub(crate) fn symlink(&self, target: &Path, path: &Path, dir: bool) -> io::Result<()> {
         let (d, name) = self.parent(path)?;
-        let (t, n) = (c(target.as_os_str())?, c(name)?);
-        // SAFETY: as in `mkdir`, with two names.
-        done(unsafe { libc::symlinkat(t.as_ptr(), d.as_raw_fd(), n.as_ptr()) })
+        sys::symlink(target, &d, name, path, dir)
     }
 
     /// Where the link at `path` points. An error if it isn't a link.
     pub(crate) fn read_link(&self, path: &Path) -> io::Result<PathBuf> {
         let (d, name) = self.parent(path)?;
-        let c = c(name)?;
-        let mut buf = vec![0u8; 1024];
-        loop {
-            // SAFETY: `buf` is valid for its length; the rest as in `mkdir`.
-            let n = unsafe { libc::readlinkat(d.as_raw_fd(), c.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
-            let n = usize::try_from(n).map_err(|_| io::Error::last_os_error())?;
-            if n < buf.len() {
-                buf.truncate(n);
-                return Ok(OsString::from_vec(buf).into());
-            }
-            buf.resize(buf.len() * 2, 0); // perhaps cut off
-        }
+        sys::read_link(&d, name)
     }
 
     /// Sets the modified time of what's at `path` itself, never of what a
     /// link there points at.
-    pub(crate) fn set_link_time(&self, path: &Path, times: &[libc::timespec; 2]) -> io::Result<()> {
+    pub(crate) fn set_link_time(&self, path: &Path, t: SystemTime) -> io::Result<()> {
         let (d, name) = self.parent(path)?;
-        let c = c(name)?;
-        // SAFETY: as in `mkdir`; `times` is two timespecs.
-        done(unsafe { libc::utimensat(d.as_raw_fd(), c.as_ptr(), times.as_ptr(), libc::AT_SYMLINK_NOFOLLOW) })
+        sys::set_link_time(&d, name, t)
     }
 
     fn parent<'p>(&self, path: &'p Path) -> io::Result<(Rc<File>, &'p OsStr)> {
@@ -291,126 +257,11 @@ fn check(f: &File, known: Id, now: Id) -> io::Result<()> {
 
 /// `now` is the file or folder `known`; `f` is on the same disk. On disks that number their files anew
 /// as they go, only "not a link" is known (they hold no links either).
-pub(crate) fn still(f: &File, known: Id, now: Id) -> bool {
+fn still(f: &File, known: Id, now: Id) -> bool {
     known == now || renumbers(f)
 }
 
-/// FAT, exFAT, FUSE and SMB: a file's number can change while nothing
-/// happened to it.
-#[cfg(target_os = "macos")]
-fn renumbers(f: &File) -> bool {
-    // SAFETY: all zeroes is a valid statfs; the call fills it in.
-    let mut s: libc::statfs = unsafe { std::mem::zeroed() };
-    // SAFETY: an open file and a statfs, alive for the call.
-    if unsafe { libc::fstatfs(f.as_raw_fd(), &mut s) } != 0 {
-        return false;
-    }
-    let name: Vec<u8> = s.f_fstypename.iter().take_while(|c| **c != 0).map(|c| *c as u8).collect();
-    matches!(name.as_slice(), b"msdos" | b"exfat" | b"smbfs" | b"macfuse" | b"osxfuse" | b"fusefs")
-}
-
-#[cfg(not(target_os = "macos"))]
-fn renumbers(f: &File) -> bool {
-    // SAFETY: all zeroes is a valid statfs; the call fills it in.
-    let mut s: libc::statfs = unsafe { std::mem::zeroed() };
-    // SAFETY: an open file and a statfs, alive for the call.
-    if unsafe { libc::fstatfs(f.as_raw_fd(), &mut s) } != 0 {
-        return false;
-    }
-    // MSDOS, EXFAT, FUSE, CIFS, SMB2.
-    matches!(s.f_type as u32, 0x4d44 | 0x2011_bab0 | 0x6573_5546 | 0xff53_4d42 | 0xfe53_4d42)
-}
-
-fn c(s: &OsStr) -> io::Result<CString> {
-    CString::new(s.as_bytes()).map_err(|_| io::ErrorKind::InvalidInput.into())
-}
-
-fn done(r: libc::c_int) -> io::Result<()> {
-    if r == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
-}
-
-fn open_at(dir: &File, name: &OsStr, how: libc::c_int, mode: libc::c_uint) -> io::Result<File> {
-    let c = c(name)?;
-    loop {
-        // SAFETY: an open folder and a NUL-terminated name, alive for the call.
-        let fd = unsafe { libc::openat(dir.as_raw_fd(), c.as_ptr(), how | libc::O_NOFOLLOW | libc::O_CLOEXEC, mode) };
-        if fd >= 0 {
-            // SAFETY: just opened, owned by nothing else.
-            return Ok(unsafe { File::from_raw_fd(fd) });
-        }
-        let e = io::Error::last_os_error();
-        if e.kind() != io::ErrorKind::Interrupted {
-            return Err(e);
-        }
-    }
-}
-
-/// Reads the folder `d` to its end. `at` is the same folder, for asking
-/// about a name whose kind the listing doesn't say.
-fn read_names(d: File, at: &File) -> io::Result<Vec<(OsString, bool)>> {
-    use std::os::fd::IntoRawFd;
-    struct Dir(*mut libc::DIR);
-    impl Drop for Dir {
-        fn drop(&mut self) {
-            // SAFETY: from fdopendir, closed once.
-            unsafe { libc::closedir(self.0) };
-        }
-    }
-    let fd = d.into_raw_fd();
-    // SAFETY: `fd` is an open folder; on success the DIR owns it.
-    let p = unsafe { libc::fdopendir(fd) };
-    if p.is_null() {
-        let e = io::Error::last_os_error();
-        // SAFETY: still ours.
-        drop(unsafe { File::from_raw_fd(fd) });
-        return Err(e);
-    }
-    let dir = Dir(p);
-    let mut out = Vec::new();
-    loop {
-        // The end and an error both give null: only errno tells them apart.
-        // SAFETY: this thread's errno; `dir` is open.
-        let e = unsafe {
-            *errno() = 0;
-            libc::readdir(dir.0)
-        };
-        if e.is_null() {
-            let err = io::Error::last_os_error();
-            return if err.raw_os_error() == Some(0) { Ok(out) } else { Err(err) };
-        }
-        // SAFETY: a record of the listing, valid until the next readdir; its
-        // name is NUL-terminated.
-        let (name, kind) = unsafe { (std::ffi::CStr::from_ptr((*e).d_name.as_ptr()), (*e).d_type) };
-        if matches!(name.to_bytes(), b"." | b"..") {
-            continue;
-        }
-        let is_dir = match kind {
-            libc::DT_DIR => true,
-            libc::DT_UNKNOWN => {
-                // SAFETY: all zeroes is a valid stat; the call fills it in.
-                let mut s: libc::stat = unsafe { std::mem::zeroed() };
-                // SAFETY: an open folder, a NUL-terminated name and a stat.
-                unsafe { libc::fstatat(at.as_raw_fd(), name.as_ptr(), &mut s, libc::AT_SYMLINK_NOFOLLOW) == 0 && s.st_mode & libc::S_IFMT == libc::S_IFDIR }
-            }
-            _ => false,
-        };
-        out.push((OsStr::from_bytes(name.to_bytes()).to_os_string(), is_dir));
-    }
-}
-
-#[cfg(target_os = "macos")]
-unsafe fn errno() -> *mut libc::c_int {
-    // SAFETY: always valid for the calling thread.
-    unsafe { libc::__error() }
-}
-
-#[cfg(not(target_os = "macos"))]
-unsafe fn errno() -> *mut libc::c_int {
-    // SAFETY: always valid for the calling thread.
-    unsafe { libc::__errno_location() }
-}
-
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::{
         fs,
@@ -463,7 +314,7 @@ mod tests {
         let b = Beneath::new(top).unwrap();
         b.dir(&top.join("one")).unwrap();
         b.dir(&top.join("two")).unwrap(); // "one" isn't kept open any more
-        let id = Id::of(&b.file(&top.join("two/f"), false).unwrap().metadata().unwrap());
+        let id = Id::of(&b.file(&top.join("two/f"), false).unwrap()).unwrap();
         fs::rename(top.join("one"), top.join("old")).unwrap();
         fs::rename(top.join("two"), top.join("one")).unwrap();
         assert!(is_swapped(&b.dir(&top.join("one")).unwrap_err()));
@@ -506,7 +357,7 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let (a, other) = (t.path().join("a"), t.path().join("b"));
         let b = Beneath::new(t.path()).unwrap();
-        let id = Id::of(&b.create_file(&a).unwrap().metadata().unwrap());
+        let id = Id::of(&b.create_file(&a).unwrap()).unwrap();
         b.create_file(&other).unwrap();
         fs::set_permissions(&a, fs::Permissions::from_mode(0o0)).unwrap();
         assert!(b.is(&a, id).unwrap());
@@ -538,7 +389,7 @@ mod tests {
     fn a_pipe_is_refused_without_waiting_for_its_other_end() {
         let t = tempfile::tempdir().unwrap();
         let p = t.path().join("pipe");
-        let c = c(p.as_os_str()).unwrap();
+        let c = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(p.as_os_str())).unwrap();
         // SAFETY: a NUL-terminated path.
         assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
         let b = Beneath::new(t.path()).unwrap();
