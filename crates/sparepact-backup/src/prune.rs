@@ -1,12 +1,12 @@
 use std::collections::{HashMap, HashSet};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use sparepact_core::MasterKey;
 
 use crate::{
     repo::{Repo, SnapshotIndex, SnapshotRef},
     store::BlockStore,
-    tree::{Kind, Node, NodeRef, TreeReader},
+    tree::{Kind, Node, NodeRef, SnapshotHeader, TreeReader},
 };
 
 /// Unreferenced blocks younger than this are never deleted.
@@ -25,6 +25,13 @@ pub struct PruneStats {
     /// Unreferenced but pinned by a backup still reusing them
     /// (research/dedup-leftovers.md), so kept until a later prune.
     pub blocks_pinned: usize,
+    /// Folders whose snapshots were all kept because a header that decides
+    /// which one is the latest complete backup couldn't be read now
+    /// (security audit run 5, R5-F2).
+    pub folders_unreadable: usize,
+    /// Snapshot headers that couldn't be read. When any couldn't, no block
+    /// is deleted this run: what those snapshots need isn't known.
+    pub headers_unreadable: usize,
 }
 
 /// Applies retention (DESIGN.md §3: deleted files stay restorable for
@@ -44,6 +51,14 @@ pub struct PruneStats {
 /// it may belong to a backup still in progress (here or on another device of
 /// the account) whose snapshot isn't recorded yet. Must not run at the same
 /// time as a backup into the same repository on this device.
+///
+/// A header that can't be read (donors offline, a piece refused) never
+/// counts as complete or as incomplete (security audit run 5, R5-F2). If it
+/// is newer than its folder's newest readable complete snapshot, it might be
+/// the latest complete one: that folder keeps every snapshot this run. If
+/// any kept snapshot's header can't be read, no block is deleted this run,
+/// since what that snapshot needs isn't known. Both are counted in the
+/// stats; a later run, with the header readable again, carries on.
 pub fn prune<S: BlockStore, I: SnapshotIndex>(
     repo: &Repo<S, I>,
     key: &MasterKey,
@@ -55,11 +70,36 @@ pub fn prune<S: BlockStore, I: SnapshotIndex>(
     for s in &snaps {
         by_folder.entry(&s.source_tag).or_default().push(s);
     }
+    let store: &dyn BlockStore = repo.store();
+    let mut reader = TreeReader::new(store, key);
+    // Each header is read at most once; `None`: it couldn't be read.
+    let mut headers: HashMap<&str, Option<SnapshotHeader>> = HashMap::new();
+    let mut stats = PruneStats::default();
     let (mut keep, mut remove) = (Vec::new(), Vec::new());
     for list in by_folder.values() {
         // The last complete snapshot is kept too: newer ones may be only
-        // checkpoints of a backup that never finished.
-        let last_complete = list.iter().rposition(|s| repo.load_header(key, s).is_ok_and(|h| !h.partial));
+        // checkpoints of a backup that never finished. Only the headers
+        // from the newest down to it decide which one that is.
+        let mut last_complete = None;
+        let mut unreadable = false;
+        for (i, s) in list.iter().enumerate().rev() {
+            match header::<S, I>(&mut reader, &mut headers, s) {
+                Some(h) if !h.partial => {
+                    last_complete = Some(i);
+                    break;
+                }
+                Some(_) => {}
+                None => {
+                    unreadable = true;
+                    break;
+                }
+            }
+        }
+        if unreadable {
+            stats.folders_unreadable += 1;
+            keep.extend(list.iter().copied());
+            continue;
+        }
         for (i, s) in list.iter().enumerate() {
             match list.get(i + 1) {
                 Some(next) if next.created < now - keep_secs && Some(i) != last_complete => remove.push(*s),
@@ -68,20 +108,33 @@ pub fn prune<S: BlockStore, I: SnapshotIndex>(
         }
     }
 
-    let store: &dyn BlockStore = repo.store();
-    let mut reader = TreeReader::new(store, key);
+    // A folder kept whole already stops the block sweep: its other headers
+    // aren't needed.
+    if stats.folders_unreadable == 0 {
+        for s in &keep {
+            header::<S, I>(&mut reader, &mut headers, s);
+        }
+    }
+    stats.headers_unreadable = headers.values().filter(|h| h.is_none()).count();
+    let sweep = stats.headers_unreadable == 0;
     let mut live: HashSet<String> = HashSet::new();
     let mut visited: HashSet<String> = HashSet::new();
-    for s in &keep {
-        live.insert(s.header.block.clone());
-        let h = repo.load_header(key, s)?;
-        mark_live(&mut reader, &h.root, &mut live, &mut visited)?;
+    if sweep {
+        for s in &keep {
+            live.insert(s.header.block.clone());
+            let h = headers[s.id.as_str()].as_ref().context("snapshot header not read")?;
+            mark_live(&mut reader, &h.root, &mut live, &mut visited)?;
+        }
     }
 
-    let mut stats = PruneStats { snapshots_kept: keep.len(), nodes_visited: visited.len(), ..Default::default() };
+    stats.snapshots_kept = keep.len();
+    stats.nodes_visited = visited.len();
     for s in remove {
         repo.delete_snapshot(s)?;
         stats.snapshots_removed += 1;
+    }
+    if !sweep {
+        return Ok(stats);
     }
     for b in store.list_blocks()? {
         if live.contains(&hex::encode(b.id)) {
@@ -95,6 +148,16 @@ pub fn prune<S: BlockStore, I: SnapshotIndex>(
         }
     }
     Ok(stats)
+}
+
+/// `s`'s header through `reader`, read at most once per prune: `None` when
+/// it can't be read.
+fn header<'a, 'h, S: BlockStore, I: SnapshotIndex>(
+    reader: &mut TreeReader,
+    headers: &'h mut HashMap<&'a str, Option<SnapshotHeader>>,
+    s: &'a SnapshotRef,
+) -> Option<&'h SnapshotHeader> {
+    headers.entry(&s.id).or_insert_with(|| Repo::<S, I>::header_from(reader, s).ok()).as_ref()
 }
 
 /// Deletes every snapshot of one backed-up folder: those whose header names

@@ -517,6 +517,23 @@ fn prune_and_repack(
     Ok((p, r))
 }
 
+/// What a cleanup left alone because backup details couldn't be read just
+/// now (security audit run 5, R5-F2), for the activity list. `None` when
+/// everything could be read.
+pub fn prune_trouble(p: &PruneStats) -> Option<String> {
+    if p.headers_unreadable == 0 {
+        return None;
+    }
+    let folders = match p.folders_unreadable {
+        0 => String::new(),
+        n => format!(", and kept every version of {n} folder(s)"),
+    };
+    Some(format!(
+        "Cleanup couldn't read {} backup version(s) just now, so it deleted no stored data{folders}. It tries again tomorrow.",
+        p.headers_unreadable
+    ))
+}
+
 /// Days of replaced versions the cleanup keeps: the account's retention, or
 /// none when over the allowance past the grace period (credit.md decision
 /// 4: only every folder's latest backup is kept).
@@ -1072,6 +1089,13 @@ async fn tick(dir: &Path, standing: &SharedStanding) -> Result<()> {
                     keep_days = days, snapshots_removed = p.snapshots_removed, blocks_removed = p.blocks_removed,
                     blocks_in_use = p.blocks_pinned, "cleanup done"
                 );
+                if let Some(line) = prune_trouble(&p) {
+                    warn!(
+                        headers_unreadable = p.headers_unreadable, folders_kept_whole = p.folders_unreadable,
+                        "cleanup: {line}"
+                    );
+                    crate::activity::note(&state.dir, crate::activity::WARN, &line);
+                }
                 match r {
                     Ok(s) => {
                         info!("{}", repack_line(&s));
@@ -1267,6 +1291,20 @@ pub fn describe(state: &State, t: i64) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_cleanup_that_couldnt_read_a_header_says_so() {
+        let mut p = sparepact_backup::PruneStats { snapshots_removed: 3, blocks_removed: 2, ..Default::default() };
+        assert_eq!(super::prune_trouble(&p), None, "a clean run adds no line");
+        p.headers_unreadable = 1;
+        p.folders_unreadable = 1;
+        let line = super::prune_trouble(&p).unwrap();
+        assert!(line.contains("couldn't read 1 backup version(s)") && line.contains("deleted no stored data"), "{line}");
+        assert!(line.contains("kept every version of 1 folder(s)"), "{line}");
+        // A kept older version alone: folders still prune, blocks wait.
+        p.folders_unreadable = 0;
+        assert!(!super::prune_trouble(&p).unwrap().contains("folder"));
+    }
+
     #[test]
     fn a_failure_streak_logs_once_and_a_busy_lock_never() {
         let d = std::env::temp_dir().join(format!("sp-act-streak-{}", std::process::id()));
