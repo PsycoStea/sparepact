@@ -1593,7 +1593,7 @@ mod tests {
                 }
                 "busy" => {
                     saves += 1;
-                    anew(format!("busy {}", "x".repeat(saves)), 0o640);
+                    anew(format!("busy {saves}"), 0o600 + saves);
                 }
                 _ => {}
             }
@@ -1606,7 +1606,9 @@ mod tests {
         assert_eq!(fs::read_link(out.join("dir")).unwrap(), root.join("home"));
         let got = |n: &str| (fs::read_to_string(out.join(n)).unwrap(), fs::metadata(out.join(n)).unwrap().permissions().mode() & 0o777);
         assert_eq!(got("saved"), ("saved anew".into(), 0o600));
-        assert!(got("busy").0.starts_with("busy x") && got("busy").1 == 0o640, "always changing: saved as it was opened");
+        let (text, mode) = got("busy");
+        assert_eq!(text, format!("busy {}", mode - 0o600), "always changing: the content and permissions of one version");
+        assert_ne!(text, "busy 0");
         assert_eq!(got("calm").0, "calm");
         assert_eq!((st.skipped, st.links), (0, 2), "{h:?}");
     }

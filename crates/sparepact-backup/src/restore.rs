@@ -1518,6 +1518,50 @@ mod tests {
         }
     }
 
+    /// A backup from Windows has no permissions: what it makes gets this
+    /// user's usual ones, and a folder that was there keeps its own.
+    #[cfg(unix)]
+    #[test]
+    fn entries_without_permissions_get_the_usual_ones() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let mode = |p: &str| fs::metadata(t.path().join(p)).unwrap().permissions().mode() & 0o7777;
+        fs::create_dir(t.path().join("usual")).unwrap();
+        File::create(t.path().join("usual/f")).unwrap();
+        fs::create_dir_all(t.path().join("out/there")).unwrap();
+        fs::set_permissions(t.path().join("out/there"), fs::Permissions::from_mode(0o711)).unwrap();
+        let repo = Repo::open(t.path().join("repo")).unwrap();
+        let key = MasterKey::generate();
+        let store: &dyn BlockStore = repo.store();
+        let mut w = crate::tree::TreeWriter::new(store, &key, Default::default(), 1 << 20);
+        let inside = w.write(&Node { entries: vec![Entry { hash: blake3::hash(b"").to_hex().to_string(), ..entry(1_700_000_000) }] }).unwrap();
+        let dir = |name: &str| Entry { name: name.into(), kind: Kind::Dir, subtree: Some(inside.clone()), ..entry(1_700_000_000) };
+        let root = w.write(&Node { entries: vec![dir("new"), dir("there")] }).unwrap();
+        w.flush().unwrap();
+        let h = SnapshotHeader {
+            format: crate::tree::TREE_FORMAT,
+            id: "a".into(),
+            created: 0,
+            source: "C:/x".into(),
+            parent: None,
+            root,
+            files: 2,
+            dirs: 2,
+            bytes: 0,
+            skipped: Vec::new(),
+            partial: false,
+            device: None,
+        };
+        let st = restore(&repo, &key, &h, &t.path().join("out"), None).unwrap();
+        assert!(st.verified == 2 && st.failed.is_empty() && st.warnings.is_empty(), "{st:?}");
+        assert_eq!((mode("out/new"), mode("out/new/f"), mode("out/there/f")), (mode("usual"), mode("usual/f"), mode("usual/f")));
+        assert_eq!(mode("out/there"), 0o711);
+        assert_eq!(fs::read_dir(t.path().join("out")).unwrap().count(), 2, "no probe left");
+        // Only on the way to one file: the folder is made the usual way too.
+        restore(&repo, &key, &h, &t.path().join("one"), Some("new/f")).unwrap();
+        assert_eq!((mode("one/new"), mode("one/new/f")), (mode("usual"), mode("usual/f")));
+    }
+
     #[test]
     fn a_date_the_disk_stored_as_another_is_reported() {
         let d = tempfile::tempdir().unwrap();
