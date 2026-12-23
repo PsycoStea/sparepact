@@ -17,5 +17,7 @@ ENV SPAREPACT_PACKAGE=docker
 # `docker exec <container> sparepact-agent …` uses /data without --state.
 ENV SPAREPACT_STATE=/data
 VOLUME /data
+# Said here too, not only by the base: never root, whatever that becomes.
+USER 65532:65532
 ENTRYPOINT ["/usr/local/bin/sparepact-agent", "--state", "/data"]
 CMD ["run"]
