@@ -68,13 +68,59 @@ pub struct Locations {
 }
 
 impl Locations {
-    /// Opens every location, scanning its pieces and setting its reservation
+    /// Opens every location to store in it: only for the service, or while it
+    /// is stopped or paused (it deletes interrupted uploads); to look at them,
+    /// [`view`](Self::view). Scans the pieces and sets each reservation
     /// to `quota - used`. Never fails as a whole: a broken location is marked
     /// offline with the reason.
     pub fn open(cfgs: &[LocationConfig]) -> Self {
         let mut this = Self { locs: Vec::new(), index: HashMap::new(), leftovers: Vec::new() };
         for cfg in cfgs {
             let loc = this.open_one(cfg, this.locs.len());
+            this.locs.push(loc);
+        }
+        this
+    }
+
+    /// The locations as they are on disk now, changing nothing: for pages and
+    /// lists shown while the service uses them (security roadmap P12.12:
+    /// opening them there deleted uploads in progress and resized the
+    /// reservation under the service). A folder that is missing is offline,
+    /// except `own`, the default one in the state folder, which the service
+    /// makes when it first starts.
+    pub fn view(cfgs: &[LocationConfig], own: &Path) -> Self {
+        let mut this = Self { locs: Vec::new(), index: HashMap::new(), leftovers: Vec::new() };
+        for (i, cfg) in cfgs.iter().enumerate() {
+            let pieces = match scan(&cfg.path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound && cfg.path == own => Ok(Vec::new()),
+                r => r,
+            };
+            let mut loc = Location {
+                dir: cfg.path.clone(),
+                quota: cfg.bytes,
+                used: 0,
+                reservation: Reservation::QuotaOnly("no space set aside".into()),
+                online: pieces.is_ok(),
+                offline_since: None,
+                problem: None,
+            };
+            match pieces {
+                Ok(pieces) => {
+                    for (key, len) in pieces {
+                        loc.used += len;
+                        this.index.insert(key, (i, len));
+                    }
+                    if let Ok(m) = fs::symlink_metadata(cfg.path.join(RESERVATION_FILE))
+                        && m.is_file()
+                    {
+                        loc.reservation = Reservation::Held(m.len());
+                    }
+                }
+                Err(e) => {
+                    loc.problem = Some(format!("unavailable: {e}"));
+                    loc.offline_since = Some(unix_now());
+                }
+            }
             this.locs.push(loc);
         }
         this

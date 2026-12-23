@@ -54,7 +54,7 @@ pub fn place(state: &mut State, path: PathBuf, gb: f64) -> Result<String> {
         change(state, LocationChange::Add { path: path.clone(), gb })?
     };
     for c in before.iter().filter(|c| !same_path(&c.path, &path)) {
-        if Locations::open(std::slice::from_ref(c)).used() == 0 {
+        if Locations::view(std::slice::from_ref(c), &state.pieces_dir()).used() == 0 {
             change(state, LocationChange::Remove { path: c.path.clone() })?;
         }
     }
@@ -93,7 +93,7 @@ pub fn change(state: &mut State, change: LocationChange) -> Result<String> {
         LocationChange::Set { path, gb: size } => {
             let i = find(&path).with_context(|| format!("{} is not a location", path.display()))?;
             let bytes = (size.max(0.0) * 1e9) as u64;
-            let used = Locations::open(&cfgs[i..=i]).used();
+            let used = Locations::view(&cfgs[i..=i], &state.pieces_dir()).used();
             if bytes < used {
                 bail!("{} holds {:.2} GB of other people's backup data; can't share less than that", path.display(), gb(used));
             }

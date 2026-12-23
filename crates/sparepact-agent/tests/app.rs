@@ -1045,3 +1045,42 @@ async fn space_you_share_has_the_same_ring_as_home() {
     // Nothing is held yet: an empty ring (the whole 264 left undrawn), not a full one.
     assert!(page.contains(r#"stroke-dashoffset="264""#) && page.contains("<b class=\"num\">0%</b>"), "{page}");
 }
+
+/// Pages only look at the donated space (security roadmap P12.12). They used
+/// to open it as the service does, which empties `.tmp`: an upload being
+/// received there was lost, every 5 seconds with the desktop app's tray open.
+/// Opening also resized the reservation under the service, and made the
+/// folder of an unplugged drive anew, so the drive looked back.
+#[tokio::test]
+async fn pages_never_touch_the_donated_space() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path().join("state");
+    set_up(&dir, true);
+    let (place, away) = (t.path().join("place"), t.path().join("away"));
+    let mut state = State::load(&dir).unwrap();
+    state.config.locations = [&place, &away]
+        .map(|p| sparepact_agent::locations::LocationConfig { path: p.clone(), bytes: 1_000_000 })
+        .to_vec();
+    state.save_config().unwrap();
+    // The service has it open, with an upload half received.
+    drop(sparepact_agent::locations::Locations::open(&state.config.locations[..1]));
+    let upload = place.join(".tmp/00aa");
+    std::fs::write(&upload, b"half a piece").unwrap();
+    let reserved = place.join(sparepact_agent::locations::RESERVATION_FILE);
+    std::fs::OpenOptions::new().write(true).open(&reserved).unwrap().set_len(600_000).unwrap();
+
+    let (app, secret, _rx) = app(&dir);
+    let cookie = login(&app, &secret).await;
+    for page in ["/", "/donating", "/tray.json"] {
+        let r = match page {
+            "/tray.json" => tray_req(&app, "GET", page, HOST, Some(&secret)).await,
+            _ => req(&app, "GET", page, HOST, Some(&cookie), &[]).await,
+        };
+        assert_eq!(r.status, StatusCode::OK, "{page}");
+        assert!(upload.exists(), "{page} deleted an upload in progress");
+        assert_eq!(std::fs::metadata(&reserved).unwrap().len(), 600_000, "{page} resized the reservation");
+        assert!(!away.exists(), "{page} made the folder of a drive that is away");
+    }
+    let body = req(&app, "GET", "/donating", HOST, Some(&cookie), &[]).await.body;
+    assert!(body.contains("space set aside") && body.contains("Offline"), "both places are still described");
+}

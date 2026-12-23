@@ -169,6 +169,12 @@ impl State {
         vec![LocationConfig { path: self.pieces_dir(), bytes: self.config.offered_bytes }]
     }
 
+    /// The storage locations as they are now, to look at only
+    /// ([`Locations::view`](crate::locations::Locations::view)).
+    pub fn view_locations(&self) -> crate::locations::Locations {
+        crate::locations::Locations::view(&self.donation_locations(), &self.pieces_dir())
+    }
+
     pub fn tmp_dir(&self) -> PathBuf {
         self.dir.join("tmp")
     }

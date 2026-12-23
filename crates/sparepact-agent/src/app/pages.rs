@@ -461,7 +461,7 @@ pub async fn home(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
     let standing = account.and_then(|a| a.standing.clone()).or_else(|| me.standing.clone());
     let statuses = autobackup::Statuses::load(&state);
     let folder = |f: &autobackup::FolderConfig| statuses.folders.get(&autobackup::folder_key(&f.path)).cloned().unwrap_or_default();
-    let locs = cfg.can_donate.then(|| Locations::open(&state.donation_locations()));
+    let locs = cfg.can_donate.then(|| state.view_locations());
     let job = ctx.job.lock().unwrap().clone();
     let running = job.as_ref().filter(|j| j.finished.is_none());
     // A backup going on right now, automatic or from the app.
@@ -1161,7 +1161,7 @@ pub async fn tray(AxState(ctx): AxState<Ctx>, headers: HeaderMap) -> Response {
             let standing = ctx.standing.lock().unwrap().clone();
             let deleting = crate::standing::pending_deletion();
             let statuses = autobackup::Statuses::load(&state);
-            let locs = cfg.can_donate.then(|| Locations::open(&state.donation_locations()));
+            let locs = cfg.can_donate.then(|| state.view_locations());
             let job = ctx.job.lock().unwrap().clone();
             let running = job.as_ref().filter(|j| j.finished.is_none());
             let live = autobackup::running().filter(|_| backups);
@@ -2790,7 +2790,7 @@ pub async fn donating(AxState(ctx): AxState<Ctx>, me: Me, Query(q): Query<PickQu
         return page(&me, &state, "Space you share", "/donating", &h);
     }
     let c = csrf_input(&me);
-    let locs = Locations::open(&state.donation_locations());
+    let locs = state.view_locations();
     // The ring is the same as Home's Fair share: held for others of what is offered.
     write!(
         h,

@@ -1088,7 +1088,7 @@ fn location(dir: &Path, cmd: LocationCmd) -> Result<()> {
     let cfgs = state.config.locations.clone();
     match cmd {
         LocationCmd::List => {
-            let locs = Locations::open(&cfgs);
+            let locs = Locations::view(&cfgs, &state.pieces_dir());
             for l in locs.locations() {
                 let reservation = match &l.reservation {
                     Reservation::Held(r) => format!("reserved {:.2} GB", gb(*r)),
