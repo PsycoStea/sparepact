@@ -62,6 +62,9 @@ type IndexEntry = (usize, u64);
 pub struct Locations {
     locs: Vec<Location>,
     index: HashMap<(String, u8), IndexEntry>,
+    /// Replaced copies that couldn't be removed yet, by location: open in
+    /// another program (Windows), or on a drive that is away.
+    leftovers: Vec<(usize, String, u8)>,
 }
 
 impl Locations {
@@ -69,7 +72,7 @@ impl Locations {
     /// to `quota - used`. Never fails as a whole: a broken location is marked
     /// offline with the reason.
     pub fn open(cfgs: &[LocationConfig]) -> Self {
-        let mut this = Self { locs: Vec::new(), index: HashMap::new() };
+        let mut this = Self { locs: Vec::new(), index: HashMap::new(), leftovers: Vec::new() };
         for cfg in cfgs {
             let loc = this.open_one(cfg, this.locs.len());
             this.locs.push(loc);
@@ -245,13 +248,37 @@ impl Locations {
         let old = self.index.insert((block_id.to_string(), index), (i, n));
         if let Some((j, len)) = old {
             if j != i {
-                let path = self.piece_path(j, block_id, index);
-                let _ = fs::remove_file(&path);
-                let _ = fs::remove_dir(path.parent().unwrap()); // only if now empty
+                self.leftovers.push((j, block_id.to_string(), index));
+                self.clear_leftovers(j);
             }
             self.locs[j].used = self.locs[j].used.saturating_sub(len);
             self.grow(j, len);
         }
+    }
+
+    /// Removes the replaced copies in location `i`; what can't go yet is
+    /// tried again at the next [`refresh`](Self::refresh). Left behind, one
+    /// would be charged again and could be served instead of its replacement
+    /// after a restart.
+    fn clear_leftovers(&mut self, i: usize) {
+        let all = std::mem::take(&mut self.leftovers);
+        self.leftovers = all
+            .into_iter()
+            .filter(|(j, block, idx)| {
+                // Stored here again since: that copy is the current one.
+                if *j != i || self.index.get(&(block.clone(), *idx)).is_some_and(|(at, _)| at == j) {
+                    return *j != i;
+                }
+                let path = self.piece_path(i, block, *idx);
+                let gone = match fs::remove_file(&path) {
+                    Ok(()) => true,
+                    // Missing with its whole drive isn't gone.
+                    Err(e) => e.kind() == io::ErrorKind::NotFound && self.locs[i].dir.is_dir(),
+                };
+                let _ = fs::remove_dir(path.parent().unwrap()); // only if now empty
+                !gone
+            })
+            .collect();
     }
 
     /// Deletes a held piece and gives its space back to the reservation.
@@ -291,6 +318,9 @@ impl Locations {
         let mut events = Vec::new();
         for (i, cfg) in cfgs.iter().enumerate().take(self.locs.len()) {
             let present = cfg.path.is_dir();
+            if present {
+                self.clear_leftovers(i); // before a returning drive is scanned
+            }
             if self.locs[i].online && !present {
                 self.locs[i].online = false;
                 self.locs[i].offline_since = Some(unix_now());
@@ -654,6 +684,78 @@ mod tests {
         l.delete("ii", 4).unwrap();
         assert_eq!(l.used(), 0);
         assert_eq!(Locations::open(&cfgs).used(), 0, "no copy left behind");
+    }
+
+    /// A piece stored again while the drive with its old copy is away: the
+    /// old copy goes when the drive is back.
+    #[test]
+    fn a_returning_drive_does_not_bring_back_a_replaced_piece() {
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (held, parked) = (b.path().join("drive"), b.path().join("parked"));
+        fs::create_dir(&held).unwrap();
+        let cfgs = [cfg(a.path(), 5_000_000), cfg(&held, 6_000_000)];
+        for noticed in [true, false] {
+            let mut l = Locations::open(&cfgs);
+            assert_eq!(put(&mut l, "rr", 1, 1_000_000), 1);
+            fs::rename(&held, &parked).unwrap(); // "unplug"
+            if noticed {
+                l.refresh(&cfgs);
+            } else {
+                l.locs[1].quota = 0; // full, so the new copy goes elsewhere
+            }
+            assert_eq!(put(&mut l, "rr", 1, 1_000_000), 0);
+            fs::rename(&parked, &held).unwrap(); // "plug back in"
+            l.refresh(&cfgs);
+            assert!(!l.piece_path(1, "rr", 1).exists(), "noticed {noticed}: the old copy is removed");
+            assert_eq!(l.index.get(&("rr".to_string(), 1)), Some(&(0, 1_000_000)), "noticed {noticed}");
+            let mut l = Locations::open(&cfgs);
+            assert_eq!(l.used(), 1_000_000, "noticed {noticed}: charged once");
+            l.delete("rr", 1).unwrap();
+        }
+    }
+
+    /// A replaced copy waiting to be removed isn't, if the piece has since
+    /// been stored in that place again.
+    #[test]
+    fn a_leftover_that_is_current_again_is_kept() {
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let cfgs = [cfg(a.path(), 5_000_000), cfg(b.path(), 5_000_000)];
+        let mut l = Locations::open(&cfgs);
+        let i = put(&mut l, "cc", 1, 1_000_000);
+        l.leftovers.push((i, "cc".into(), 1));
+        l.refresh(&cfgs);
+        assert!(l.piece_path(i, "cc", 1).exists() && l.leftovers.is_empty());
+    }
+
+    /// Windows only: the old copy may be open while a new one lands in
+    /// another location (the agent serving it, or another program).
+    #[cfg(windows)]
+    #[test]
+    fn an_open_old_copy_does_not_come_back() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const READ_WRITE: u32 = 1 | 2; // FILE_SHARE_READ | FILE_SHARE_WRITE: no deleting
+        for share in [None, Some(READ_WRITE)] {
+            let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let cfgs = [cfg(a.path(), 5_000_000), cfg(b.path(), 5_000_000)];
+            let mut l = Locations::open(&cfgs);
+            let first = put(&mut l, "oo", 4, 1_000_000);
+            let old = l.piece_path(first, "oo", 4);
+            let mut o = OpenOptions::new();
+            o.read(true);
+            if let Some(s) = share {
+                o.share_mode(s);
+            }
+            let held = o.open(&old).unwrap();
+            let second = put(&mut l, "oo", 4, 1_000_000);
+            assert_ne!(first, second);
+            assert_eq!(old.exists(), share.is_some(), "share {share:?}: only a handle that forbids it stops the removal");
+            drop(held);
+            l.refresh(&cfgs);
+            assert!(!old.exists(), "share {share:?}: removed at the next check-in");
+            drop(l);
+            let l = Locations::open(&cfgs);
+            assert_eq!(l.used(), 1_000_000, "share {share:?}: one copy");
+        }
     }
 
     #[test]

@@ -1016,7 +1016,7 @@ async fn home_says_the_files_are_safe_and_the_screens_use_the_new_words() {
     for path in ["/", "/folders", "/restore", "/donating", "/speed", "/devices", "/stars", "/log"] {
         let page = r_body(&app, &cookie, path).await;
         // The words people read, in text and attributes; the addresses (/donating, /stars) stay.
-        let text = (page.split("<style>").next().unwrap_or("").to_string() + page.split("</style>").nth(1).unwrap_or("")).replace("/donating", "/space-address").replace("/stars", "/level-address").replace("/pieces", "/data-folder");
+        let text = (page.split("<style>").next().unwrap_or("").to_string() + page.split("</style>").nth(1).unwrap_or("")).replace("/donating", "/space-address").replace("/stars", "/level-address").replace("/pieces", "/data-folder").replace("\\pieces", "/data-folder");
         for old in ["Donating", "donating", "Donate", "donate ", "pieces", "piece ", "star badge", "Stars", " stars", "starbadge"] {
             assert!(!text.contains(old), "{path} still says {old:?}");
         }
