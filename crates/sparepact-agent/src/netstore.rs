@@ -62,7 +62,7 @@ use sparepact_core::{
 use sparepact_protocol::{
     BlockKind as WireKind, BlockList, BlockLocation, CommitBlockRequest, CommittedPiece, DeleteKept, DialInfo,
     HeaderPointer, MAX_PIN_IDS, PieceLocation, PieceTarget, PinRequest, PinResponse, Placement, PlacementRequest,
-    RepairCommitRequest, RepairJob, RepairPlacementRequest, SnapshotList, SnapshotRecord, SnapshotSwap,
+    RepairCommitRequest, RepairFailedRequest, RepairFailure, RepairJob, RepairPlacementRequest, SnapshotList, SnapshotRecord, SnapshotSwap,
 };
 use tokio::{runtime::Handle, sync::Semaphore, task::JoinHandle};
 use tracing::warn;
@@ -1410,6 +1410,58 @@ pub fn donor_fault(e: &anyhow::Error) -> Option<&DonorFault> {
     e.chain().find_map(|c| c.downcast_ref::<DonorFault>())
 }
 
+/// A block's fetch got fewer than 10 agreeing pieces: its message, and what
+/// the holders' answers say about the block (decision D18). Pieces this
+/// device holds itself count as not answered either way.
+#[derive(Debug)]
+pub struct FetchShort {
+    msg: String,
+    /// The biggest group of pieces whose footers agree.
+    pub agreeing: usize,
+    /// Pieces another holder sent (kept or refused).
+    pub answered: usize,
+    /// Pieces that never came: unreachable, failed for another reason,
+    /// cancelled or never asked for. They might have been good.
+    pub unanswered: usize,
+}
+
+impl std::fmt::Display for FetchShort {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.msg)
+    }
+}
+
+impl std::error::Error for FetchShort {}
+
+/// Why a repair job failed, for giving it back to the coordinator (`POST
+/// /v0/repairs/{id}/failed`, decision D18), or `None` when the coordinator
+/// itself refused a step (it already knows; its lease runs out as before).
+/// `me` is this device's ID, never named as a holder at fault.
+/// - `Block`: the block's own pieces can't make it whatever the holders that
+///   didn't answer would have sent (the agreeing pieces plus those are under
+///   10): footers with no majority of 10, or a stripe refused on every piece.
+/// - `Donors`: they could have, but too few holders served a good piece.
+/// - `Local`: nothing came from any holder (this device's connection), or the
+///   failure wasn't the fetch at all (disk, rebuild, uploading the pieces).
+pub fn repair_failure(e: &anyhow::Error, me: &str) -> Option<RepairFailedRequest> {
+    if e.chain().any(|c| c.is::<crate::coord::Refused>() || c.is::<crate::coord::Unverified>()) || over_cap(e) {
+        return None;
+    }
+    let mut devices: Vec<String> = Vec::new();
+    for (d, _, _) in donor_fault(e).map(|f| f.pieces.as_slice()).unwrap_or_default() {
+        if d != me && !devices.contains(d) {
+            devices.push(d.clone());
+        }
+    }
+    let cause = match e.downcast_ref::<FetchShort>() {
+        Some(s) if s.answered == 0 => RepairFailure::Local,
+        Some(s) if s.agreeing + s.unanswered < DATA_SHARDS => RepairFailure::Block,
+        Some(_) => RepairFailure::Donors,
+        None => RepairFailure::Local,
+    };
+    Some(RepairFailedRequest { cause, devices })
+}
+
 /// Why a block's fetch got fewer than 10 agreeing pieces, from what `race`
 /// returned: the failures counted by reason, with a [`DonorFault`] in the
 /// chain when holders sent bad pieces.
@@ -1430,8 +1482,20 @@ fn fetch_failed<T>(block_id: &str, choices: &[Choice], raced: &Raced<T>) -> anyh
         raced.ok.len(),
         reasons.join("; ")
     );
+    // This device's own pieces say nothing about the holders or the
+    // network: a refused one counts as not answered, and the ones kept
+    // (copied here, so taken to be among them) don't count as answers.
+    let theirs = |i: &usize| !choices[*i].local;
+    let refused = raced.bad.iter().filter(|(i, _, _)| theirs(i)).count();
+    let own = choices.iter().filter(|c| c.local).count();
+    let short = FetchShort {
+        msg,
+        agreeing: raced.ok.len(),
+        answered: raced.ok.len().saturating_sub(own) + refused,
+        unanswered: choices.len() - raced.ok.len() - refused,
+    };
     if raced.bad.is_empty() {
-        return anyhow!(msg);
+        return anyhow::Error::new(short);
     }
     let pieces = raced
         .bad
@@ -1441,7 +1505,7 @@ fn fetch_failed<T>(block_id: &str, choices: &[Choice], raced: &Raced<T>) -> anyh
             (choices[*i].device.clone(), choices[*i].index, why)
         })
         .collect();
-    anyhow::Error::new(DonorFault { pieces }).context(msg)
+    anyhow::Error::new(DonorFault { pieces }).context(short)
 }
 
 /// Lab knob `SPAREPACT_LAB_FETCH=whole`: restores fetch whole pieces, as
@@ -2505,5 +2569,134 @@ mod tests {
         let c = block(&devs.iter().map(String::as_str).collect::<Vec<_>>(), &[]);
         let e = fetch_failed(&hex::encode(info.block_id), &c, &r);
         assert_eq!(donor_fault(&e).map(|f| f.pieces.len()), Some(r.bad.len()));
+    }
+
+    /// Decision D18: why a repair failed, for giving the job back. A failure
+    /// wrapped as `repair()` wraps it.
+    fn why(e: anyhow::Error, me: &str) -> Option<RepairFailedRequest> {
+        repair_failure(&e.context("repairing block abababab"), me)
+    }
+
+    fn named(r: &RepairFailedRequest) -> Vec<&str> {
+        r.devices.iter().map(String::as_str).collect()
+    }
+
+    /// Holders unreachable or one outvoted, while the rest could have made
+    /// the block: the holders' doing (`Donors`), naming only the one whose
+    /// piece was refused. Nothing from any holder: this device's (`Local`).
+    #[tokio::test(start_paused = true)]
+    async fn a_repair_failed_by_its_holders_is_given_back_as_theirs() {
+        let devs = sixteen();
+        let c = block(&devs.iter().map(String::as_str).collect::<Vec<_>>(), &[]);
+        let id = "ab".repeat(16);
+        // Stage 1's case: exactly 10 reachable, one of them disagreeing.
+        let mut keys = [0u8; 16];
+        keys[3] = 1;
+        let mut fail = [false; 16];
+        for f in &mut fail[10..] {
+            *f = true;
+        }
+        let (r, _, _) = run_race_keyed([Some(1); 16], fail, keys).await;
+        let got = why(fetch_failed(&id, &c, &r), "dev15").expect("given back");
+        assert_eq!((got.cause, named(&got)), (RepairFailure::Donors, vec!["dev03"]));
+        // 7 unreachable, the 9 that answered agree: theirs, nobody named.
+        let mut fail7 = [false; 16];
+        for f in &mut fail7[9..] {
+            *f = true;
+        }
+        let (r, _, _) = run_race_keyed([Some(1); 16], fail7, [0; 16]).await;
+        let got = why(fetch_failed(&id, &c, &r), "dev15").unwrap();
+        assert_eq!((got.cause, got.devices.len()), (RepairFailure::Donors, 0));
+        // Nobody answered at all: this device's connection.
+        let (r, _, _) = run_race_keyed([Some(1); 16], [true; 16], [0; 16]).await;
+        assert_eq!(why(fetch_failed(&id, &c, &r), "dev15").unwrap().cause, RepairFailure::Local);
+    }
+
+    /// Footers split 5/5/6 with every holder answering: no 10 can ever
+    /// agree, so the block's own pieces are at fault (`Block`), naming the
+    /// outvoted holders.
+    #[tokio::test(start_paused = true)]
+    async fn a_block_whose_pieces_never_agree_is_given_back_as_the_blocks() {
+        let devs = sixteen();
+        let c = block(&devs.iter().map(String::as_str).collect::<Vec<_>>(), &[]);
+        let mut keys = [2u8; 16];
+        keys[..5].fill(0);
+        keys[5..10].fill(1);
+        let (r, _, _) = run_race_keyed([Some(1); 16], [false; 16], keys).await;
+        // (It stops once 10 can't agree, cancelling the rest.)
+        assert!(r.ok.len() < 10 && !r.bad.is_empty(), "{:?}", r.bad);
+        let got = why(fetch_failed(&"ab".repeat(16), &c, &r), "dev15").unwrap();
+        assert_eq!(got.cause, RepairFailure::Block);
+        let mut n = named(&got);
+        n.sort();
+        let mut bad: Vec<String> = r.bad.iter().map(|(i, _, _)| format!("dev{i:02}")).collect();
+        bad.sort();
+        assert_eq!(n, bad);
+    }
+
+    /// R5-F4: a stripe refused on every piece that came is the block's own
+    /// doing, even with some holders never asked.
+    #[tokio::test(start_paused = true)]
+    async fn a_block_refused_on_every_piece_is_given_back_as_the_blocks() {
+        let (info, pieces, _) = encoded(999, &EncodeOptions::default());
+        let sent: Vec<Vec<u8>> = pieces.iter().map(|p| reforged(p, |f| f.stripe_len = 2)).collect();
+        let dir = tempfile::tempdir().unwrap();
+        let (r, _) = race_real(&info, &sent, [Some(1); 16], dir.path()).await;
+        assert!(r.ok.is_empty() && !r.bad.is_empty());
+        let devs = sixteen();
+        let c = block(&devs.iter().map(String::as_str).collect::<Vec<_>>(), &[]);
+        let got = why(fetch_failed(&hex::encode(info.block_id), &c, &r), "dev99").unwrap();
+        assert_eq!(got.cause, RepairFailure::Block);
+        assert_eq!(got.devices.len(), r.bad.len());
+    }
+
+    /// This device's own pieces never name it, and a piece of its own that
+    /// fails a check isn't counted against the block.
+    #[tokio::test(start_paused = true)]
+    async fn this_device_never_names_itself_as_a_holder_at_fault() {
+        let devs = sixteen();
+        let mut c = block(&devs.iter().map(String::as_str).collect::<Vec<_>>(), &[]);
+        c[3].local = true;
+        let mut keys = [0u8; 16];
+        keys[3] = 1;
+        let mut fail = [false; 16];
+        for f in &mut fail[10..] {
+            *f = true;
+        }
+        let (r, _, _) = run_race_keyed([Some(1); 16], fail, keys).await;
+        let e = fetch_failed(&"ab".repeat(16), &c, &r);
+        assert_eq!(donor_fault(&e).map(|f| f.pieces.len()), Some(1), "the fetch itself still names it");
+        let got = why(e, "dev03").unwrap();
+        assert_eq!((got.cause, got.devices.len()), (RepairFailure::Donors, 0));
+        // Its own piece refused among a split that would otherwise be the
+        // block's: still counted as possibly good, so not the block's.
+        let mut keys = [0u8; 16];
+        keys[3] = 1;
+        keys[10..].fill(1);
+        let (r, _, _) = run_race_keyed([Some(1); 16], [false; 16], keys).await;
+        assert_eq!(r.ok.len(), 9);
+        let mut c = block(&devs.iter().map(String::as_str).collect::<Vec<_>>(), &[]);
+        let got = why(fetch_failed(&"ab".repeat(16), &c, &r), "dev15").unwrap();
+        assert_eq!(got.cause, RepairFailure::Block, "control: anyone else's refused piece is");
+        c[3].local = true;
+        let got = why(fetch_failed(&"ab".repeat(16), &c, &r), "dev03").unwrap();
+        assert_eq!(got.cause, RepairFailure::Donors);
+        assert!(!got.devices.contains(&"dev03".to_string()), "{:?}", got.devices);
+    }
+
+    /// Failures that aren't the fetch are this device's; a step the
+    /// coordinator refused isn't given back at all (it knows already).
+    #[test]
+    fn other_failures_are_local_and_refusals_are_not_given_back() {
+        assert_eq!(why(anyhow!("No space left on device"), "me").unwrap().cause, RepairFailure::Local);
+        let refused = crate::coord::Refused {
+            method: "POST".into(),
+            path: "/v0/blocks/ab/repair".into(),
+            status: 400,
+            msg: "piece 3: hash differs from the one recorded".into(),
+            body: Vec::new(),
+        };
+        assert!(why(anyhow::Error::new(refused), "me").is_none());
+        assert!(why(anyhow::Error::new(OverCap("over the cap".into())), "me").is_none());
     }
 }

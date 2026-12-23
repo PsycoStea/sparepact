@@ -22,7 +22,7 @@ use tokio::runtime::Handle;
 use tracing::{debug, info, warn};
 
 use crate::{
-    coord::Coordinator,
+    coord::{Coordinator, GaveBack},
     device_endpoint, dial_info,
     netstore::NetworkStore,
     pieces::{PIECE_ALPN, PieceStore},
@@ -258,7 +258,7 @@ pub async fn run(state: &State, opts: RunOptions) -> Result<()> {
                 }
                 if let Some(net) = &repairer {
                     for job in r.repairs {
-                        start_repair(net.clone(), repairing.clone(), job);
+                        start_repair(net.clone(), coord.clone(), repairing.clone(), job);
                     }
                 }
                 if !r.moves.is_empty() {
@@ -396,8 +396,9 @@ async fn reconcile(store: &Arc<PieceStore>, coord: &Coordinator) -> Result<()> {
     Ok(())
 }
 
-/// Runs a repair job in the background, once at a time per job.
-fn start_repair(net: Arc<NetworkStore>, repairing: Arc<Mutex<HashSet<String>>>, job: RepairJob) {
+/// Runs a repair job in the background, once at a time per job. A job that
+/// fails goes back to the coordinator at once, with why ([`give_back`]).
+fn start_repair(net: Arc<NetworkStore>, coord: Arc<Coordinator>, repairing: Arc<Mutex<HashSet<String>>>, job: RepairJob) {
     if !repairing.lock().unwrap().insert(job.id.clone()) {
         return;
     }
@@ -406,10 +407,31 @@ fn start_repair(net: Arc<NetworkStore>, repairing: Arc<Mutex<HashSet<String>>>, 
         info!(block = %&job.block_id[..8], missing = job.missing.len(), "repair started");
         match net.repair(&job).await {
             Ok(n) => info!(block = %&job.block_id[..8], pieces = n, secs = started.elapsed().as_secs(), "repair done"),
-            Err(e) => warn!("{e:#}"),
+            Err(e) => {
+                warn!("{e:#}");
+                give_back(&coord, &job, &e).await;
+            }
         }
         repairing.lock().unwrap().remove(&job.id);
     });
+}
+
+/// Gives a failed repair job back (security audit run 5, R5-F4, and run 2,
+/// R2-F1; decision D18): the block's own pieces, its holders, or this
+/// device, so another device can take it now and an honest peer isn't
+/// counted as failing for a block it couldn't rebuild. Once, never retried:
+/// if the coordinator doesn't take it (a deploy-7 coordinator answers 404),
+/// or refused a step itself, the lease runs out as before.
+async fn give_back(coord: &Coordinator, job: &RepairJob, e: &anyhow::Error) {
+    let block = &job.block_id[..8.min(job.block_id.len())];
+    let Some(req) = crate::netstore::repair_failure(e, &coord.device_id()) else {
+        return;
+    };
+    match coord.give_back_repair(&job.id, &req).await {
+        GaveBack::Taken => info!(block, cause = ?req.cause, holders = req.devices.len(), "repair job given back"),
+        GaveBack::NotHere => info!(block, "repair job not given back (the coordinator doesn't take it): its lease runs out"),
+        GaveBack::Failed(err) => warn!(block, "repair job not given back ({err:#}): its lease runs out"),
+    }
 }
 
 fn now_secs() -> i64 {

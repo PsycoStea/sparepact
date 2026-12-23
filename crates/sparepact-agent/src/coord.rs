@@ -15,7 +15,7 @@ use std::{
 use anyhow::{Context, Result};
 use serde::{Serialize, de::DeserializeOwned};
 use sparepact_protocol::{
-    ErrorBody,
+    ErrorBody, RepairFailedRequest,
     auth::{DeviceKey, HDR_NONCE, HDR_RESPONSE_SIGNATURE, HDR_VERSION, verify_response},
 };
 
@@ -188,6 +188,30 @@ impl Coordinator {
     pub async fn get<R: DeserializeOwned>(&self, path: &str) -> Result<R> {
         self.send::<(), R>("GET", path, None).await
     }
+
+    /// `POST /v0/repairs/{job_id}/failed` (coordinators from deploy 8;
+    /// decision D18): gives a repair job back before its lease runs out, and
+    /// says why, so another device can take it at once. Tried once: if it
+    /// isn't taken, the lease runs out as it always did.
+    pub async fn give_back_repair(&self, job_id: &str, req: &RepairFailedRequest) -> GaveBack {
+        match self.send_empty("POST", &format!("/v0/repairs/{job_id}/failed"), Some(req)).await {
+            Ok(()) => GaveBack::Taken,
+            Err(e) if refused(&e, 404).is_some() => GaveBack::NotHere,
+            Err(e) => GaveBack::Failed(e),
+        }
+    }
+}
+
+/// What came of giving a repair job back ([`Coordinator::give_back_repair`]).
+#[derive(Debug)]
+pub enum GaveBack {
+    /// The coordinator closed the job.
+    Taken,
+    /// 404: a coordinator from before the route (deploy 7), or the job isn't
+    /// this device's any more.
+    NotHere,
+    /// Anything else (unreachable, refused, unverified).
+    Failed(anyhow::Error),
 }
 
 /// The coordinator answered with an error. Callers can tell a refusal
@@ -331,6 +355,35 @@ mod tests {
 
     fn unverified(e: &anyhow::Error) -> bool {
         e.chain().any(|c| c.is::<Unverified>())
+    }
+
+    /// Giving a repair job back (decision D18): taken on a 2xx; a deploy-7
+    /// coordinator's signed 404 (it signs unknown routes too) is "not here",
+    /// and anything else a failure; the caller then lets the lease run out.
+    #[tokio::test]
+    async fn a_repair_job_given_back_is_taken_or_left_to_its_lease() {
+        use sparepact_protocol::{RepairFailedRequest, RepairFailure};
+        let fake = Arc::new(Fake {
+            coord: DeviceKey::generate(),
+            mode: Mutex::new(Sign::Good),
+            status: Mutex::new(204),
+            body: Mutex::new(Vec::new()),
+            last: Mutex::new(None),
+        });
+        let base = serve(fake.clone()).await;
+        let c = Coordinator::new(&base, DeviceKey::generate()).with_pinned(Some(fake.coord.device_id()));
+        let req = RepairFailedRequest { cause: RepairFailure::Block, devices: vec!["ab".repeat(32)] };
+        let job = "cd".repeat(16);
+        set(&fake, Sign::Good, 204, "");
+        assert!(matches!(c.give_back_repair(&job, &req).await, GaveBack::Taken));
+        set(&fake, Sign::Good, 404, r#"{"error":"not found"}"#);
+        assert!(matches!(c.give_back_repair(&job, &req).await, GaveBack::NotHere));
+        set(&fake, Sign::Missing, 404, "");
+        assert!(matches!(c.give_back_repair(&job, &req).await, GaveBack::Failed(e) if unverified(&e)), "an unsigned 404 isn't one");
+        for status in [409, 500] {
+            set(&fake, Sign::Good, status, r#"{"error":"no"}"#);
+            assert!(matches!(c.give_back_repair(&job, &req).await, GaveBack::Failed(e) if refused(&e, status).is_some()), "{status}");
+        }
     }
 
     #[tokio::test]
