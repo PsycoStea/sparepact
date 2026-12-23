@@ -373,9 +373,13 @@ async fn reconcile(store: &Arc<PieceStore>, coord: &Coordinator) -> Result<()> {
         let r: ReconcileResponse = coord.send("POST", "/v0/reconcile", Some(page)).await?;
         missing += r.missing;
         kept += r.kept;
+        let listed: std::collections::HashMap<(&str, u8), i64> =
+            page.held.iter().map(|h| ((h.block_id.as_str(), h.index), h.stored_at)).collect();
         for p in r.delete {
-            match store.delete(&p.block_id, p.index) {
-                Ok(()) => deleted += 1,
+            let stored_at = listed.get(&(p.block_id.as_str(), p.index)).copied().unwrap_or(i64::MAX);
+            match store.delete_listed(&p.block_id, p.index, stored_at) {
+                Ok(true) => deleted += 1,
+                Ok(false) => info!("piece {}/{} was stored again since it was listed: kept", &p.block_id[..8], p.index),
                 Err(e) => warn!("deleting piece {}/{}: {e:#}", &p.block_id[..8], p.index),
             }
         }

@@ -60,7 +60,8 @@ use sparepact_core::{
     suite::{DATA_SHARDS, DEFAULT_BLOCK_LEN, DEFAULT_STRIPE_LEN, SEGMENT_LEN, TAG_LEN, TOTAL_SHARDS},
 };
 use sparepact_protocol::{
-    BlockKind as WireKind, BlockList, BlockLocation, CommitBlockRequest, CommittedPiece, DeleteKept, DialInfo,
+    BlockKind as WireKind, BlockList, BlockLocation, CommitBlockRequest, CommitBlockResponse, CommittedPiece,
+    DeleteKept, DialInfo,
     HeaderPointer, MAX_PIN_IDS, PieceLocation, PieceTarget, PinRequest, PinResponse, Placement, PlacementRequest,
     RepairCommitRequest, RepairFailedRequest, RepairFailure, RepairJob, RepairPlacementRequest, SnapshotList, SnapshotRecord, SnapshotSwap,
 };
@@ -782,24 +783,33 @@ impl Inner {
             .store_replacing(&mut request, placement.targets, &hashes, dir)
             .await
             .with_context(|| format!("uploading block {}", &block_id[..8]))?;
-        let (path, commit) = (format!("/v0/blocks/{block_id}"), CommitBlockRequest { kind, piece_len: info.piece_len, pieces });
-        if let Err(e) = self.coord.send_empty("POST", &path, Some(&commit)).await {
-            // A server error (e.g. a database deadlock between two commits)
-            // rolls the commit back, and a lost reply may hide one that went
-            // through: try once more; "already committed" means it did.
-            let refused = e.downcast_ref::<crate::coord::Refused>().map(|r| r.status);
-            if refused.is_some_and(|s| s < 500) {
-                return Err(e);
+        let path = format!("/v0/blocks/{block_id}");
+        let footer_digest = Some(info.footer_digest.to_hex().to_string());
+        let commit = CommitBlockRequest { kind, piece_len: info.piece_len, pieces, footer_digest };
+        // The reply has the coordinator's word that this account committed the
+        // block, for the journal (roadmap P11.3). Older coordinators send none.
+        let sent: Result<Option<CommitBlockResponse>> = self.coord.send_maybe("POST", &path, Some(&commit)).await;
+        let reply = match sent {
+            Ok(r) => r,
+            Err(e) => {
+                // A server error (e.g. a database deadlock between two commits)
+                // rolls the commit back, and a lost reply may hide one that went
+                // through: try once more; "already committed" means it did
+                // (what the lost reply said is gone).
+                let refused = e.downcast_ref::<crate::coord::Refused>().map(|r| r.status);
+                if refused.is_some_and(|s| s < 500) {
+                    return Err(e);
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                match self.coord.send_maybe("POST", &path, Some(&commit)).await {
+                    Ok(r) => r,
+                    Err(e2) if e2.downcast_ref::<crate::coord::Refused>().is_some_and(|r| r.status == 409) => None,
+                    Err(e2) => return Err(e2),
+                }
             }
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-            if let Err(e2) = self.coord.send_empty("POST", &path, Some(&commit)).await
-                && e2.downcast_ref::<crate::coord::Refused>().is_none_or(|r| r.status != 409)
-            {
-                return Err(e2);
-            }
-        }
+        };
         if let Some(j) = &self.journal {
-            j.record(&Entry::Block { block_id: block_id.clone(), commit });
+            j.record(&Entry::Block { block_id: block_id.clone(), commit, ownership: reply.and_then(|r| r.ownership) });
         }
         let mut s = self.stats.lock().unwrap();
         s.blocks_stored += 1;
@@ -938,7 +948,13 @@ impl Inner {
             }
         };
         self.stats.lock().unwrap().speeds.add(&transfer);
-        Ok(CommittedPiece { index: t.index, device_id: t.device_id.clone(), piece_hash: header.piece_hash, receipt })
+        Ok(CommittedPiece {
+            index: t.index,
+            device_id: t.device_id.clone(),
+            piece_hash: header.piece_hash,
+            receipt,
+            nonce: header.ticket.and_then(|t| t.nonce),
+        })
     }
 
     /// Owner repair (docs/research/repair.md §4): fetches any 10 of the
@@ -1030,12 +1046,12 @@ impl Inner {
     }
 
     /// One piece: dial its holder (unless it didn't answer earlier for this
-    /// block), fetch it (or copy it, if held here), check it. `piece_len`
-    /// is the coordinator's record. Returns its length and footer.
+    /// block), fetch it (or copy it, if held here), check it against
+    /// `loc`, the coordinator's record. Returns its length and footer.
     async fn fetch_one(
         &self,
         block_id: &str,
-        (p, piece_len): (&PieceLocation, u64),
+        (p, loc): (&PieceLocation, &BlockLocation),
         dest: &Path,
         me: Option<&str>,
         gone: &Mutex<BTreeSet<String>>,
@@ -1047,7 +1063,7 @@ impl Inner {
                 .connection_noting(&p.device_id, &p.dial, Some((gone, "for this block")))
                 .await
                 .map_err(|e| anyhow!("piece {}: {e:#}", p.index))?;
-            let t = fetch_piece(&conn, block_id, p.index, piece_len, p.fetch_ticket.as_ref(), dest, self.lane).await?;
+            let t = fetch_piece(&conn, block_id, p.index, loc.piece_len, p.fetch_ticket.as_ref(), dest, self.lane).await?;
             (t.bytes, Some(t))
         };
         let check = dest.to_path_buf();
@@ -1055,6 +1071,7 @@ impl Inner {
             .await?
             .map_err(|e| BadPiece { index: p.index, why: e.to_string() })?;
         check_footer(&footer, block_id, p, NETWORK_STRIPE_LEN)?;
+        check_digest(&footer, loc)?;
         if let Some(t) = transfer {
             self.stats.lock().unwrap().speeds.add(&t);
             self.holders.lock().unwrap().entry(p.device_id.clone()).or_default().add(&t, Instant::now());
@@ -1098,11 +1115,11 @@ impl Inner {
         // pieces fail at once instead of dialing again.
         let gone = Mutex::new(BTreeSet::new());
         let fetch = |i: usize| {
-            let p = &loc.pieces[i];
+            let (loc, p) = (&loc, &loc.pieces[i]);
             let dest = dir.join(format!("p{:02}.piece", p.index));
             let gone = &gone;
             async move {
-                let r = self.fetch_one(block_id, (p, loc.piece_len), &dest, me, gone).await;
+                let r = self.fetch_one(block_id, (p, loc), &dest, me, gone).await;
                 (i, r.map(|(len, f)| (dest, len, f)))
             }
         };
@@ -1136,8 +1153,7 @@ impl Inner {
     async fn fetch_range_one(
         &self,
         block_id: &str,
-        p: &PieceLocation,
-        piece_len: u64,
+        (p, loc): (&PieceLocation, &BlockLocation),
         (start, end): (u64, u64),
         dest: &Path,
         me: Option<&str>,
@@ -1159,10 +1175,11 @@ impl Inner {
             (footer, Some(t))
         };
         let footer = Footer::from_bytes(&footer).map_err(|e| BadPiece { index: p.index, why: e.to_string() })?;
-        if footer.payload_len + FOOTER_LEN as u64 != piece_len {
+        if footer.payload_len + FOOTER_LEN as u64 != loc.piece_len {
             return Err(BadPiece { index: p.index, why: "doesn't match the recorded fingerprint".into() }.into());
         }
         check_footer(&footer, block_id, p, NETWORK_STRIPE_LEN)?;
+        check_digest(&footer, loc)?;
         if let Some(t) = transfer {
             self.stats.lock().unwrap().speeds.add(&t);
             self.holders.lock().unwrap().entry(p.device_id.clone()).or_default().add(&t, Instant::now());
@@ -1192,7 +1209,7 @@ impl Inner {
                 let gone = &gone;
                 async move {
                     let p = loc.pieces.iter().find(|p| p.index == index).ok_or_else(|| anyhow!("piece {index}: no holder now"))?;
-                    let (f, n) = self.fetch_range_one(block_id, p, loc.piece_len, range, &part(index), me, gone).await?;
+                    let (f, n) = self.fetch_range_one(block_id, (p, loc), range, &part(index), me, gone).await?;
                     if agreed.is_some_and(|a| f.shared() != *a) {
                         self.note_trouble(&p.device_id);
                         let why = "its footer changed since the first round".to_string();
@@ -1211,7 +1228,7 @@ impl Inner {
             let p = &loc.pieces[i];
             let gone = &gone;
             async move {
-                let r = self.fetch_range_one(block_id, p, loc.piece_len, range, &part(p.index), me, gone).await;
+                let r = self.fetch_range_one(block_id, (p, loc), range, &part(p.index), me, gone).await;
                 (i, r)
             }
         };
@@ -1377,6 +1394,20 @@ fn check_footer(footer: &Footer, block_id: &str, p: &PieceLocation, stripe_len: 
         return bad(why);
     }
     Ok(())
+}
+
+/// Checks a fetched piece's footer against the digest the block's owner
+/// committed (roadmap P11.2). Nothing else covers the fields all 16 pieces
+/// share, so without it changed footers win when most of the pieces that
+/// arrive carry them. Blocks from older agents have no digest: they are
+/// rebuilt from the pieces that agree.
+fn check_digest(footer: &Footer, loc: &BlockLocation) -> Result<()> {
+    match &loc.footer_digest {
+        Some(d) if footer.shared().digest().to_hex().as_str() != d => {
+            Err(BadPiece { index: footer.index, why: "its footer isn't the one the block's owner wrote".into() }.into())
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Pieces refused for what their holders sent, when a block couldn't be
@@ -2468,6 +2499,18 @@ mod tests {
         secs: [Option<u64>; 16],
         dir: &Path,
     ) -> (Raced<(PathBuf, u64, Footer)>, Vec<String>) {
+        race_against(info, pieces, secs, dir, None).await
+    }
+
+    /// The same with the footer digest the block's owner committed.
+    async fn race_against(
+        info: &BlockInfo,
+        pieces: &[Vec<u8>],
+        secs: [Option<u64>; 16],
+        dir: &Path,
+        footer_digest: Option<String>,
+    ) -> (Raced<(PathBuf, u64, Footer)>, Vec<String>) {
+        let loc = &recorded(info, footer_digest);
         let devs = sixteen();
         let c = block(&devs.iter().map(String::as_str).collect::<Vec<_>>(), &[]);
         let order = fetch_order(&c);
@@ -2486,6 +2529,7 @@ mod tests {
                 let f = verify_piece(&mut File::open(&dest)?)
                     .map_err(|e| BadPiece { index: i as u8, why: e.to_string() })?;
                 check_footer(&f, block_id, &located(info, i as u8, &c_ref[i].device), NETWORK_STRIPE_LEN)?;
+                check_digest(&f, loc)?;
                 Ok((dest, pieces[i].len() as u64, f))
             })();
             (i, r)
@@ -2541,6 +2585,59 @@ mod tests {
         let e = fetch_failed(&hex::encode(info.block_id), &c, &r);
         let named = donor_fault(&e).map(|f| f.pieces.iter().map(|(d, i, _)| (d.clone(), *i)).collect::<Vec<_>>());
         assert_eq!(named, Some(vec![("dev03".into(), 3)]));
+    }
+
+    /// The coordinator's record of `info`.
+    fn recorded(info: &BlockInfo, footer_digest: Option<String>) -> BlockLocation {
+        BlockLocation {
+            block_id: hex::encode(info.block_id),
+            kind: sparepact_protocol::BlockKind::Data,
+            piece_len: info.piece_len,
+            created_at: 0,
+            range: None,
+            pieces: (0..16).map(|i| located(info, i, &format!("dev{i:02}"))).collect(),
+            footer_digest,
+        }
+    }
+
+    /// Roadmap P11.2: 6 of the 16 holders send a changed footer, the same
+    /// change in each, and theirs arrive first: 6 of the first 10. Agreement
+    /// alone sides with them. With the digest the owner committed every
+    /// changed one is refused on arrival, and the other 10 make the block.
+    #[tokio::test(start_paused = true)]
+    async fn changed_footers_are_refused_even_as_the_majority_of_the_first_ten() {
+        let (info, pieces, plain) = encoded(300_000, &EncodeOptions::default());
+        let key = MasterKey::from_bytes([7u8; 32]);
+        let mut sent = pieces.clone();
+        let mut secs = [Some(5); 16];
+        for i in 0..6 {
+            sent[i] = reforged(&pieces[i], |f| f.nonce_prefix[0] ^= 0xff);
+            secs[i] = Some(1);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (r, troubled) =
+            race_against(&info, &sent, secs, dir.path(), Some(info.footer_digest.to_hex().to_string())).await;
+        let mut got: Vec<u8> = r.ok.iter().map(|(_, _, f)| f.index).collect();
+        got.sort_unstable();
+        assert_eq!(got, (6..16).collect::<Vec<u8>>());
+        assert_eq!(troubled.len(), 6, "{troubled:?}");
+        assert!(r.bad.iter().all(|(_, why, failed)| *failed && why.contains("block's owner wrote")), "{:?}", r.bad);
+        let open = || {
+            let files = r.ok.iter().map(|(p, _, _)| File::open(p).map(BufReader::new));
+            files.collect::<std::io::Result<Vec<_>>>().unwrap()
+        };
+        let mut out = Vec::new();
+        decode_block(&key, open(), &mut out).unwrap();
+        assert_eq!(out, plain);
+        // A repair rebuilds the refused pieces as their owner made them.
+        let (_, rebuilt) = regenerate_pieces(open(), (0..6u8).map(|i| (i, Vec::new())).collect()).unwrap();
+        for (i, p) in &rebuilt {
+            assert!(*p == pieces[*i as usize], "piece {i}");
+        }
+        // A block from an older agent has no digest: nothing to check with.
+        let f = verify_piece(&mut std::io::Cursor::new(&sent[0])).unwrap();
+        assert!(check_digest(&f, &recorded(&info, None)).is_ok());
+        assert!(check_digest(&f, &recorded(&info, Some(info.footer_digest.to_hex().to_string()))).is_err());
     }
 
     /// R5-F4 at the fetch: a block whose owner wrote a 4 GiB stripe into

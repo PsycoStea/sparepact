@@ -90,7 +90,7 @@ impl DeviceKey {
         expires: i64,
     ) -> crate::Ticket {
         let msg = store_ticket_message(block_id, index, device_id, piece_hash, piece_len, expires);
-        crate::Ticket { expires, signature: hex::encode(self.0.sign(&msg).to_bytes()) }
+        crate::Ticket { expires, signature: hex::encode(self.0.sign(&msg).to_bytes()), nonce: None, nonce_signature: None }
     }
 
     /// The coordinator's ticket allowing the iroh endpoint `fetcher` to fetch
@@ -104,7 +104,7 @@ impl DeviceKey {
         expires: i64,
     ) -> crate::Ticket {
         let msg = fetch_ticket_message(block_id, index, holder, fetcher, expires);
-        crate::Ticket { expires, signature: hex::encode(self.0.sign(&msg).to_bytes()) }
+        crate::Ticket { expires, signature: hex::encode(self.0.sign(&msg).to_bytes()), nonce: None, nonce_signature: None }
     }
 
     /// The coordinator's ticket allowing `fetcher` to fetch payload bytes
@@ -122,7 +122,48 @@ impl DeviceKey {
         expires: i64,
     ) -> crate::Ticket {
         let msg = fetch_range_ticket_message(block_id, index, holder, fetcher, start, end, expires);
-        crate::Ticket { expires, signature: hex::encode(self.0.sign(&msg).to_bytes()) }
+        crate::Ticket { expires, signature: hex::encode(self.0.sign(&msg).to_bytes()), nonce: None, nonce_signature: None }
+    }
+
+    /// A store ticket bound to one placement or move job (roadmap P11.1):
+    /// the plain ticket older donors check, plus `nonce` and a signature
+    /// that covers it.
+    #[allow(clippy::too_many_arguments)] // one per field the ticket covers
+    pub fn sign_bound_store_ticket(
+        &self,
+        block_id: &str,
+        index: u8,
+        device_id: &str,
+        piece_hash: &str,
+        piece_len: u64,
+        expires: i64,
+        nonce: &str,
+    ) -> crate::Ticket {
+        let msg = bound_store_ticket_message(block_id, index, device_id, piece_hash, piece_len, expires, nonce);
+        crate::Ticket {
+            nonce: Some(nonce.to_string()),
+            nonce_signature: Some(hex::encode(self.0.sign(&msg).to_bytes())),
+            ..self.sign_store_ticket(block_id, index, device_id, piece_hash, piece_len, expires)
+        }
+    }
+
+    /// A donor's receipt for a piece stored under a bound ticket: good for
+    /// that placement or move job only.
+    pub fn sign_bound_receipt(&self, block_id: &str, index: u8, piece_hash: &str, piece_len: u64, nonce: &str) -> String {
+        hex::encode(self.0.sign(&bound_receipt_message(block_id, index, piece_hash, piece_len, nonce)).to_bytes())
+    }
+
+    /// The coordinator's word that `account_id` committed this block at
+    /// `committed_at` (roadmap P11.3).
+    pub fn sign_ownership(
+        &self,
+        account_id: &str,
+        block_id: &str,
+        commit: &crate::CommitBlockRequest,
+        committed_at: i64,
+    ) -> crate::Ownership {
+        let msg = ownership_message(account_id, block_id, commit, committed_at);
+        crate::Ownership { committed_at, signature: hex::encode(self.0.sign(&msg).to_bytes()) }
     }
 
     /// A donor's receipt for a piece it now holds.
@@ -222,6 +263,62 @@ pub fn receipt_message(block_id: &str, index: u8, piece_hash: &str, piece_len: u
     format!("sparepact-v0-receipt\n{block_id}\n{index}\n{piece_hash}\n{piece_len}").into_bytes()
 }
 
+/// A receipt for one placement or move job, named by `nonce`.
+pub fn bound_receipt_message(block_id: &str, index: u8, piece_hash: &str, piece_len: u64, nonce: &str) -> Vec<u8> {
+    format!("sparepact-v0-bound-receipt\n{block_id}\n{index}\n{piece_hash}\n{piece_len}\n{nonce}").into_bytes()
+}
+
+pub fn bound_store_ticket_message(
+    block_id: &str,
+    index: u8,
+    device_id: &str,
+    piece_hash: &str,
+    piece_len: u64,
+    expires: i64,
+    nonce: &str,
+) -> Vec<u8> {
+    format!(
+        "sparepact-v0-bound-store-ticket\n{block_id}\n{index}\n{device_id}\n{piece_hash}\n{piece_len}\n{expires}\n{nonce}"
+    )
+    .into_bytes()
+}
+
+/// What an ownership token covers: the account, and the whole commit except
+/// its receipts. The pieces go in index order, whatever order they came in.
+pub fn ownership_message(
+    account_id: &str,
+    block_id: &str,
+    commit: &crate::CommitBlockRequest,
+    committed_at: i64,
+) -> Vec<u8> {
+    let mut m = format!(
+        "sparepact-v0-ownership\n{account_id}\n{block_id}\n{committed_at}\n{}\n{}\n{}",
+        commit.kind.as_str(),
+        commit.piece_len,
+        commit.footer_digest.as_deref().unwrap_or("-")
+    );
+    let mut pieces: Vec<_> = commit.pieces.iter().collect();
+    pieces.sort_by_key(|p| p.index);
+    for p in pieces {
+        m.push_str(&format!("\n{} {} {}", p.index, p.device_id, p.piece_hash));
+    }
+    m.into_bytes()
+}
+
+/// Checks an ownership token against the coordinator's key.
+pub fn verify_ownership(
+    coordinator_key: &str,
+    account_id: &str,
+    block_id: &str,
+    commit: &crate::CommitBlockRequest,
+    o: &crate::Ownership,
+) -> Result<(), AuthError> {
+    let key = parse_device_id(coordinator_key)?;
+    let sig = parse_signature(&o.signature).ok_or(AuthError::BadSignature)?;
+    key.verify_strict(&ownership_message(account_id, block_id, commit, o.committed_at), &sig)
+        .map_err(|_| AuthError::BadSignature)
+}
+
 pub fn store_ticket_message(
     block_id: &str,
     index: u8,
@@ -252,7 +349,9 @@ pub fn fetch_range_ticket_message(
 }
 
 /// Checks a store ticket against the coordinator's key and what is actually
-/// being stored: this piece, on this device, before it expires.
+/// being stored: this piece, on this device, before it expires. A ticket with
+/// a nonce must also carry the signature that covers it, so a nonce can't be
+/// added or changed on the way.
 #[allow(clippy::too_many_arguments)] // one per field the ticket covers
 pub fn verify_store_ticket(
     coordinator_key: &str,
@@ -270,7 +369,13 @@ pub fn verify_store_ticket(
     let key = parse_device_id(coordinator_key)?;
     let sig = parse_signature(&ticket.signature).ok_or(AuthError::BadSignature)?;
     let msg = store_ticket_message(block_id, index, device_id, piece_hash, piece_len, ticket.expires);
-    key.verify_strict(&msg, &sig).map_err(|_| AuthError::BadSignature)
+    key.verify_strict(&msg, &sig).map_err(|_| AuthError::BadSignature)?;
+    if let Some(nonce) = &ticket.nonce {
+        let sig = ticket.nonce_signature.as_deref().and_then(parse_signature).ok_or(AuthError::BadSignature)?;
+        let msg = bound_store_ticket_message(block_id, index, device_id, piece_hash, piece_len, ticket.expires, nonce);
+        key.verify_strict(&msg, &sig).map_err(|_| AuthError::BadSignature)?;
+    }
+    Ok(())
 }
 
 /// Checks a fetch ticket: this piece, held here, for the endpoint that is
@@ -377,9 +482,86 @@ pub fn verify_receipt(
         .map_err(|_| AuthError::BadSignature)
 }
 
+/// Checks a receipt for one placement or move job (roadmap P11.1).
+pub fn verify_bound_receipt(
+    device_id: &str,
+    block_id: &str,
+    index: u8,
+    piece_hash: &str,
+    piece_len: u64,
+    nonce: &str,
+    receipt: &str,
+) -> Result<(), AuthError> {
+    let key = parse_device_id(device_id)?;
+    let sig = parse_signature(receipt).ok_or(AuthError::BadSignature)?;
+    key.verify_strict(&bound_receipt_message(block_id, index, piece_hash, piece_len, nonce), &sig)
+        .map_err(|_| AuthError::BadSignature)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bound_receipt_is_good_for_one_transfer() {
+        let (donor, coord) = (DeviceKey::generate(), DeviceKey::generate());
+        let (id, b, h) = (donor.device_id(), "ab".repeat(16), "cd".repeat(32));
+        let r = donor.sign_bound_receipt(&b, 3, &h, 4096, "n1");
+        assert!(verify_bound_receipt(&id, &b, 3, &h, 4096, "n1", &r).is_ok());
+        assert!(verify_bound_receipt(&id, &b, 3, &h, 4096, "n2", &r).is_err(), "another transfer's nonce");
+        assert!(verify_receipt(&id, &b, 3, &h, 4096, &r).is_err(), "not an old-form receipt");
+        let old = donor.sign_receipt(&b, 3, &h, 4096);
+        assert!(verify_bound_receipt(&id, &b, 3, &h, 4096, "n1", &old).is_err(), "nor the other way round");
+
+        let t = coord.sign_bound_store_ticket(&b, 3, &id, &h, 4096, 100, "n1");
+        let check = |t: &crate::Ticket| verify_store_ticket(&coord.device_id(), &b, 3, &id, &h, 4096, t, 50);
+        assert!(check(&t).is_ok());
+        assert!(check(&crate::Ticket { nonce: Some("n2".into()), ..t.clone() }).is_err(), "a changed nonce");
+        assert!(check(&crate::Ticket { nonce_signature: None, ..t.clone() }).is_err(), "an unsigned nonce");
+        // What an older owner passes on (it drops the new fields), and what
+        // an older donor checks: the plain ticket.
+        assert!(check(&crate::Ticket { nonce: None, nonce_signature: None, ..t }).is_ok());
+    }
+
+    #[test]
+    fn an_ownership_token_covers_the_account_and_the_whole_commit() {
+        let coord = DeviceKey::generate();
+        let (key, b) = (coord.device_id(), "ab".repeat(16));
+        let piece = |i: u8| crate::CommittedPiece {
+            index: i,
+            device_id: format!("d{i}"),
+            piece_hash: format!("h{i}"),
+            receipt: "r".into(),
+            nonce: None,
+        };
+        let c = crate::CommitBlockRequest {
+            kind: crate::BlockKind::Data,
+            piece_len: 4096,
+            pieces: (0..16).map(piece).collect(),
+            footer_digest: Some("ee".repeat(32)),
+        };
+        let o = coord.sign_ownership("acct", &b, &c, 1000);
+        let ok = |a: &str, b: &str, c: &crate::CommitBlockRequest, o: &crate::Ownership| {
+            verify_ownership(&key, a, b, c, o).is_ok()
+        };
+        assert!(ok("acct", &b, &c, &o));
+        let mut shuffled = c.clone();
+        shuffled.pieces.reverse();
+        assert!(ok("acct", &b, &shuffled, &o), "the pieces' order doesn't matter");
+        assert!(!ok("other", &b, &c, &o));
+        assert!(!ok("acct", &"cd".repeat(16), &c, &o));
+        assert!(!ok("acct", &b, &c, &crate::Ownership { committed_at: 999, ..o.clone() }));
+        let changed = |f: &dyn Fn(&mut crate::CommitBlockRequest)| {
+            let mut c = c.clone();
+            f(&mut c);
+            !ok("acct", &b, &c, &o)
+        };
+        assert!(changed(&|c| c.piece_len = 1));
+        assert!(changed(&|c| c.kind = crate::BlockKind::Tree));
+        assert!(changed(&|c| c.footer_digest = None));
+        assert!(changed(&|c| c.pieces[4].piece_hash = "x".into()));
+        assert!(changed(&|c| c.pieces[4].device_id = "x".into()));
+    }
 
     fn headers<'a>(v: &'a [(&'static str, String)]) -> SignedHeaders<'a> {
         let get = |n: &str| v.iter().find(|(k, _)| *k == n).map(|(_, v)| v.as_str());

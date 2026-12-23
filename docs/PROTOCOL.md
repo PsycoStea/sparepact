@@ -95,6 +95,21 @@ sparepact-v0-receipt
 {piece_len}
 ```
 
+**Bound to one transfer (agents from 0.2.50).** A store ticket may carry a `nonce`; the donor then signs its receipt over that too, and the form above isn't given:
+
+```
+sparepact-v0-bound-receipt
+{block_id}
+{index}
+{piece_hash}
+{piece_len}
+{nonce}
+```
+
+- The nonce is random for each placed piece; for a move it is the move job's ID. The coordinator checks a receipt against the nonce it stored, so a receipt for one placement or move is worthless for any other, however often the same piece goes to the same donor.
+- `CommittedPiece.nonce` repeats it in a commit. The coordinator doesn't use it there; it is for the owner's journal, so a recovery claim can still show what the receipt was signed over.
+- **While older agents are about**, the coordinator accepts either form. Once the network's minimum version is 0.2.50 or higher it accepts only the bound form (a placement from before nonces existed keeps the old one). Devices still older then aren't given pieces, moves or repairs, and their placements answer 403.
+
 ### Tickets
 
 Donors serve and accept pieces only with the coordinator's permission, a **ticket**: `{"expires": <unix>, "signature": "<hex>"}`, an ed25519 signature by the coordinator's own key. The receiving donor knows the rest of what is signed from the request, and refuses a ticket after `expires`.
@@ -110,6 +125,15 @@ sparepact-v0-store-ticket
 {piece_hash}
 {piece_len}
 {expires}
+
+sparepact-v0-bound-store-ticket
+{block_id}
+{index}
+{device_id of the donor}
+{piece_hash}
+{piece_len}
+{expires}
+{nonce}
 
 sparepact-v0-fetch-ticket
 {block_id}
@@ -157,7 +181,7 @@ sparepact-v0-fetch-range-ticket
 | `POST /v0/challenges/{id}` | the challenged device | `ChallengeAnswer` → `ChallengeResult` | Answer a storage check from `CheckinResponse.challenges` |
 | `POST /v0/reconcile` | donor device | `ReconcileRequest` → `ReconcileResponse` | What the donor actually holds, one page of block IDs at a time; the reply says what to delete |
 | `POST /v0/placements` | backup device | `PlacementRequest` → `Placement` | Choose 16 targets for a block, with store tickets. 403 from a donate-only device; 409 for a deleted block's ID |
-| `POST /v0/blocks/{block_id}` | owner device | `CommitBlockRequest` → 201 | Record where a block's pieces were stored (with receipts); see "Storing a block" |
+| `POST /v0/blocks/{block_id}` | owner device | `CommitBlockRequest` → 201 `CommitBlockResponse` | Record where a block's pieces were stored (with receipts); see "Storing a block" |
 | `GET /v0/blocks` | owner device | → `BlockList` | The account's blocks: ID, kind, commit time (prune uses it for its grace period), piece length |
 | `GET /v0/blocks/{block_id}[?fetcher=…[&range=…]]` | owner device, or a peer holding an open repair job for this block | → `BlockLocation` | Where to fetch a block's pieces, with fetch tickets (see "Restoring a block") |
 | `DELETE /v0/blocks/{block_id}` | owner device | → 204, or 200 `{"kept":"in use"}` | Delete a block; its donors are told at their next check-in. A pinned block is kept and nothing is deleted |
@@ -225,16 +249,30 @@ Between check-ins a device keeps one signed `POST /v0/wait` open, so an admin's 
    - `repack: true` marks a block written by repack, which frees older blocks soon after: it may take the account up to 80 MiB (`used` as counted under "Standing") over its allowance.
 3. The owner sends each piece to its target over iroh (piece protocol STORE). The donor checks the ticket and the piece, stores it, and replies with a signed receipt.
    - **A target that can't be reached:** `POST /v0/placements` again with `replace` (the indices that couldn't be sent) and `exclude` (devices this run couldn't reach). Only those indices get new targets and tickets; the others keep theirs, and count against the placement limits. The allowance isn't checked again, but a freeze or an admin's pause of the device's backups refuses it (403), as for a new placement. 409 if the block has no current placement or is already committed, 400 for duplicate or out-of-range indices or all 16, 503 if no eligible donor is left. `exclude` (at most 256 devices) also works on a block's first placement.
-4. `POST /v0/blocks/{id}` with all 16 `{index, device_id, piece_hash, receipt}`. The coordinator checks every receipt against its donor's key and that the donor is the one placement chose. An unused placement expires after an hour.
+4. `POST /v0/blocks/{id}` with all 16 `{index, device_id, piece_hash, receipt, nonce}` and the block's `footer_digest`. The coordinator checks every receipt against its donor's key and that the donor is the one placement chose. An unused placement expires after an hour.
    - `piece_len` must be from 1 byte to 1 GiB and the same as the placement was made for (400 otherwise).
    - When credit is enforced, the allowance is checked again, one commit per account at a time, so blocks placed together can't all commit past it: 403 "over your allowance…" (a repack block keeps its margin).
    - 409 for a deleted block's ID.
+   - **`footer_digest`** (from 0.2.50; required once that is the minimum version) is what the 16 footers have in common: BLAKE3, in hex, of `sparepact-v0-footer-digest\n`, the magic, the format version, suite, data shards, parity shards and reserved byte (one byte each), then stripe length, block ID, nonce prefix, sealed length and payload length as the footer has them.
+   - **201 `{"ownership": {committed_at, signature}}`:** the coordinator's signed word that this account committed this block. The agent keeps it in its journal, for a recovery claim (see "Recovery mode"). It is signed with the coordinator's key over the lines below, one per piece in index order at the end; `-` stands for a missing digest.
+
+```
+sparepact-v0-ownership
+{account_id}
+{block_id}
+{committed_at}
+{kind}
+{piece_len}
+{footer_digest or -}
+{index} {device_id} {piece_hash}
+```
 
 ### Restoring a block
 
 `GET /v0/blocks/{id}?fetcher=<endpoint id>` returns each piece's holder, dial info, hash and a fetch ticket. The owner fetches any 10 valid pieces and rebuilds the block.
 
 - **`fetcher`** is the iroh endpoint ID that will connect to the holders (64 hex characters, else 400). It need not be the device ID: a command-line restore may use a one-off endpoint.
+- **`footer_digest`**, if the block has one: the agent refuses a piece whose footer doesn't match it, on arrival. Without it (blocks stored by older agents) nothing but agreement between the pieces shows that a holder changed the fields all footers share.
 - **Without `fetcher`** the reply has no tickets and nothing is charged. Agents use this to learn a block's piece length.
 - **Ranged fetch:** `&range=<start>-<end>` asks for payload bytes `[start, end)` of every piece, with `start < end ≤ piece_len − 105` (400 otherwise, and 400 without `fetcher`). Each piece then carries a `range_ticket` instead of a `fetch_ticket`, and `BlockLocation.range` echoes the range.
 - **Download cap:** a request with `fetcher` from the block's own account is charged to its download cap. A range is charged its share; one fetcher is charged for one block at most once per ticket lifetime. It's not charged while the device holds an open repair job for the block, and a peer repairing someone else's block is never charged. Over the cap the answer is **403** "download cap reached…", saying when file data can be downloaded again. Folder listings (`tree` blocks) still come from their own allowance, so backups and prune carry on. Fields in `Standing`:
@@ -318,7 +356,7 @@ A donor tells the coordinator what it **actually** holds, so that lost pieces an
 | no | yes, but its upload is still open (a placement for it exists) or it's younger than the orphan window | left alone (`kept`): its block's commit may still be on its way |
 | no, and the coordinator has no record of the block | yes, old | in `delete`, but only up to a safety limit per reconcile; the rest are `kept` and shown on the status page. Guards against mass deletion if the coordinator's database were ever restored from an older copy |
 
-The device deletes what's in `delete` and frees the space. Nothing is acknowledged: if a deletion fails, the next reconcile lists the piece again.
+The device deletes what's in `delete` and frees the space, except (from 0.2.50) a piece it has stored or signed for again since it listed it. Nothing is acknowledged: if a deletion fails, the next reconcile lists the piece again.
 
 - **Only an active donor's listing changes piece state.** A device that doesn't donate, or whose donor role was removed, gets only the `delete` advice; nothing it lists or leaves out marks a piece found, lost or unavailable.
 - **Open storage checks** on a piece it leaves out or reports offline are settled first (see "Storage checks").
@@ -385,12 +423,20 @@ After an admin restores the coordinator's database from an older dump, they swit
 
 - **Starting it** asks every donor to reconcile at its next check-in.
 - **While it is on**, reconcile:
-  - keeps held pieces of blocks the database doesn't know, instead of deleting them, and records who holds them;
+  - keeps held pieces of blocks the database doesn't know, instead of deleting them, and records who holds them and since when. Only an active donor's listing is recorded;
+  - does the same for blocks stored or adopted since the recovery began: a surplus piece of one may be the real piece of another account's block;
   - counts no self-reported loss for expected pieces that aren't listed, since the donor may have deleted them on the coordinator's own orders since the dump.
 - **Claims:** an owner's backup device replays what it committed since, from its own journal, with `POST /v0/recovery/claim`: blocks (the commit as sent, receipts included) and snapshots, at most 100 of each per request.
   - A block is adopted only if all its receipts verify, every donor is known, donors were seen holding at least 10 of its pieces, and its ID wasn't retired (a deleted block isn't adopted again). Pieces nobody was seen holding are marked lost, for repair. A snapshot is adopted only if its header's block is the account's, so blocks are claimed first.
+  - **Whose block it is.** `ClaimedBlock.ownership`, the token from the original commit, settles it: if it was signed before the recovery began and matches the account and the claimed commit, the block goes to that account, even if another one claimed, stored or deleted it earlier in this recovery. Blocks committed by agents before 0.2.50 have no token, and then the donors' reports have to carry the claim:
+    - pieces on the claimant's own devices don't count where placement wouldn't put them there, and pieces on one other account count only up to placement's limit per account;
+    - a claim that rests on the claimant's own devices waits if other donors hold 10 or more different pieces of that block;
+    - a block that a second account claims too is **contested**: it answers `wait: another account claims this block too…` until the operator decides (`recovery contested`, `recovery give <block> <account>`).
+  - A block adopted without a token can't be deleted while the recovery runs: `DELETE` answers 200 `{"kept":"recovery mode"}`.
+  - Adopted blocks count toward the account's allowance at once. A claim over it isn't refused, but its pieces aren't spread to more devices while the account is over.
   - The reply counts what was adopted or already present and lists what wasn't, with a reason.
   - 403 when recovery mode is off, for a donate-only device, for an account created after recovery began, or while the account is suspended (the operator lifts the suspension first if its blocks should be kept).
+- **Block IDs donors hold older pieces of** can't be taken by a new backup: placements answer 409, and a commit whose donors reported such pieces since its placement answers 400. Agents always make a new random ID, so this never meets an honest backup.
 
 ### Rate limits
 
@@ -455,7 +501,7 @@ A header or reply is at most **64 KiB** of JSON, and a piece at most **1 GiB**. 
 | `2` FETCH | `block_id`, `index`, `ticket` (fetch) | `{"len": n}`, then the whole piece file |
 | `3` FETCH_RANGE | `block_id`, `index`, `start`, `end`, `ticket` (range) | `{"len": 105 + end − start}`, then the 105-byte footer, then payload bytes `start..end` |
 
-- **STORE:** the donor streams the piece to a temporary file and checks it completely before keeping it and signing a receipt: footer intact, block ID and index as announced, payload hash equal to `piece_hash`, exact length. Storing a piece it already holds intact returns the receipt again.
+- **STORE:** the donor streams the piece to a temporary file and checks it completely before keeping it and signing a receipt: footer intact, block ID and index as announced, payload hash equal to `piece_hash`, exact length. Storing a piece it already holds intact signs for it again, and (from 0.2.50) makes its file time now.
 - **FETCH / FETCH_RANGE:** the fetcher checks what it gets against the hash recorded at commit (for a range, the footer against the coordinator's record). An unknown op is answered with an error.
 
 **Piece file:** `payload || footer`. The 105-byte footer holds, in order:

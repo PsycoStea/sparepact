@@ -149,6 +149,24 @@ pub struct SharedFields {
     pub payload_len: u64,
 }
 
+impl SharedFields {
+    /// What the block's owner commits (roadmap P11.2), so every fetched
+    /// piece's footer can be checked on its own: BLAKE3 of a context line and
+    /// footer bytes 0..65 without the index byte.
+    pub fn digest(&self) -> blake3::Hash {
+        let mut h = blake3::Hasher::new();
+        h.update(b"sparepact-v0-footer-digest\n");
+        h.update(FOOTER_MAGIC);
+        h.update(&[FORMAT_VERSION, self.suite, self.data_shards, self.parity_shards, 0]);
+        h.update(&self.stripe_len.to_le_bytes());
+        h.update(&self.block_id);
+        h.update(&self.nonce_prefix);
+        h.update(&self.sealed_len.to_le_bytes());
+        h.update(&self.payload_len.to_le_bytes());
+        h.finalize()
+    }
+}
+
 /// Bytes per piece in the final, shorter stripe (0 if every stripe is full).
 pub(crate) fn last_shard_len(sealed_len: u64, stripe_len: u32) -> u64 {
     let rem = sealed_len % (DATA_SHARDS as u64 * stripe_len as u64);

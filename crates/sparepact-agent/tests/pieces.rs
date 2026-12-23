@@ -19,7 +19,7 @@ use sparepact_core::{
 };
 use sparepact_protocol::{
     Ticket,
-    auth::{DeviceKey, verify_receipt},
+    auth::{DeviceKey, verify_bound_receipt, verify_receipt},
 };
 
 struct Donor {
@@ -156,6 +156,61 @@ async fn store_receipt_fetch_and_delete() {
             .to_string()
             .contains("not held")
     );
+}
+
+/// Roadmap P11.1: a ticket with a nonce gets a receipt over that nonce, for a
+/// piece already here too; one without (an older coordinator) gets the form
+/// that coordinator checks. A nonce the coordinator didn't sign is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_receipt_is_bound_to_the_tickets_nonce() {
+    let t = tempfile::tempdir().unwrap();
+    let d = donor(t.path(), 10_000_000).await;
+    let (block, hs) = pieces(t.path());
+    let (_ep, conn) = owner_conn(&d).await;
+    let h = &hs[3];
+    let file = t.path().join("p03.piece");
+    let bound = |nonce: &str| {
+        let t = d.coord.sign_bound_store_ticket(&h.block_id, h.index, &d.id, &h.piece_hash, h.piece_len, now() + 600, nonce);
+        StoreHeader { ticket: Some(t), ..h.clone() }
+    };
+    let (n1, n2) = ("a1".repeat(16), "b2".repeat(16));
+    for (nonce, other) in [(&n1, &n2), (&n2, &n1)] {
+        let (r, _) = store_piece(&conn, &bound(nonce), &file, Lane::Free).await.unwrap();
+        verify_bound_receipt(&d.id, &block, 3, &h.piece_hash, h.piece_len, nonce, &r).expect("bound to its own nonce");
+        assert!(verify_bound_receipt(&d.id, &block, 3, &h.piece_hash, h.piece_len, other, &r).is_err());
+        assert!(verify_receipt(&d.id, &block, 3, &h.piece_hash, h.piece_len, &r).is_err());
+    }
+    let mut swapped = bound(&n1);
+    swapped.ticket.as_mut().unwrap().nonce = Some(n2.clone());
+    assert!(store_piece(&conn, &swapped, &file, Lane::Free).await.is_err());
+    let (r, _) = store_piece(&conn, &d.ticketed(h), &file, Lane::Free).await.unwrap();
+    verify_receipt(&d.id, &block, 3, &h.piece_hash, h.piece_len, &r).expect("the older form");
+}
+
+/// A delete a reconcile answers applies to the piece as it was listed: one
+/// stored (or signed for) again since then stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_listed_delete_spares_a_piece_signed_for_again_since() {
+    let t = tempfile::tempdir().unwrap();
+    let d = donor(t.path(), 10_000_000).await;
+    let (block, hs) = pieces(t.path());
+    let (_ep, conn) = owner_conn(&d).await;
+    let file = t.path().join("p03.piece");
+    store_piece(&conn, &d.ticketed(&hs[3]), &file, Lane::Free).await.unwrap();
+    let held = t.path().join("pieces").join(&block).join("03.piece");
+    let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+    std::fs::OpenOptions::new().write(true).open(&held).unwrap().set_modified(old).unwrap();
+    let listed = d.store.reconcile_inventory().0[0].stored_at;
+    assert!(listed < now() - 3000);
+
+    store_piece(&conn, &d.ticketed(&hs[3]), &file, Lane::Free).await.unwrap();
+    assert!(d.store.reconcile_inventory().0[0].stored_at > now() - 60, "its file time is renewed");
+    assert!(!d.store.delete_listed(&block, 3, listed).unwrap());
+    assert!(held.exists());
+    let listed = d.store.reconcile_inventory().0[0].stored_at;
+    assert!(d.store.delete_listed(&block, 3, listed).unwrap());
+    assert!(!held.exists());
+    assert_eq!(d.store.used(), 0);
 }
 
 /// Ranged fetch (ranged-fetch.md): the footer plus exactly the bytes the

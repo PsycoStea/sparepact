@@ -119,7 +119,7 @@ pub fn plan(live: &Live, have_blocks: &HashSet<String>, have_snapshots: &HashMap
         .blocks
         .iter()
         .filter(|(id, _)| !have_blocks.contains(*id))
-        .map(|(id, c)| ClaimedBlock { block_id: id.clone(), commit: c.clone() })
+        .map(|(id, (c, o))| ClaimedBlock { block_id: id.clone(), commit: c.clone(), ownership: o.clone() })
         .collect();
     let mut snapshots: Vec<SnapshotRecord> =
         live.snapshots.values().filter(|s| !have_snapshots.contains_key(&s.id)).cloned().collect();
@@ -322,7 +322,9 @@ mod tests {
                 device_id: "d".into(),
                 piece_hash: "h".into(),
                 receipt: "r".into(),
+                nonce: None,
             }],
+            footer_digest: None,
         }
     }
 
@@ -337,7 +339,7 @@ mod tests {
 
     fn live(blocks: &[&str], snaps: &[SnapshotRecord]) -> Live {
         Live {
-            blocks: blocks.iter().map(|b| (b.to_string(), commit())).collect(),
+            blocks: blocks.iter().map(|b| (b.to_string(), (commit(), None))).collect(),
             snapshots: snaps.iter().map(|s| (s.id.clone(), s.clone())).collect(),
         }
     }

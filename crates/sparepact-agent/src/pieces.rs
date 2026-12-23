@@ -216,6 +216,14 @@ impl Drop for ReceiveSlot {
     }
 }
 
+/// A piece file's time in whole seconds: when it was stored.
+fn file_time(m: &std::fs::Metadata) -> i64 {
+    m.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
 static RECEIVE_IDS: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -558,12 +566,7 @@ impl PieceStore {
         for (block_id, index, path) in entries {
             match std::fs::metadata(&path) {
                 Ok(m) => {
-                    let stored_at = m
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map_or(0, |d| d.as_secs() as i64);
-                    held.push(HeldPiece { block_id, index, stored_at });
+                    held.push(HeldPiece { block_id, index, stored_at: file_time(&m) });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => gone.push((block_id, index)),
                 // Unreadable for some other reason: still list it, and let
@@ -595,6 +598,42 @@ impl PieceStore {
     pub fn delete(&self, block_id: &str, index: u8) -> Result<()> {
         check_addr(block_id, index)?;
         self.locs.lock().unwrap().delete(block_id, index)
+    }
+
+    /// Deletes a piece a reconcile listed with file time `stored_at`, unless
+    /// it was stored (or vouched for) again since: the coordinator's answer
+    /// was about the copy it was told of (roadmap P11.1). Returns whether
+    /// it is gone.
+    pub fn delete_listed(&self, block_id: &str, index: u8, stored_at: i64) -> Result<bool> {
+        check_addr(block_id, index)?;
+        let mut locs = self.locs.lock().unwrap();
+        if let Some((path, _)) = locs.locate(block_id, index)?
+            && std::fs::metadata(&path).is_ok_and(|m| file_time(&m) > stored_at)
+        {
+            return Ok(false);
+        }
+        locs.delete(block_id, index)?;
+        Ok(true)
+    }
+
+    /// Makes a held piece's file time now, because this device is about to
+    /// sign for it again: a reconcile listing taken before the new receipt
+    /// must not get it deleted. False if it is no longer here.
+    fn renew(&self, block_id: &str, index: u8) -> Result<bool> {
+        let locs = self.locs.lock().unwrap();
+        let Some((path, _)) = locs.locate(block_id, index)? else { return Ok(false) };
+        let set = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .and_then(|f| f.set_modified(std::time::SystemTime::now()));
+        match set {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => {
+                tracing::warn!("couldn't renew the file time of piece {}/{index}: {e}", &block_id[..8]);
+                Ok(true)
+            }
+        }
     }
 
     /// Storage check: bytes `offset..offset+len` of a held piece's payload
@@ -743,9 +782,17 @@ impl PieceStore {
             verified.store(true, Ordering::Relaxed);
         }
         let slot = self.begin_receiving(h, remote)?;
-        let receipt = || self.key.sign_receipt(&h.block_id, h.index, &h.piece_hash, h.piece_len);
+        // Signed over the ticket's nonce (checked with the ticket above), so
+        // it is good for this placement or move only (roadmap P11.1). An
+        // older owner or coordinator sends none: the old form.
+        let receipt = || match h.ticket.as_ref().and_then(|t| t.nonce.as_deref()) {
+            Some(nonce) => self.key.sign_bound_receipt(&h.block_id, h.index, &h.piece_hash, h.piece_len, nonce),
+            None => self.key.sign_receipt(&h.block_id, h.index, &h.piece_hash, h.piece_len),
+        };
         match self.held(h).await? {
             Held::Nothing => {}
+            // Deleted since it was checked: received like any other.
+            Held::Same if !self.renew(&h.block_id, h.index)? => {}
             Held::Same => {
                 // Already have exactly this piece: stop the stream rather than
                 // read whatever follows, unbounded and unpaced (security audit

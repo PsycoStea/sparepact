@@ -38,6 +38,9 @@ pub struct BlockInfo {
     /// BLAKE3 of each piece's payload, in index order: the roots the
     /// coordinator stores for storage checks.
     pub piece_hashes: Vec<blake3::Hash>,
+    /// Digest of what the 16 footers have in common
+    /// ([`crate::piece::SharedFields::digest`]).
+    pub footer_digest: blake3::Hash,
 }
 
 /// Reads all of `input` as one block and streams it into 16 pieces, one per
@@ -131,6 +134,7 @@ impl<W: Write> BlockWriter<W> {
         let zstd = self.zstd.take().ok_or_else(|| io::Error::other("block writer failed earlier"))?;
         let (striper, sealed_len) = zstd.finish()?.finish()?;
         let (mut sinks, hashes, payload_len) = striper.finish()?;
+        let mut footer_digest = None;
         for (i, sink) in sinks.iter_mut().enumerate() {
             let footer = Footer {
                 suite: SUITE_V1,
@@ -144,6 +148,7 @@ impl<W: Write> BlockWriter<W> {
                 payload_len,
                 payload_hash: hashes[i],
             };
+            footer_digest.get_or_insert_with(|| footer.shared().digest());
             sink.write_all(&footer.to_bytes())?;
             sink.flush()?;
         }
@@ -153,6 +158,7 @@ impl<W: Write> BlockWriter<W> {
             sealed_len,
             piece_len: payload_len + crate::piece::FOOTER_LEN as u64,
             piece_hashes: hashes,
+            footer_digest: footer_digest.ok_or_else(|| io::Error::other("no pieces to write"))?,
         };
         Ok((info, sinks))
     }

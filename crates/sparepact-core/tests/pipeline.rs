@@ -174,3 +174,31 @@ fn bad_options_are_refused() {
         Err(Error::Options(_))
     ));
 }
+
+/// Roadmap P11.2: the digest the owner commits is the same from all 16
+/// footers, and changes with any field they share.
+#[test]
+fn the_footer_digest_covers_every_shared_field() {
+    let data = random(5_000, 11);
+    let (info, pieces) = encode_block(
+        &MasterKey::generate(),
+        &mut &data[..],
+        vec![Vec::new(); TOTAL_SHARDS],
+        &small_stripes(),
+    )
+    .unwrap();
+    let footers: Vec<_> = pieces.iter().map(|p| verify_piece(&mut Cursor::new(p)).unwrap()).collect();
+    assert!(footers.iter().all(|f| f.shared().digest() == info.footer_digest));
+    let edits: [fn(&mut sparepact_core::piece::Footer); 5] = [
+        |f| f.stripe_len += 64,
+        |f| f.block_id[15] ^= 1,
+        |f| f.nonce_prefix[0] ^= 1,
+        |f| f.sealed_len += 1,
+        |f| f.payload_len += 1,
+    ];
+    for (i, edit) in edits.iter().enumerate() {
+        let mut f = verify_piece(&mut Cursor::new(&pieces[0])).unwrap();
+        edit(&mut f);
+        assert_ne!(f.shared().digest(), info.footer_digest, "edit {i}");
+    }
+}

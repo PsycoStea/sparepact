@@ -22,7 +22,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use sparepact_protocol::{CommitBlockRequest, HeaderPointer, SnapshotRecord};
+use sparepact_protocol::{CommitBlockRequest, HeaderPointer, Ownership, SnapshotRecord};
 use tracing::warn;
 
 /// One event. Lines of a kind this version doesn't know are skipped on replay.
@@ -32,6 +32,10 @@ pub enum Entry {
     Block {
         block_id: String,
         commit: CommitBlockRequest,
+        /// The coordinator's word that this account committed it. Absent
+        /// from older coordinators, and in lines older agents wrote.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ownership: Option<Ownership>,
     },
     Snapshot {
         record: SnapshotRecord,
@@ -53,7 +57,7 @@ pub enum Entry {
 /// What replaying the journal leaves.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Live {
-    pub blocks: BTreeMap<String, CommitBlockRequest>,
+    pub blocks: BTreeMap<String, (CommitBlockRequest, Option<Ownership>)>,
     pub snapshots: BTreeMap<String, SnapshotRecord>,
 }
 
@@ -64,8 +68,8 @@ impl Live {
 
     fn apply(&mut self, e: Entry) {
         match e {
-            Entry::Block { block_id, commit } => {
-                self.blocks.insert(block_id, commit);
+            Entry::Block { block_id, commit, ownership } => {
+                self.blocks.insert(block_id, (commit, ownership));
             }
             Entry::Snapshot { record } => {
                 self.snapshots.insert(record.id.clone(), record);
@@ -87,7 +91,11 @@ impl Live {
 
     /// The journal that replays to exactly this.
     fn entries(&self) -> impl Iterator<Item = Entry> + '_ {
-        let blocks = self.blocks.iter().map(|(b, c)| Entry::Block { block_id: b.clone(), commit: c.clone() });
+        let blocks = self.blocks.iter().map(|(b, (c, o))| Entry::Block {
+            block_id: b.clone(),
+            commit: c.clone(),
+            ownership: o.clone(),
+        });
         let snaps = self.snapshots.values().map(|r| Entry::Snapshot { record: r.clone() });
         blocks.chain(snaps)
     }
@@ -189,7 +197,9 @@ mod tests {
                 device_id: "d".into(),
                 piece_hash: "h".into(),
                 receipt: "r".into(),
+                nonce: None,
             }],
+            footer_digest: None,
         }
     }
 
@@ -211,8 +221,8 @@ mod tests {
         let d = dir();
         let j = Journal::new(d.path());
         assert!(j.live().is_empty());
-        j.record(&Entry::Block { block_id: "b1".into(), commit: commit(1) });
-        j.record(&Entry::Block { block_id: "b2".into(), commit: commit(2) });
+        j.record(&Entry::Block { block_id: "b1".into(), commit: commit(1), ownership: None });
+        j.record(&Entry::Block { block_id: "b2".into(), commit: commit(2), ownership: None });
         j.record(&Entry::Snapshot { record: snap("s1", "b1") });
         j.record(&Entry::Snapshot { record: snap("s2", "b2") });
         j.record(&Entry::Swap {
@@ -235,14 +245,37 @@ mod tests {
     fn a_torn_or_unknown_line_is_skipped() {
         let d = dir();
         let j = Journal::new(d.path());
-        j.record(&Entry::Block { block_id: "b1".into(), commit: commit(1) });
+        j.record(&Entry::Block { block_id: "b1".into(), commit: commit(1), ownership: None });
         let mut f = OpenOptions::new().append(true).open(d.path().join("commits.jsonl")).unwrap();
         f.write_all(b"{\"t\":\"from_the_future\",\"x\":1}\n{\"t\":\"block\",\"block_id\":\"b3\",\"comm").unwrap();
         drop(f);
         // A later append still lands on a line of its own.
-        j.record(&Entry::Block { block_id: "b2".into(), commit: commit(2) });
+        j.record(&Entry::Block { block_id: "b2".into(), commit: commit(2), ownership: None });
         let live = j.live();
         assert_eq!(live.blocks.keys().collect::<Vec<_>>(), ["b1", "b2"]);
+    }
+
+    /// The coordinator's ownership token (roadmap P11.3) survives a
+    /// compaction; lines from older agents have none.
+    #[test]
+    fn an_ownership_token_is_kept_and_older_lines_still_read() {
+        let d = dir();
+        let j = Journal::new(d.path());
+        let token = Ownership { committed_at: 7, signature: "s".into() };
+        j.record(&Entry::Block { block_id: "b1".into(), commit: commit(1), ownership: Some(token.clone()) });
+        let mut f = OpenOptions::new().append(true).open(d.path().join("commits.jsonl")).unwrap();
+        f.write_all(
+            br#"{"t":"block","block_id":"b2","commit":{"kind":"data","piece_len":9,"pieces":[{"index":0,"device_id":"d","piece_hash":"h","receipt":"r"}]}}"#,
+        )
+        .unwrap();
+        f.write_all(b"\n").unwrap();
+        drop(f);
+        for _ in 0..2 {
+            let live = j.live();
+            assert_eq!(live.blocks["b1"], (commit(1), Some(token.clone())));
+            assert_eq!((live.blocks["b2"].0.piece_len, &live.blocks["b2"].1), (9, &None));
+            j.compact().unwrap();
+        }
     }
 
     #[test]
@@ -250,7 +283,7 @@ mod tests {
         let d = dir();
         let j = Journal::new(d.path());
         for i in 0..5u8 {
-            j.record(&Entry::Block { block_id: format!("b{i}"), commit: commit(i) });
+            j.record(&Entry::Block { block_id: format!("b{i}"), commit: commit(i), ownership: None });
         }
         j.record(&Entry::Snapshot { record: snap("s1", "b4") });
         for i in 0..4u8 {

@@ -42,7 +42,23 @@ pub struct Health {
 pub struct Ticket {
     pub expires: i64,
     pub signature: String,
+    /// Store tickets only: the placement or move job this ticket is for
+    /// (security audit run 1b, R1b-F3; roadmap P11.1). A donor from
+    /// [`BOUND_RECEIPTS_FROM`] signs its receipt over it, so the receipt is
+    /// good for that one transfer. Older coordinators never send it, and
+    /// older donors and owners ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nonce: Option<String>,
+    /// The coordinator's signature over the ticket with `nonce`.
+    /// `signature` stays the old form, which older donors check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nonce_signature: Option<String>,
 }
+
+/// The first agent version that signs receipts over the transfer's nonce and
+/// sends a block's footer digest. Once the network's minimum version is this
+/// or newer, the coordinator requires both.
+pub const BOUND_RECEIPTS_FROM: &str = "0.2.50";
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DeviceRegistration {
@@ -734,6 +750,30 @@ pub struct CommitBlockRequest {
     pub kind: BlockKind,
     pub piece_len: u64,
     pub pieces: Vec<CommittedPiece>,
+    /// Digest (hex) of what all 16 pieces' footers have in common
+    /// (`sparepact_core::piece::SharedFields::digest`), so one holder can't
+    /// change it unnoticed (security audit run 2, R2-F1; roadmap P11.2).
+    /// Agents before [`BOUND_RECEIPTS_FROM`] don't send it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub footer_digest: Option<String>,
+}
+
+/// The reply to `POST /v0/blocks/{block_id}`. Older coordinators send an
+/// empty body.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CommitBlockResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ownership: Option<Ownership>,
+}
+
+/// The coordinator's word that an account committed exactly this block, and
+/// when (security audit run 1b, R1b-F5; roadmap P11.3). The owner journals
+/// it, and shows it when it claims the block back after the coordinator's
+/// database was restored from an older dump. See [`auth::ownership_message`].
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Ownership {
+    pub committed_at: i64,
+    pub signature: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -742,8 +782,15 @@ pub struct CommittedPiece {
     pub device_id: String,
     /// BLAKE3 of the piece payload (hex): the storage-check root.
     pub piece_hash: String,
-    /// The donor's signature, see [`auth::receipt_message`].
+    /// The donor's signature, see [`auth::receipt_message`] and, with a
+    /// nonce, [`auth::bound_receipt_message`].
     pub receipt: String,
+    /// The nonce of the store ticket the piece went with, if it had one. A
+    /// commit is checked against the coordinator's own record of it; this
+    /// copy is for the owner's journal, so a recovery claim can show which
+    /// receipt it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nonce: Option<String>,
 }
 
 /// `GET /v0/blocks/{block_id}`: where to fetch a block's pieces for restore.
@@ -759,6 +806,11 @@ pub struct BlockLocation {
     /// docs/research/ranged-fetch.md). Older coordinators never send one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub range: Option<[u64; 2]>,
+    /// The digest the owner committed ([`CommitBlockRequest::footer_digest`]):
+    /// a piece whose footer doesn't match it is refused. Absent for blocks
+    /// stored by older agents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub footer_digest: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -895,6 +947,11 @@ pub struct ClaimedBlock {
     pub block_id: String,
     /// The commit as the owner sent it, receipts included.
     pub commit: CommitBlockRequest,
+    /// What the coordinator answered to that commit. Without it (blocks
+    /// committed by older agents, or a reply that was lost) the claim is held
+    /// to stricter rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ownership: Option<Ownership>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -1318,8 +1375,11 @@ mod tests {
                         device_id: "d".into(),
                         piece_hash: "h".into(),
                         receipt: "r".into(),
+                        nonce: None,
                     }],
+                    footer_digest: None,
                 },
+                ownership: None,
             }],
             snapshots: vec![SnapshotRecord {
                 id: "s".into(),
