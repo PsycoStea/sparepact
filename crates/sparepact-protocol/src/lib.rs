@@ -1038,6 +1038,39 @@ pub struct RepairCommitRequest {
     pub pieces: Vec<CommittedPiece>,
 }
 
+/// Why a repair job was given up (`RepairFailedRequest`).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum RepairFailure {
+    /// The block's own pieces don't make a block agents could have written:
+    /// their footers disagree with no majority of 10, or are outside what
+    /// agents write (security audit run 2 R2-F1, run 5 R5-F4).
+    Block,
+    /// Too few holders served a good piece (unreachable, refused, or a piece
+    /// whose footer was outvoted).
+    Donors,
+    /// This device's own trouble (disk, memory, its own connection).
+    Local,
+    /// A cause a newer agent knows and this side doesn't.
+    #[serde(other)]
+    Other,
+}
+
+/// `POST /v0/repairs/{job_id}/failed` (agents 0.2.49+): this device gives a
+/// repair job back before its lease runs out, and says why, so another
+/// device can take it at once. Older agents never send it: their jobs come
+/// back when the lease runs out, as before. A coordinator without the route
+/// answers 404, and the agent then lets the lease run out.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RepairFailedRequest {
+    pub cause: RepairFailure,
+    /// Holders whose pieces were refused or outvoted, for the operator's
+    /// view only. Never used to penalise them: a forged block names every
+    /// honest holder. Never this device itself.
+    #[serde(default)]
+    pub devices: Vec<String>,
+}
+
 /// One piece a leaving device should copy, as it is, to `target` (piece
 /// protocol STORE), then commit with `POST /v0/moves/{id}` and the new
 /// holder's receipt. Leased: if the lease runs out the piece is offered again,
@@ -1121,6 +1154,16 @@ pub fn is_hex_id(s: &str, bytes: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A cause this side doesn't know reads as `Other`; `devices` may be absent.
+    #[test]
+    fn repair_failed_request_reads_unknown_causes_and_no_devices() {
+        let r: RepairFailedRequest = serde_json::from_str(r#"{"cause":"block"}"#).unwrap();
+        assert_eq!(r, RepairFailedRequest { cause: RepairFailure::Block, devices: vec![] });
+        let r: RepairFailedRequest = serde_json::from_str(r#"{"cause":"cosmic-rays","devices":["ab"]}"#).unwrap();
+        assert_eq!(r.cause, RepairFailure::Other);
+        assert_eq!(serde_json::to_string(&RepairFailure::Donors).unwrap(), r#""donors""#);
+    }
 
     fn held(block: &str, index: u8) -> HeldPiece {
         HeldPiece { block_id: block.repeat(32), index, stored_at: 0 }
