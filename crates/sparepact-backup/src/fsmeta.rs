@@ -195,10 +195,10 @@ pub(crate) enum LinkOf {
     Junction,
 }
 
-/// Reads the link at `path` without following it. `meta` is its own
+/// The link at `path`, whose target `read` gives. `meta` is its own
 /// metadata; `depth` is how many folders down the backed-up folder its own
 /// folder is. A target that isn't UTF-8 is an error, like such a name.
-pub(crate) fn link_of(path: &Path, meta: &Metadata, depth: usize) -> std::io::Result<LinkOf> {
+pub(crate) fn link_of(read: impl Fn() -> std::io::Result<std::path::PathBuf>, path: &Path, meta: &Metadata, depth: usize) -> std::io::Result<LinkOf> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -208,14 +208,14 @@ pub(crate) fn link_of(path: &Path, meta: &Metadata, depth: usize) -> std::io::Re
             tag => return Err(std::io::Error::other(format!("a Windows link of another kind (reparse tag {tag:#x})"))),
         }
         let _ = depth;
-        let target = std::fs::read_link(path)?;
+        let target = read()?;
         let target = target.to_str().ok_or_else(not_utf8)?;
         Ok(LinkOf::Link(Link { target: stored_target(target), dir: meta.file_attributes() & 0x10 != 0 }))
     }
     #[cfg(not(windows))]
     {
         let _ = meta;
-        let target = std::fs::read_link(path)?;
+        let target = read()?;
         let target = target.to_str().ok_or_else(not_utf8)?.to_string();
         let dir = path.parent().is_some_and(|from| folder_inside(from, Path::new(&target), depth));
         Ok(LinkOf::Link(Link { dir, target }))

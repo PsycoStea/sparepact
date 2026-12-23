@@ -16,7 +16,7 @@
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File},
-    io::{self, Read},
+    io::{self, Read, Seek as _, SeekFrom},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -29,7 +29,8 @@ use anyhow::{Context, Result, bail};
 use sparepact_core::{EncodeOptions, MasterKey, keys::random_bytes, suite::DEFAULT_BLOCK_LEN};
 
 use crate::{
-    fsmeta::{LinkOf, attrs, dir_ids, ino_ctime, link_of, mode, mtime, online_only, windows_own},
+    beneath::{Beneath, Id, is_swapped},
+    fsmeta::{DirIds, LinkOf, attrs, dir_ids, ino_ctime, link_of, mode, mtime, online_only, windows_own},
     repo::SnapshotIndex,
     repo::{Repo, SnapshotRef, source_tag},
     store::{BlockId, BlockKind, BlockSink, BlockStore, parse_block_id},
@@ -328,8 +329,10 @@ pub fn backup<S: BlockStore, I: SnapshotIndex>(
     if opts.builtin_skips {
         skips.extend(BUILTIN_SKIPS.iter().map(|s| s.to_string()));
     }
+    let disk = Beneath::new(&source).map_err(|e| anyhow::anyhow!("{UNREADABLE_FOLDER} ({e})"))?;
     let mut w = Walker {
         opts,
+        disk,
         store,
         reader,
         index,
@@ -403,6 +406,9 @@ pub fn backup<S: BlockStore, I: SnapshotIndex>(
 
 struct Walker<'s> {
     opts: &'s BackupOptions,
+    /// The backed-up folder. Someone else may be able to rename things in
+    /// it: files are read, and folders listed, only through this.
+    disk: Beneath,
     store: &'s dyn BlockStore,
     reader: TreeReader<'s>,
     index: DedupIndex,
@@ -488,8 +494,8 @@ impl Walker<'_> {
             }
         }
 
-        let mut children = match fs::read_dir(abs) {
-            Ok(rd) => rd.filter_map(Result::ok).collect::<Vec<_>>(),
+        let mut children = match self.disk.list(abs) {
+            Ok(names) => names,
             // The folder itself: saved as empty, its backup would look like
             // everything was deleted (a permission taken away, such as a Mac
             // asking again after an update). A failed run says so instead.
@@ -499,15 +505,14 @@ impl Walker<'_> {
                 Vec::new()
             }
         };
-        children.sort_by_key(|c| c.file_name());
+        children.sort();
         let ids = dir_ids(abs);
         if ids.failed {
             self.stats.no_file_ids += 1;
         }
 
         self.frames.push(Frame { meta, entries: Vec::with_capacity(children.len()) });
-        for child in children {
-            let os_name = child.file_name();
+        for (os_name, _) in children {
             let Some(name) = os_name.to_str() else {
                 self.skipped.push(format!("{}/{}: name is not valid UTF-8", display(rel), os_name.to_string_lossy()));
                 continue;
@@ -517,138 +522,15 @@ impl Walker<'_> {
                 self.stats.excluded += 1;
                 continue;
             }
-            let path = child.path();
-            let meta = match path.symlink_metadata() {
-                Ok(m) => m,
-                Err(e) => {
-                    self.skipped.push(format!("{child_rel}: {e}"));
-                    continue;
-                }
-            };
-            let (mtime_secs, mtime_nanos) = mtime(&meta);
-            let (ino, ctime_ns) = ino_ctime(&meta, &ids, name);
-            let base = Entry {
-                name: name.to_string(),
-                kind: Kind::File,
-                mtime_secs,
-                mtime_nanos,
-                mode: mode(&meta),
-                attrs: attrs(&meta),
-                ino,
-                ctime_ns,
-                size: 0,
-                hash: String::new(),
-                extents: Vec::new(),
-                chunks: Vec::new(),
-                link: None,
-                subtree: None,
-            };
+            let path = abs.join(name);
             let prev = previous.get(name).copied();
-            let ft = meta.file_type();
-
-            if ft.is_dir() {
-                let prev_subs = previous_dirs.get(name).cloned().unwrap_or_default();
-                // Folders keep neither: their change time moves with every
-                // file added or removed, and their node is compared anyway.
-                let dir_meta = Entry { kind: Kind::Dir, ino: None, ctime_ns: None, ..base.clone() };
-                let sub = self.walk_dir(&path, &child_rel, &prev_subs, Some(dir_meta.clone()))?;
-                self.stats.dirs += 1;
-                self.push(Entry { subtree: Some(sub), ..dir_meta });
-            } else if ft.is_file() {
-                let mut same = prev.map_or(Same::Changed, |p| same_file(p, &base, meta.len()));
-                // Checking an online-only file would download it, and a cloud
-                // service evicting one moves its change time (macOS flags):
-                // size and modified time decide, as before.
-                if same == Same::Recheck && online_only(&meta) {
-                    same = Same::Unchanged;
+            let prev_subs = previous_dirs.get(name).cloned().unwrap_or_default();
+            // Changed between being looked at and being opened (saved anew,
+            // or swapped for a link): looked at again.
+            for last in [false, false, true] {
+                if self.child(&path, &child_rel, name, &ids, prev, &prev_subs, last)? {
+                    break;
                 }
-                if same == Same::Unchanged
-                    && let Some(p) = prev
-                {
-                    self.stats.unchanged += 1;
-                    self.count_file(p.size);
-                    self.push(Entry { hash: p.hash.clone(), size: p.size, extents: p.extents.clone(), chunks: p.chunks.clone(), ..base });
-                    continue;
-                }
-                // Read it again; the same content keeps the parent's bytes
-                // (small files aren't deduplicated, so `store_file` would
-                // pack them again).
-                if same == Same::Recheck
-                    && let Some(p) = prev
-                {
-                    self.stats.rechecked += 1;
-                    match hash_file(&path) {
-                        Ok(h) if h.to_hex().as_str() == p.hash => {
-                            self.stats.rechecked_same += 1;
-                            self.count_file(p.size);
-                            self.push(Entry { hash: p.hash.clone(), size: p.size, extents: p.extents.clone(), chunks: p.chunks.clone(), ..base });
-                            continue;
-                        }
-                        Ok(_) => {}
-                        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                            self.skipped.push(format!("{child_rel}: {e}"));
-                            continue;
-                        }
-                        // Unreadable now (e.g. a `chmod 000`, the change that
-                        // moved its change time): 0.2.20 kept it without
-                        // reading, so keep the previous version, with the
-                        // parent's inode and change time so the next backup
-                        // checks again.
-                        Err(e) => {
-                            self.stats.warnings.push(format!(
-                                "{child_rel}: couldn't read it to check for changes ({e}); kept the previous version"
-                            ));
-                            self.count_file(p.size);
-                            self.push(Entry {
-                                hash: p.hash.clone(),
-                                size: p.size,
-                                extents: p.extents.clone(),
-                                chunks: p.chunks.clone(),
-                                ino: p.ino,
-                                ctime_ns: p.ctime_ns,
-                                ..base
-                            });
-                            continue;
-                        }
-                    }
-                }
-                // Reading it would download it (the user's choice, 2026-10-17:
-                // skip and say so). Unchanged since the last backup, it was
-                // kept above without being read.
-                if online_only(&meta) {
-                    self.stats.online_only += 1;
-                    self.skipped.push(format!(
-                        "{child_rel}: online-only (its content is in OneDrive, iCloud or another cloud service, not on this computer); keep it on this device to back it up"
-                    ));
-                    continue;
-                }
-                match self.store_file(&path, meta.len(), prev) {
-                    Ok(Stored { hash, size, extents, chunks }) => {
-                        self.count_file(size);
-                        self.push(Entry { hash, size, extents, chunks, ..base });
-                        self.maybe_checkpoint()?;
-                    }
-                    // Earlier files point into the block: the run can't go on.
-                    Err(e) if e.downcast_ref::<BlockFailed>().is_some() => return Err(e),
-                    Err(e) => self.skipped.push(format!("{child_rel}: {e:#}")),
-                }
-            } else if ft.is_symlink() {
-                // The link itself, never what it points at. Its own
-                // permissions, attributes and IDs aren't kept: restoring them
-                // would go through the link to its target.
-                match link_of(&path, &meta, rel.split('/').filter(|p| !p.is_empty()).count()) {
-                    Ok(LinkOf::Link(link)) => {
-                        self.stats.links += 1;
-                        self.push(Entry { mode: None, attrs: None, ino: None, ctime_ns: None, link: Some(link), ..base });
-                    }
-                    Ok(LinkOf::Junction) if windows_own(&meta) => self.stats.excluded += 1,
-                    Ok(LinkOf::Junction) => {
-                        self.skipped.push(format!("{child_rel}: a junction (a Windows folder link); junctions are not backed up"))
-                    }
-                    Err(e) => self.skipped.push(format!("{child_rel}: a link: {e}")),
-                }
-            } else {
-                self.skipped.push(format!("{child_rel}: not a regular file"));
             }
         }
 
@@ -660,6 +542,183 @@ impl Walker<'_> {
             return Ok(p.clone());
         }
         self.tree.write_bytes(&bytes, hash)
+    }
+
+    /// Backs up one entry of the folder being walked. `false`: it isn't what
+    /// it was a moment ago, and wasn't saved; look again (never on the `last`
+    /// try, which saves what it opened, or skips).
+    #[allow(clippy::too_many_arguments)]
+    fn child(&mut self, path: &Path, child_rel: &str, name: &str, ids: &DirIds, prev: Option<&Entry>, prev_subs: &[NodeRef], last: bool) -> Result<bool> {
+        let meta = match path.symlink_metadata() {
+            Ok(m) => m,
+            Err(e) => {
+                self.skipped.push(format!("{child_rel}: {e}"));
+                return Ok(true);
+            }
+        };
+        #[cfg(test)]
+        tests::looked_at(path);
+        let entry = |meta: &fs::Metadata| {
+            let (mtime_secs, mtime_nanos) = mtime(meta);
+            let (ino, ctime_ns) = ino_ctime(meta, ids, name);
+            Entry {
+                name: name.to_string(),
+                kind: Kind::File,
+                mtime_secs,
+                mtime_nanos,
+                mode: mode(meta),
+                attrs: attrs(meta),
+                ino,
+                ctime_ns,
+                size: 0,
+                hash: String::new(),
+                extents: Vec::new(),
+                chunks: Vec::new(),
+                link: None,
+                subtree: None,
+            }
+        };
+        let kept = |p: &Entry, base: Entry| Entry { hash: p.hash.clone(), size: p.size, extents: p.extents.clone(), chunks: p.chunks.clone(), ..base };
+        let mut base = entry(&meta);
+        let ft = meta.file_type();
+
+        if ft.is_dir() {
+            // The folder that's listed is the one whose permissions are
+            // kept. One that can't be opened is saved empty, and said so.
+            match self.disk.dir(path).and_then(|d| d.metadata()) {
+                Ok(m) => base = entry(&m),
+                Err(e) if is_swapped(&e) && !last => return Ok(false),
+                Err(_) => {}
+            }
+            // Folders keep neither: their change time moves with every
+            // file added or removed, and their node is compared anyway.
+            let dir_meta = Entry { kind: Kind::Dir, ino: None, ctime_ns: None, ..base };
+            let sub = self.walk_dir(path, child_rel, prev_subs, Some(dir_meta.clone()))?;
+            self.disk.forget(path);
+            self.stats.dirs += 1;
+            self.push(Entry { subtree: Some(sub), ..dir_meta });
+        } else if ft.is_file() {
+            let mut same = prev.map_or(Same::Changed, |p| same_file(p, &base, meta.len()));
+            // Checking an online-only file would download it, and a cloud
+            // service evicting one moves its change time (macOS flags):
+            // size and modified time decide, as before.
+            if same == Same::Recheck && online_only(&meta) {
+                same = Same::Unchanged;
+            }
+            if same == Same::Unchanged
+                && let Some(p) = prev
+            {
+                self.stats.unchanged += 1;
+                self.count_file(p.size);
+                self.push(kept(p, base));
+                return Ok(true);
+            }
+            // Reading it would download it (the user's choice, 2026-10-17:
+            // skip and say so). Unchanged since the last backup, it was
+            // kept above without being read.
+            if online_only(&meta) {
+                self.stats.online_only += 1;
+                self.skipped.push(format!(
+                    "{child_rel}: online-only (its content is in OneDrive, iCloud or another cloud service, not on this computer); keep it on this device to back it up"
+                ));
+                return Ok(true);
+            }
+            // Nothing to read: one this user can't read is saved too.
+            if same == Same::Changed && meta.len() == 0 {
+                self.count_file(0);
+                self.push(Entry { hash: blake3::hash(b"").to_hex().to_string(), ..base });
+                self.maybe_checkpoint()?;
+                return Ok(true);
+            }
+            let recheck = same == Same::Recheck;
+            let unread = |r: &mut Self, base: Entry, e: io::Error| {
+                match prev.filter(|_| recheck && e.kind() != io::ErrorKind::NotFound) {
+                    // Unreadable now (e.g. a `chmod 000`, the change that
+                    // moved its change time): 0.2.20 kept it without
+                    // reading, so keep the previous version, with the
+                    // parent's inode and change time so the next backup
+                    // checks again.
+                    Some(p) => {
+                        r.stats.warnings.push(format!("{child_rel}: couldn't read it to check for changes ({e}); kept the previous version"));
+                        r.count_file(p.size);
+                        r.push(Entry { ino: p.ino, ctime_ns: p.ctime_ns, ..kept(p, base) });
+                    }
+                    None => r.skipped.push(format!("{child_rel}: {e}")),
+                }
+            };
+            // Opened once: what's read, and the permissions and times saved
+            // with it, are the same file's (security audit run 5, R5-F5).
+            let (mut file, now) = match self.disk.file(path, false).and_then(|f| f.metadata().map(|m| (f, m))) {
+                Ok(o) => o,
+                Err(e) if is_swapped(&e) => {
+                    if last {
+                        self.skipped.push(format!("{child_rel}: {e}"));
+                    }
+                    return Ok(last);
+                }
+                Err(e) => {
+                    self.stats.rechecked += u64::from(recheck);
+                    unread(self, base, e);
+                    return Ok(true);
+                }
+            };
+            if (Id::of(&now), now.len(), mtime(&now)) != (Id::of(&meta), meta.len(), mtime(&meta)) {
+                if !last {
+                    return Ok(false);
+                }
+                (base, same) = (entry(&now), Same::Changed);
+            }
+            // Read it again; the same content keeps the parent's bytes
+            // (small files aren't deduplicated, so `store_file` would
+            // pack them again).
+            if same == Same::Recheck
+                && let Some(p) = prev
+            {
+                self.stats.rechecked += 1;
+                match hash_open(&mut file, now.len()) {
+                    Ok(h) if h.to_hex().as_str() == p.hash => {
+                        self.stats.rechecked_same += 1;
+                        self.count_file(p.size);
+                        self.push(kept(p, base));
+                        return Ok(true);
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        unread(self, base, e);
+                        return Ok(true);
+                    }
+                }
+            }
+            match self.store_file(&mut file, now.len(), prev) {
+                Ok(Stored { hash, size, extents, chunks }) => {
+                    self.count_file(size);
+                    self.push(Entry { hash, size, extents, chunks, ..base });
+                    self.maybe_checkpoint()?;
+                }
+                // Earlier files point into the block: the run can't go on.
+                Err(e) if e.downcast_ref::<BlockFailed>().is_some() => return Err(e),
+                Err(e) => self.skipped.push(format!("{child_rel}: {e:#}")),
+            }
+        } else if ft.is_symlink() {
+            // The link itself, never what it points at. Its own
+            // permissions, attributes and IDs aren't kept: restoring them
+            // would go through the link to its target.
+            let depth = child_rel.split('/').count() - 1;
+            match link_of(|| self.disk.read_link(path), path, &meta, depth) {
+                Ok(LinkOf::Link(link)) => {
+                    self.stats.links += 1;
+                    self.push(Entry { mode: None, attrs: None, ino: None, ctime_ns: None, link: Some(link), ..base });
+                }
+                Ok(LinkOf::Junction) if windows_own(&meta) => self.stats.excluded += 1,
+                Ok(LinkOf::Junction) => {
+                    self.skipped.push(format!("{child_rel}: a junction (a Windows folder link); junctions are not backed up"))
+                }
+                Err(e) => self.skipped.push(format!("{child_rel}: a link: {e}")),
+            }
+        } else {
+            self.skipped.push(format!("{child_rel}: not a regular file"));
+        }
+        Ok(true)
     }
 
     fn push(&mut self, e: Entry) {
@@ -841,8 +900,10 @@ impl Walker<'_> {
     /// A new or changed file: its bytes are packed unless the same content
     /// is already stored. A changed file (`prev` is its previous version) of
     /// [`CHUNK_MIN_FILE`] or more is chunked, keeping the parts unchanged
-    /// since `prev` when [`worth_reusing`] says so.
-    fn store_file(&mut self, path: &Path, size: u64, prev: Option<&Entry>) -> Result<Stored> {
+    /// since `prev` when [`worth_reusing`] says so. Every pass reads the same
+    /// open file, and no more than the `size` it had when it was opened (it
+    /// may be growing, or never end).
+    fn store_file(&mut self, file: &mut File, size: u64, prev: Option<&Entry>) -> Result<Stored> {
         if size == 0 {
             return Ok(Stored { hash: blake3::hash(b"").to_hex().to_string(), size: 0, extents: Vec::new(), chunks: Vec::new() });
         }
@@ -855,7 +916,7 @@ impl Walker<'_> {
         // With a previous chunk list, a first pass decides whether reuse is
         // worth it, and gives the hash for the dedup check too.
         let first = match &plan {
-            Some(_) => Some(chunk_file(path)?),
+            Some(_) => Some(chunk_file(file, size)?),
             None => None,
         };
         if size >= min {
@@ -864,7 +925,7 @@ impl Walker<'_> {
         if size >= min && self.index.sizes.contains(&size) {
             let hash = match &first {
                 Some((_, h)) => *h,
-                None => hash_file(path)?,
+                None => hash_open(file, size)?,
             };
             if let Some((extents, chunks, from)) = self.index.lookup(&hash, size, &mut self.reader)?
                 && (!from.needs_pin() || self.pin_all(&extents))
@@ -894,9 +955,9 @@ impl Walker<'_> {
                 (Some(plan), Some((chunks, _))) if worth_reusing(&plan, chunks, self.opts.block_len) => Some(plan),
                 _ => None,
             };
-            self.data.pack_chunked(path, reuse.as_ref())?
+            self.data.pack_chunked(file, size, reuse.as_ref())?
         } else {
-            let (hash, read, extents) = self.data.pack_file(path)?;
+            let (hash, read, extents) = self.data.pack_file(file, size)?;
             Packed { hash, read, reused: 0, extents, chunks: Vec::new() }
         };
         let (hash, read, extents, chunks) = (packed.hash, packed.read, packed.extents, packed.chunks);
@@ -953,9 +1014,11 @@ fn display(rel: &str) -> &str {
     if rel.is_empty() { "." } else { rel }
 }
 
-pub(crate) fn hash_file(path: &Path) -> io::Result<blake3::Hash> {
+/// The hash of an open file's first `len` bytes, or of all it has.
+pub(crate) fn hash_open(f: &mut File, len: u64) -> io::Result<blake3::Hash> {
+    f.seek(SeekFrom::Start(0))?;
     let mut h = blake3::Hasher::new();
-    h.update_reader(File::open(path)?)?;
+    h.update_reader(f.take(len))?;
     Ok(h.finalize())
 }
 
@@ -1178,10 +1241,10 @@ impl<'s> DataPacker<'s> {
     }
 
     /// Returns the hash of the bytes actually read, how many, and where they went.
-    fn pack_file(&mut self, path: &Path) -> Result<(blake3::Hash, u64, Vec<Extent>)> {
-        let mut file = File::open(path)?;
+    fn pack_file(&mut self, file: &mut File, size: u64) -> Result<(blake3::Hash, u64, Vec<Extent>)> {
+        file.seek(SeekFrom::Start(0))?;
         let mut buf = std::mem::take(&mut self.buf);
-        let result = self.pack_from(&mut file, &mut buf);
+        let result = self.pack_from(&mut file.take(size), &mut buf);
         self.buf = buf;
         result
     }
@@ -1209,11 +1272,12 @@ impl<'s> DataPacker<'s> {
     /// reading it once. With `reuse`, a chunk whose length and hash match a
     /// chunk of the previous version becomes a slice of that version's
     /// extents instead of being packed again.
-    fn pack_chunked(&mut self, path: &Path, reuse: Option<&ReusePlan>) -> Result<Packed> {
+    fn pack_chunked(&mut self, file: &mut File, size: u64, reuse: Option<&ReusePlan>) -> Result<Packed> {
         let mut hasher = blake3::Hasher::new();
         let (mut extents, mut chunks) = (Vec::new(), Vec::new());
         let (mut read, mut reused) = (0u64, 0u64);
-        for c in chunker(File::open(path)?) {
+        file.seek(SeekFrom::Start(0))?;
+        for c in chunker(file.take(size)) {
             let c = c.map_err(io::Error::from)?;
             let len = c.data.len() as u64;
             hasher.update(&c.data);
@@ -1326,10 +1390,11 @@ fn chunker<R: Read>(r: R) -> fastcdc::v2020::StreamCDC<R> {
 }
 
 /// A file's chunks and hash, without packing it.
-fn chunk_file(path: &Path) -> Result<(Vec<Chunk>, blake3::Hash)> {
+fn chunk_file(file: &mut File, size: u64) -> Result<(Vec<Chunk>, blake3::Hash)> {
     let mut hasher = blake3::Hasher::new();
     let mut chunks = Vec::new();
-    for c in chunker(File::open(path)?) {
+    file.seek(SeekFrom::Start(0))?;
+    for c in chunker(file.take(size)) {
         let c = c.map_err(io::Error::from)?;
         hasher.update(&c.data);
         chunks.push(Chunk(c.data.len() as u64, hex::encode(&blake3::hash(&c.data).as_bytes()[..16])));
@@ -1471,6 +1536,94 @@ fn end_extent(extents: &mut [Extent], sink: &mut dyn BlockSink) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    type Hook = Box<dyn FnMut(&Path)>;
+    thread_local! {
+        static LOOKED_AT: std::cell::RefCell<Option<Hook>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// Called between looking at an entry and opening it.
+    pub(super) fn looked_at(p: &Path) {
+        // Taken out while it runs, so it may do anything.
+        let hook = LOOKED_AT.take();
+        if let Some(mut h) = hook {
+            h(p);
+            LOOKED_AT.set(Some(h));
+        }
+    }
+
+    /// Security audit run 5, R5-F5: what's opened can be another thing than
+    /// what was looked at. The swap is made at that very moment, each time.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_swapped_as_it_is_opened_is_never_read_through_a_link() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        let (shared, out) = (root.join("shared"), root.join("out"));
+        fs::create_dir_all(shared.join("dir")).unwrap();
+        fs::create_dir_all(root.join("home")).unwrap();
+        fs::write(root.join("home/key"), b"OWNER KEY").unwrap();
+        fs::write(shared.join("dir/key"), b"decoy").unwrap();
+        for n in ["link", "saved", "busy", "calm"] {
+            fs::write(shared.join(n), n).unwrap();
+        }
+        let (r, key) = (root.clone(), MasterKey::generate());
+        let (mut saves, mut saved) = (0, false);
+        LOOKED_AT.set(Some(Box::new(move |p| {
+            let home = r.join("home");
+            let anew = |text: String, mode| {
+                fs::write(r.join("new"), text).unwrap();
+                fs::set_permissions(r.join("new"), fs::Permissions::from_mode(mode)).unwrap();
+                fs::rename(r.join("new"), p).unwrap();
+            };
+            match p.file_name().unwrap().to_str().unwrap() {
+                "link" if !p.is_symlink() => {
+                    fs::remove_file(p).unwrap();
+                    symlink(home.join("key"), p).unwrap();
+                }
+                "dir" if !p.is_symlink() => {
+                    fs::rename(p, r.join("moved")).unwrap();
+                    symlink(&home, p).unwrap();
+                }
+                // As an editor saves: once, and over and over.
+                "saved" if !saved => {
+                    saved = true;
+                    anew("saved anew".into(), 0o600);
+                }
+                "busy" => {
+                    saves += 1;
+                    anew(format!("busy {}", "x".repeat(saves)), 0o640);
+                }
+                _ => {}
+            }
+        })));
+        let repo = Repo::open(root.join("repo")).unwrap();
+        let (_, h, st) = backup(&repo, &key, &shared, &BackupOptions::default(), 1_790_000_000).unwrap();
+        LOOKED_AT.set(None);
+        crate::restore(&repo, &key, &h, &out, None).unwrap();
+        assert_eq!(fs::read_link(out.join("link")).unwrap(), root.join("home/key"), "backed up as the link it is now");
+        assert_eq!(fs::read_link(out.join("dir")).unwrap(), root.join("home"));
+        let got = |n: &str| (fs::read_to_string(out.join(n)).unwrap(), fs::metadata(out.join(n)).unwrap().permissions().mode() & 0o777);
+        assert_eq!(got("saved"), ("saved anew".into(), 0o600));
+        assert!(got("busy").0.starts_with("busy x") && got("busy").1 == 0o640, "always changing: saved as it was opened");
+        assert_eq!(got("calm").0, "calm");
+        assert_eq!((st.skipped, st.links), (0, 2), "{h:?}");
+    }
+
+    /// A file that grows while it's read, or never ends, is saved at the
+    /// size it had when it was opened.
+    #[test]
+    fn a_growing_file_is_read_to_the_size_it_had() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("log");
+        fs::write(&p, b"0123456789").unwrap();
+        let mut f = File::open(&p).unwrap();
+        io::Write::write_all(&mut fs::OpenOptions::new().append(true).open(&p).unwrap(), b"more").unwrap();
+        assert_eq!(hash_open(&mut f, 10).unwrap(), blake3::hash(b"0123456789"));
+        assert_eq!(chunk_file(&mut f, 10).unwrap().1, blake3::hash(b"0123456789"));
+        assert_eq!(hash_open(&mut f, u64::MAX).unwrap(), blake3::hash(b"0123456789more"));
+    }
 
     fn file(size: u64, mtime: i64, ino: Option<u64>, ctime_ns: Option<i64>) -> Entry {
         Entry {

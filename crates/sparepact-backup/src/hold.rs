@@ -198,7 +198,7 @@ impl Walk<'_> {
                 self.p.files += 1;
                 self.p.bytes += meta.len();
             } else if ft.is_symlink()
-                && let Ok(LinkOf::Link(link)) = link_of(&path, &meta, rel.split('/').filter(|p| !p.is_empty()).count())
+                && let Ok(LinkOf::Link(link)) = link_of(|| fs::read_link(&path), &path, &meta, rel.split('/').filter(|p| !p.is_empty()).count())
             {
                 here.insert(name.to_string());
                 // What a backup stores for a link: its target and its time.

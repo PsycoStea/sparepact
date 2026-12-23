@@ -19,10 +19,17 @@
 //! ([`restore_choosing`], [`Keep`]); [`restore`] keeps both. Renames,
 //! choices, failures and warnings are written to [`NOTES_NAME`] in the
 //! restore folder.
+//!
+//! Another user of the computer may be able to rename things in the restore
+//! folder. Nothing below it is reached through a link, and what's written,
+//! checked and given its permissions is the file or folder this restore made
+//! ([`Beneath`]); one that isn't there any more is listed in `failed`. Files
+//! and folders are private to this user until they get the backup's
+//! permissions (security audit run 5).
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{self, Seek as _, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
@@ -33,7 +40,8 @@ use anyhow::{Context, Result, bail};
 use sparepact_core::MasterKey;
 
 use crate::{
-    backup::hash_file,
+    backup::hash_open,
+    beneath::{Beneath, Id, is_swapped},
     fsmeta::{as_stored, os_target},
     names::{Clash, Folder, Placed, Rules, numbered},
     repo::{Repo, SnapshotIndex},
@@ -157,6 +165,10 @@ pub struct RestoreStats {
     /// Symbolic links in place as backed up, made or already there (not in
     /// `files`).
     pub links: u64,
+    /// Files restored without the setuid or setgid permission they had: a
+    /// restored file belongs to whoever restores it, so it would let others
+    /// act as this user (security audit run 5, R5-F1).
+    pub setid_dropped: u64,
 }
 
 impl RestoreStats {
@@ -172,6 +184,9 @@ impl RestoreStats {
         }
         if self.not_chosen > 0 {
             out.push(format!("{} not restored: you kept the other file", self.not_chosen));
+        }
+        if self.setid_dropped > 0 {
+            out.push(format!("{} restored without the permission to run as its owner or group (setuid, setgid)", self.setid_dropped));
         }
         out.extend(self.renamed.iter().map(|r| format!("renamed {r}")));
         out.extend(self.choices.iter().cloned());
@@ -243,10 +258,10 @@ pub enum Keep {
 pub struct Scan {
     pub conflicts: Vec<Conflict>,
     rules: Rules,
-    /// Files in the restore folder that hold a backup file's content, with
-    /// their size and modified time when they were hashed: the restore
-    /// trusts them while those haven't changed, rather than hashing again.
-    same: HashMap<PathBuf, (u64, Option<SystemTime>)>,
+    /// Files in the restore folder that hold a backup file's content, as
+    /// they were when they were hashed: the restore trusts them while they
+    /// haven't changed, rather than hashing again.
+    same: HashMap<PathBuf, Seen>,
 }
 
 /// Restores a snapshot, or just the file or folder at `include` (a relative
@@ -366,10 +381,13 @@ pub fn restore_choosing_watched<S: BlockStore, I: SnapshotIndex>(
     run(repo, key, header, target, include, scan.rules, mode, BATCH_FILES, progress).map(|(s, _)| s)
 }
 
+/// A file as it was when it was hashed: which one, its size and modified time.
+type Seen = (Id, u64, Option<SystemTime>);
+
 #[derive(Default)]
 struct Check {
     conflicts: Vec<Conflict>,
-    same: HashMap<PathBuf, (u64, Option<SystemTime>)>,
+    same: HashMap<PathBuf, Seen>,
 }
 
 enum Mode {
@@ -379,7 +397,7 @@ enum Mode {
         /// By the backup file's snapshot path.
         answers: HashMap<String, (Keep, Conflict)>,
         /// From a scan: files known to hold a backup file's content.
-        known: Option<HashMap<PathBuf, (u64, Option<SystemTime>)>>,
+        known: Option<HashMap<PathBuf, Seen>>,
     },
 }
 
@@ -399,7 +417,18 @@ fn run<S: BlockStore, I: SnapshotIndex>(
     let mut reader = TreeReader::new(store, key);
     // A check writes nothing: only a restore counts.
     let progress = progress.filter(|_| matches!(mode, Mode::Restore { .. }));
+    if matches!(mode, Mode::Restore { .. }) {
+        fs::create_dir_all(target)?;
+    }
+    let disk = match Beneath::new(target) {
+        Ok(d) => Some(d),
+        // A check, before the folder exists.
+        Err(e) if e.kind() == io::ErrorKind::NotFound && matches!(mode, Mode::Check(_)) => None,
+        Err(e) => return Err(e).with_context(|| format!("opening {}", target.display())),
+    };
     let mut r = Restorer {
+        disk,
+        usual: None,
         store,
         key,
         rules,
@@ -408,14 +437,12 @@ fn run<S: BlockStore, I: SnapshotIndex>(
         jobs: BTreeMap::new(),
         stats: RestoreStats::default(),
         dir_meta: Vec::new(),
+        passed: Vec::new(),
         replacing: HashSet::new(),
         batch_files: batch_files.max(1),
         progress,
         left: Vec::new(),
     };
-    if !r.checking() {
-        fs::create_dir_all(target)?;
-    }
 
     match include.map(|s| s.trim_matches('/')).filter(|s| !s.is_empty()) {
         None => r.visit_dir(&mut reader, &header.root, target, "")?,
@@ -435,19 +462,17 @@ fn run<S: BlockStore, I: SnapshotIndex>(
                 }
                 let snap = parts[..i].join("/");
                 let mut names = r.folder(&dir)?;
-                let Some((path, e, replace)) = r.place(&mut names, &dir, &snap, vec![e]).pop() else { break };
-                match e.kind {
-                    Kind::File if e.link.is_some() => r.link_made(&path, &e),
-                    Kind::File => r.add_file(path, e, replace)?,
-                    Kind::Dir if last => {
-                        let sub = e.subtree.clone().context("folder entry has no node")?;
-                        r.visit_dir(&mut reader, &sub, &path, inc)?;
-                        r.stats.dirs += 1;
-                        r.dir_meta.push((path, e));
-                    }
+                let Some(p) = r.place(&mut names, &dir, &snap, vec![e]).pop() else { break };
+                match p.entry.kind {
+                    Kind::File if p.entry.link.is_some() => r.link_made(&p.path, &p.entry),
+                    Kind::File => r.add_file(p)?,
+                    Kind::Dir if last => r.enter_dir(&mut reader, p, inc)?,
+                    // Only on the way to what was asked for: its own
+                    // permissions and time aren't restored.
                     Kind::Dir => {
-                        node_ref = e.subtree.context("folder entry has no node")?;
-                        dir = path;
+                        r.passed.extend(p.made.map(|_| p.path.clone()));
+                        node_ref = p.entry.subtree.context("folder entry has no node")?;
+                        dir = p.path;
                     }
                 }
             }
@@ -463,7 +488,7 @@ fn run<S: BlockStore, I: SnapshotIndex>(
     r.flush()?;
     let s = &r.stats;
     if !(s.renamed.is_empty() && s.choices.is_empty() && s.failed.is_empty() && s.warnings.is_empty()) {
-        match write_notes(target, header, include, s) {
+        match write_notes(r.disk(), target, header, include, s) {
             Ok(p) => r.stats.notes = Some(p),
             Err(err) => r.stats.warnings.push(format!("couldn't write {NOTES_NAME:?} in {}: {err}", target.display())),
         }
@@ -471,33 +496,49 @@ fn run<S: BlockStore, I: SnapshotIndex>(
     // Folder timestamps and permissions last: writing files inside a folder
     // would change its modified time, and a read-only folder would block them.
     // Not fatal: the files themselves are fine.
-    for (path, e) in &r.dir_meta {
-        if let Err(err) = set_metadata(path, e) {
-            r.stats.warnings.push(format!("{}: couldn't restore folder timestamp/permissions: {err}", path.display()));
+    for Placement { path, entry: e, made, .. } in std::mem::take(&mut r.dir_meta) {
+        let usual = made.and_then(|_| r.usual_mode(&e));
+        let set = r.disk().dir(&path).and_then(|d| set_metadata(&d, &e, usual).map(|()| d));
+        match set {
+            Ok(d) => r.attrs_on(&d, &path, &e),
+            Err(err) => r.stats.warnings.push(format!("{}: couldn't restore folder timestamp/permissions: {err}", path.display())),
         }
-        if let Err(err) = set_attrs(path, e) {
-            r.stats.warnings.push(format!("{}: couldn't restore its attributes: {err}", path.display()));
+    }
+    for path in std::mem::take(&mut r.passed) {
+        let (_, usual) = r.usual_modes();
+        if let Err(err) = r.disk().dir(&path).and_then(|d| set_mode(&d, usual)) {
+            r.stats.warnings.push(format!("{}: couldn't set the folder's permissions: {err}", path.display()));
         }
     }
     Ok((r.stats, None))
 }
 
-/// A file restored beside the one it will replace, once it's verified.
-struct Pending {
+/// Where an entry of the backup went.
+struct Placement {
     path: PathBuf,
     entry: Entry,
+    /// The file it replaces once it's verified (it's restored beside it).
     replace: Option<PathBuf>,
+    /// Which file or folder this restore made there. `None`: a folder that
+    /// was there already, a link, or a check.
+    made: Option<Id>,
 }
 
 struct Restorer<'s> {
+    /// The restore folder; `None` only for a check before it exists.
+    disk: Option<Beneath>,
+    /// The permissions a new file and a new folder usually get here, once asked.
+    usual: Option<(u32, u32)>,
     store: &'s dyn BlockStore,
     key: &'s MasterKey,
     rules: Rules,
     mode: Mode,
-    batch: Vec<Pending>,
+    batch: Vec<Placement>,
     jobs: BTreeMap<String, Vec<Job>>,
     stats: RestoreStats,
-    dir_meta: Vec<(PathBuf, Entry)>,
+    dir_meta: Vec<Placement>,
+    /// Folders made only on the way to the item asked for.
+    passed: Vec<PathBuf>,
     /// Files being replaced with the backup's: each by one file only.
     replacing: HashSet<PathBuf>,
     /// Files per batch (about): [`BATCH_FILES`] outside tests.
@@ -512,12 +553,56 @@ impl Restorer<'_> {
         matches!(self.mode, Mode::Check(_))
     }
 
+    /// The restore folder, when there surely is one.
+    fn disk(&self) -> &Beneath {
+        self.disk.as_ref().expect("a restore has its folder open")
+    }
+
+    fn usual_modes(&mut self) -> (u32, u32) {
+        if self.usual.is_none() {
+            // Can't tell: private is the safe guess.
+            self.usual = Some(self.disk().usual_modes().unwrap_or((0o600, 0o700)));
+        }
+        self.usual.expect("just set")
+    }
+
+    /// The permissions for a new entry whose backup has none (from Windows).
+    fn usual_mode(&mut self, e: &Entry) -> Option<u32> {
+        if cfg!(windows) || e.mode.is_some() {
+            return None;
+        }
+        let (file, dir) = self.usual_modes();
+        Some(if e.kind == Kind::Dir { dir } else { file })
+    }
+
     /// The names already in `dir`. A check walks folders the restore would
     /// create: none there yet, so nothing in them.
     fn folder(&self, dir: &Path) -> Result<Folder> {
-        match Folder::read(self.rules, dir) {
-            Err(e) if self.checking() && e.kind() == io::ErrorKind::NotFound => Ok(Folder::new(self.rules, [])),
-            r => r.with_context(|| format!("reading {}", dir.display())),
+        let there = match self.disk.as_ref().map(|d| d.list(dir)) {
+            None => Vec::new(),
+            Some(Err(e)) if self.checking() && e.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Some(r) => r.with_context(|| format!("reading {}", dir.display()))?,
+        };
+        // A name that isn't UTF-8 can't clash with a snapshot name, which always is.
+        Ok(Folder::new(self.rules, there.iter().filter_map(|(n, d)| Some((n.to_str()?, *d)))))
+    }
+
+    /// Restores what's in the folder `p`, just placed; `snap` is its path in
+    /// the snapshot.
+    fn enter_dir(&mut self, reader: &mut TreeReader, p: Placement, snap: &str) -> Result<()> {
+        let sub = p.entry.subtree.clone().context("folder entry has no node")?;
+        match self.visit_dir(reader, &sub, &p.path, snap) {
+            Ok(()) => {
+                self.stats.dirs += 1;
+                self.dir_meta.push(p);
+                Ok(())
+            }
+            // Taken away since it was placed: the rest carries on.
+            Err(e) if e.downcast_ref::<io::Error>().is_some_and(is_swapped) => {
+                self.stats.failed.push(format!("{}: folder not restored: {e:#}", p.path.display()));
+                Ok(())
+            }
+            Err(e) => Err(e),
         }
     }
 
@@ -525,15 +610,13 @@ impl Restorer<'_> {
     fn visit_dir(&mut self, reader: &mut TreeReader, r: &NodeRef, dir: &Path, snap: &str) -> Result<()> {
         let node: Node = reader.read(r)?;
         let mut names = self.folder(dir)?;
-        for (path, e, replace) in self.place(&mut names, dir, snap, node.entries) {
-            match e.kind {
-                Kind::File if e.link.is_some() => self.link_made(&path, &e),
-                Kind::File => self.add_file(path, e, replace)?,
+        for p in self.place(&mut names, dir, snap, node.entries) {
+            match p.entry.kind {
+                Kind::File if p.entry.link.is_some() => self.link_made(&p.path, &p.entry),
+                Kind::File => self.add_file(p)?,
                 Kind::Dir => {
-                    let sub = e.subtree.clone().context("folder entry has no node")?;
-                    self.visit_dir(reader, &sub, &path, &join(snap, &e.name))?;
-                    self.stats.dirs += 1;
-                    self.dir_meta.push((path, e));
+                    let snap = join(snap, &p.entry.name);
+                    self.enter_dir(reader, p, &snap)?;
                 }
             }
         }
@@ -545,7 +628,7 @@ impl Restorer<'_> {
     /// the rest named and created. Returns what was created (a check: what
     /// would be) with its path, and for a file that replaces another, that
     /// file's path.
-    fn place(&mut self, names: &mut Folder, dir: &Path, snap: &str, entries: Vec<Entry>) -> Vec<(PathBuf, Entry, Option<PathBuf>)> {
+    fn place(&mut self, names: &mut Folder, dir: &Path, snap: &str, entries: Vec<Entry>) -> Vec<Placement> {
         let mut rest = Vec::new();
         for e in entries {
             match self.already_there(names, dir, &e) {
@@ -632,8 +715,8 @@ impl Restorer<'_> {
                 }
                 first
             });
-            if let Some(path) = self.create(names, dir, &e, placed, target.is_some()) {
-                out.push((path, e, target));
+            if let Some((path, made)) = self.create(names, dir, &e, placed, target.is_some()) {
+                out.push(Placement { path, entry: e, replace: target, made });
             }
         }
         out
@@ -644,19 +727,19 @@ impl Restorer<'_> {
     /// them would go through the link to its target.
     fn link_made(&mut self, path: &Path, e: &Entry) {
         let Some(l) = e.link.as_ref().filter(|_| !self.checking()) else { return };
-        if !same_link(path, l) {
+        if !same_link(self.disk(), path, l) {
             self.stats.failed.push(format!("{}: the link made doesn't point where the backup's did", path.display()));
             return;
         }
         self.stats.links += 1;
-        if let Err(err) = modified(e).and_then(|t| set_link_time(path, t)) {
+        if let Err(err) = modified(e).and_then(|t| set_link_time(self.disk(), path, t)) {
             self.stats.warnings.push(format!("{}: couldn't restore the link's modified time: {err}", path.display()));
         }
     }
 
     /// The entry's attributes on its final file; one that can't be set is a warning.
-    fn attrs_on(&mut self, path: &Path, e: &Entry) {
-        if let Err(err) = set_attrs(path, e) {
+    fn attrs_on(&mut self, f: &File, path: &Path, e: &Entry) {
+        if let Err(err) = set_attrs(f, e) {
             self.stats.warnings.push(format!("{}: couldn't restore its attributes: {err}", path.display()));
         }
     }
@@ -677,27 +760,37 @@ impl Restorer<'_> {
 
     /// The name in `dir` of a file of the folder that holds the backup file
     /// `e`'s content: its own name on this disk, or an earlier restore's
-    /// `name (2)`. Hashed, unless a scan already did and the file's size and
-    /// modified time haven't changed since.
+    /// `name (2)`. Hashed, unless a scan already did and it's still that
+    /// file, with its size and modified time. A link to such a file isn't one.
     fn already_there(&mut self, names: &Folder, dir: &Path, e: &Entry) -> Option<String> {
+        let disk = self.disk.as_ref()?;
         if let Some(l) = &e.link {
-            return names.existing_files(&e.name).into_iter().find(|n| same_link(&dir.join(n), l)).map(str::to_owned);
+            return names.existing_files(&e.name).into_iter().find(|n| same_link(disk, &dir.join(n), l)).map(str::to_owned);
         }
         if e.kind != Kind::File {
             return None;
         }
         for name in names.existing_files(&e.name) {
             let path = dir.join(name);
-            let Ok(m) = fs::metadata(&path) else { continue };
+            let Ok(m) = fs::symlink_metadata(&path) else { continue };
             // An online-only file there isn't read: that would download it.
             if !m.is_file() || m.len() != e.size || crate::fsmeta::online_only(&m) {
                 continue;
             }
-            let seen = (m.len(), m.modified().ok());
-            let same = match &self.mode {
-                Mode::Restore { known: Some(known), .. } => known.get(&path) == Some(&seen),
-                _ => hash_file(&path).is_ok_and(|h| h.to_hex().as_str() == e.hash),
+            // From here on, the open file: the name may be another's by now.
+            let Ok(mut f) = disk.file(&path, false) else { continue };
+            let Ok(m) = f.metadata() else { continue };
+            let seen = (Id::of(&m), m.len(), m.modified().ok());
+            let known = match &self.mode {
+                Mode::Restore { known: Some(known), .. } => match known.get(&path) {
+                    Some(k) if *k == seen => Some(true),
+                    // Changed since: looked at again.
+                    Some(_) => None,
+                    None => Some(false),
+                },
+                _ => None,
             };
+            let same = known.unwrap_or_else(|| hash_open(&mut f, u64::MAX).is_ok_and(|h| h.to_hex().as_str() == e.hash));
             if same {
                 if let Mode::Check(check) = &mut self.mode {
                     check.same.insert(path, seen);
@@ -713,7 +806,7 @@ impl Restorer<'_> {
     /// listed in `failed`; nothing of it is queued. A check creates nothing.
     /// `replacing`: the file goes beside the one it replaces, so its number
     /// isn't a rename.
-    fn create(&mut self, names: &mut Folder, dir: &Path, e: &Entry, placed: Result<Placed, &str>, replacing: bool) -> Option<PathBuf> {
+    fn create(&mut self, names: &mut Folder, dir: &Path, e: &Entry, placed: Result<Placed, &str>, replacing: bool) -> Option<(PathBuf, Option<Id>)> {
         let is_dir = e.kind == Kind::Dir;
         let what = if is_dir { "folder" } else if e.link.is_some() { "symbolic link" } else { "file" };
         let mut placed = match placed {
@@ -724,9 +817,14 @@ impl Restorer<'_> {
             }
         };
         if self.checking() {
-            return Some(dir.join(&placed.name));
+            return Some((dir.join(&placed.name), None));
         }
-        if let Err(err) = make(&dir.join(&placed.name), e, placed.merge) {
+        let made = make(self.disk(), &dir.join(&placed.name), e, placed.merge);
+        let mut id = None;
+        if let Ok(i) = &made {
+            id = *i;
+        }
+        if let Err(err) = made {
             // Windows without Developer Mode makes no links for a program that
             // isn't elevated, and the service's agent never is (its token is
             // filtered like a normal sign-in's): a warning, not a failed
@@ -743,8 +841,8 @@ impl Restorer<'_> {
             // or NTFS on Linux and macOS, a network share), and a disk can
             // fold names the probe didn't see folded: one more try.
             let retry = names.retry(&e.name, &placed.name, is_dir);
-            match retry.filter(|p| make(&dir.join(&p.name), e, p.merge).is_ok()) {
-                Some(p) => placed = p,
+            match retry.and_then(|p| Some((make(self.disk(), &dir.join(&p.name), e, p.merge).ok()?, p))) {
+                Some((i, p)) => (id, placed) = (i, p),
                 None => {
                     let inside = if is_dir { "; nothing inside it was restored" } else { "" };
                     self.stats.failed.push(format!("{}: {what} not restored: {err}{inside}", shown(dir, &e.name)));
@@ -755,14 +853,15 @@ impl Restorer<'_> {
         if let Some(why) = placed.reason().filter(|_| !replacing) {
             self.stats.renamed.push(format!("{}: restored as {:?} ({why})", shown(dir, &e.name), placed.name));
         }
-        Some(dir.join(&placed.name))
+        Some((dir.join(&placed.name), id))
     }
 
-    /// Queues the byte ranges of a file already created at `path`.
-    fn add_file(&mut self, path: PathBuf, e: Entry, replace: Option<PathBuf>) -> Result<()> {
+    /// Queues the byte ranges of a file already created.
+    fn add_file(&mut self, p: Placement) -> Result<()> {
         if self.checking() {
             return Ok(());
         }
+        let e = &p.entry;
         let new_block = e.extents.first().is_some_and(|x| !self.jobs.contains_key(&x.block));
         if self.batch.len() >= 4 * self.batch_files || (self.batch.len() >= self.batch_files && new_block) {
             self.flush()?;
@@ -778,20 +877,22 @@ impl Restorer<'_> {
             });
             file_offset += x.len;
         }
-        if let Some(p) = self.progress {
-            RestoreProgress::add(&p.planned_files, 1);
-            RestoreProgress::add(&p.planned_bytes, e.size);
+        if let Some(n) = self.progress {
+            RestoreProgress::add(&n.planned_files, 1);
+            RestoreProgress::add(&n.planned_bytes, e.size);
             // Nothing to write: done already.
             if file_offset == 0 {
-                RestoreProgress::add(&p.files, 1);
+                RestoreProgress::add(&n.files, 1);
             }
         }
         self.left.push(file_offset);
-        self.batch.push(Pending { path, entry: e, replace });
+        self.batch.push(p);
         Ok(())
     }
 
     fn flush(&mut self) -> Result<()> {
+        // Files that aren't the ones made any more, and why.
+        let mut lost: HashMap<usize, String> = HashMap::new();
         for (block, mut jobs) in std::mem::take(&mut self.jobs) {
             jobs.sort_by_key(|j| (j.offset, j.file));
             let needed = jobs.iter().map(Job::end).max().unwrap_or(0);
@@ -804,6 +905,8 @@ impl Restorer<'_> {
                     let mut d = Dispatcher {
                         jobs,
                         files: &self.batch,
+                        disk: self.disk.as_ref().expect("a restore has its folder open"),
+                        lost: &mut lost,
                         pos: from.p,
                         first: 0,
                         open: HashMap::new(),
@@ -817,6 +920,8 @@ impl Restorer<'_> {
                     let mut d = Dispatcher {
                         jobs,
                         files: &self.batch,
+                        disk: self.disk.as_ref().expect("a restore has its folder open"),
+                        lost: &mut lost,
                         pos: 0,
                         first: 0,
                         open: HashMap::new(),
@@ -834,40 +939,61 @@ impl Restorer<'_> {
         }
         self.left.clear();
         let _checking = self.progress.map(Checking::new);
-        for Pending { path, entry: e, replace } in std::mem::take(&mut self.batch) {
-            if let Err(err) = set_metadata(&path, &e) {
-                self.stats.warnings.push(format!("{}: couldn't restore its modified time/permissions: {err}", path.display()));
-            }
+        for (i, Placement { path, entry: e, replace, made }) in std::mem::take(&mut self.batch).into_iter().enumerate() {
             self.stats.files += 1;
             self.stats.bytes += e.size;
             if let Some(p) = self.progress {
                 RestoreProgress::add(&p.checked, 1);
             }
-            let problem = match hash_file(&path) {
-                Ok(h) if h.to_hex().as_str() == e.hash => None,
-                Ok(_) => Some("content doesn't match backup".to_string()),
-                Err(err) => Some(err.to_string()),
+            // One handle from the check to the permissions: what was checked
+            // is what gets them.
+            let id = made.expect("a restored file was made");
+            let opened = match lost.remove(&i) {
+                Some(why) => Err(why),
+                None => self.disk().same_file(&path, id, true).map_err(|e| e.to_string()),
+            };
+            let (file, problem) = match opened {
+                Err(why) => (None, Some(why)),
+                Ok(mut f) => match hash_open(&mut f, u64::MAX) {
+                    Ok(h) if h.to_hex().as_str() == e.hash => (Some(f), None),
+                    Ok(_) => (Some(f), Some("content doesn't match backup".to_string())),
+                    Err(err) => (Some(f), Some(err.to_string())),
+                },
+            };
+            if let Some(f) = &file {
+                let usual = self.usual_mode(&e);
+                self.stats.setid_dropped += u64::from(cfg!(unix) && e.mode.is_some_and(|m| m & 0o6000 != 0));
+                if let Err(err) = set_metadata(f, &e, usual) {
+                    self.stats.warnings.push(format!("{}: couldn't restore its modified time/permissions: {err}", path.display()));
+                }
+            }
+            let attrs = |r: &mut Self, at: &Path| {
+                if let Some(f) = &file {
+                    r.attrs_on(f, at, &e);
+                }
             };
             match (problem, replace) {
                 (None, None) => {
                     self.stats.verified += 1;
-                    self.attrs_on(&path, &e);
+                    attrs(self, &path);
                 }
                 (Some(p), None) => self.stats.failed.push(format!("{}: {p}", path.display())),
                 // The file there is only replaced by a verified copy.
                 (Some(p), Some(t)) => {
-                    let _ = fs::remove_file(&path);
+                    if file.is_some() {
+                        let _ = self.disk().remove(&path, false);
+                    }
                     self.stats.failed.push(format!("{}: not replaced, it's as it was: the backup's copy failed: {p}", t.display()));
                 }
                 (None, Some(t)) => {
                     self.stats.verified += 1;
-                    match replace_with(&path, &t) {
+                    match replace_with(self.disk(), &path, &t) {
                         Ok(()) => {
                             self.stats.choices.push(format!("{}: replaced with the backup's, as you chose", t.display()));
-                            self.attrs_on(&t, &e);
+                            attrs(self, &t);
                         }
                         Err(err) => {
-                            self.attrs_on(&path, &e);
+                            attrs(self, &path);
                             let hint = if cfg!(windows) && err.kind() == io::ErrorKind::PermissionDenied {
                                 " (is it open in another program?)"
                             } else {
@@ -890,8 +1016,8 @@ impl Restorer<'_> {
 /// Renames the verified copy `from` over `to`. Windows refuses to replace a
 /// read-only file, which Linux and macOS don't: the user chose to replace
 /// it, so the flag is cleared first, and put back if the rename still fails.
-fn replace_with(from: &Path, to: &Path) -> io::Result<()> {
-    let r = fs::rename(from, to);
+fn replace_with(disk: &Beneath, from: &Path, to: &Path) -> io::Result<()> {
+    let r = disk.rename(from, to);
     #[cfg(windows)]
     if r.is_err()
         && let Ok(m) = fs::metadata(to)
@@ -900,7 +1026,7 @@ fn replace_with(from: &Path, to: &Path) -> io::Result<()> {
         let mut p = m.permissions();
         p.set_readonly(false);
         fs::set_permissions(to, p)?;
-        return fs::rename(from, to).inspect_err(|_| {
+        return disk.rename(from, to).inspect_err(|_| {
             let _ = fs::set_permissions(to, m.permissions());
         });
     }
@@ -917,7 +1043,7 @@ fn conflict(dir: &Path, snap: &str, e: &Entry, clash: &Clash, both_name: &str, p
     let (other, other_size, other_modified, in_backup) = match clash {
         Clash::OnDisk(n) => {
             let path = dir.join(n);
-            let m = fs::metadata(&path).ok();
+            let m = fs::symlink_metadata(&path).ok();
             let modified = m.as_ref().and_then(|m| m.modified().ok()).map(unix_secs);
             (path.display().to_string(), m.map_or(0, |m| m.len()), modified, false)
         }
@@ -963,7 +1089,7 @@ pub fn utc(secs: i64) -> String {
 
 /// Writes the notes file into `target`: what was renamed, chosen, not
 /// restored, and warned about. Never over another file: numbered instead.
-fn write_notes(target: &Path, header: &SnapshotHeader, include: Option<&str>, s: &RestoreStats) -> io::Result<PathBuf> {
+fn write_notes(disk: &Beneath, target: &Path, header: &SnapshotHeader, include: Option<&str>, s: &RestoreStats) -> io::Result<PathBuf> {
     let nl = if cfg!(windows) { "\r\n" } else { "\n" };
     let what = include.map_or("everything".to_string(), |i| format!("{i:?}"));
     let now = unix_secs(SystemTime::now());
@@ -996,7 +1122,7 @@ fn write_notes(target: &Path, header: &SnapshotHeader, include: Option<&str>, s:
     for n in 1.. {
         let name = if n == 1 { NOTES_NAME.to_string() } else { numbered(NOTES_NAME, n, false) };
         let path = target.join(name);
-        match File::create_new(&path) {
+        match disk.create_usual(&path) {
             Ok(mut f) => return f.write_all(t.as_bytes()).map(|()| path),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
@@ -1013,89 +1139,79 @@ fn shown(dir: &Path, name: &str) -> String {
     format!("{}{}{name}", dir.display(), std::path::MAIN_SEPARATOR)
 }
 
-/// Creates a folder, or an empty file of the entry's size. Never overwrites:
-/// a name that's there already is an error, so the caller tries another.
-fn make(path: &Path, e: &Entry, merge: bool) -> io::Result<()> {
+/// Creates a folder, or an empty file of the entry's size, and says which
+/// one it is. Never overwrites: a name that's there already is an error, so
+/// the caller tries another.
+fn make(disk: &Beneath, path: &Path, e: &Entry, merge: bool) -> io::Result<Option<Id>> {
     match e.kind {
-        Kind::Dir if merge => Ok(()),
-        Kind::Dir => fs::create_dir(path),
+        Kind::Dir if merge => Ok(None),
+        Kind::Dir => {
+            disk.create_dir(path)?;
+            Ok(Some(Id::of(&disk.dir(path)?.metadata()?)))
+        }
         Kind::File => match &e.link {
-            Some(l) => make_link(path, l),
-            None => File::create_new(path)?.set_len(e.size),
+            Some(l) => disk.symlink(&os_target(&l.target), path, l.dir).map(|()| None),
+            None => {
+                let f = disk.create_file(path)?;
+                f.set_len(e.size)?;
+                Ok(Some(Id::of(&f.metadata()?)))
+            }
         },
     }
 }
 
-/// Makes the link `l` at `path`. Never overwrites, like `make`.
-fn make_link(path: &Path, l: &Link) -> io::Result<()> {
-    let target = os_target(&l.target);
-    #[cfg(unix)]
-    {
-        let _ = l.dir;
-        std::os::unix::fs::symlink(target, path)
-    }
-    #[cfg(windows)]
-    {
-        if l.dir { std::os::windows::fs::symlink_dir(target, path) } else { std::os::windows::fs::symlink_file(target, path) }
-    }
-}
-
 /// `path` is a link pointing where `l` does.
-fn same_link(path: &Path, l: &Link) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
-        && fs::read_link(path).is_ok_and(|t| t.to_str().is_some_and(|t| as_stored(t) == l.target))
+fn same_link(disk: &Beneath, path: &Path, l: &Link) -> bool {
+    disk.read_link(path).is_ok_and(|t| t.to_str().is_some_and(|t| as_stored(t) == l.target))
 }
 
 /// Sets a link's own modified time, never its target's.
-fn set_link_time(path: &Path, t: SystemTime) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        let c = std::ffi::CString::new(path.as_os_str().as_bytes())?;
-        let (sec, nsec) = match t.duration_since(UNIX_EPOCH) {
-            Ok(d) => (d.as_secs() as i64, i64::from(d.subsec_nanos())),
-            Err(e) => {
-                let d = e.duration();
-                match d.subsec_nanos() {
-                    0 => (-(d.as_secs() as i64), 0),
-                    n => (-(d.as_secs() as i64) - 1, 1_000_000_000 - i64::from(n)),
-                }
+fn set_link_time(disk: &Beneath, path: &Path, t: SystemTime) -> io::Result<()> {
+    let (sec, nsec) = match t.duration_since(UNIX_EPOCH) {
+        Ok(d) => (d.as_secs() as i64, i64::from(d.subsec_nanos())),
+        Err(e) => {
+            let d = e.duration();
+            match d.subsec_nanos() {
+                0 => (-(d.as_secs() as i64), 0),
+                n => (-(d.as_secs() as i64) - 1, 1_000_000_000 - i64::from(n)),
             }
-        };
-        let times = [
-            libc::timespec { tv_sec: 0, tv_nsec: libc::UTIME_OMIT },
-            libc::timespec { tv_sec: sec as libc::time_t, tv_nsec: nsec as _ },
-        ];
-        // SAFETY: `c` is a NUL-terminated path and `times` two timespecs, both
-        // alive for the call.
-        if unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), times.as_ptr(), libc::AT_SYMLINK_NOFOLLOW) } != 0 {
-            return Err(io::Error::last_os_error());
         }
-        Ok(())
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        // FILE_WRITE_ATTRIBUTES; FILE_FLAG_BACKUP_SEMANTICS (a folder link)
-        // and FILE_FLAG_OPEN_REPARSE_POINT (the link, not its target).
-        OpenOptions::new().access_mode(0x100).custom_flags(0x0200_0000 | 0x0020_0000).open(path)?.set_modified(t)
-    }
+    };
+    let times = [
+        libc::timespec { tv_sec: 0, tv_nsec: libc::UTIME_OMIT },
+        libc::timespec { tv_sec: sec as libc::time_t, tv_nsec: nsec as _ },
+    ];
+    disk.set_link_time(path, &times)
 }
 
-/// Sets the modified time and, on Unix, the permissions. Permissions are set
-/// even when the time can't be. Attributes are set separately
-/// ([`set_attrs`]), on the final file only.
-fn set_metadata(path: &Path, e: &Entry) -> io::Result<()> {
+/// Sets the modified time and, on Unix, the permissions: the backup's, or
+/// `usual` for a new entry whose backup has none. Permissions are set even
+/// when the time can't be. A file never gets setuid or setgid back (see
+/// [`RestoreStats::setid_dropped`]); on a folder, setgid only says which
+/// group new files in it get. Attributes are set separately ([`set_attrs`]).
+fn set_metadata(f: &File, e: &Entry, usual: Option<u32>) -> io::Result<()> {
     let time = modified(e).and_then(|t| {
-        set_modified(path, e.kind, t).map_err(|err| refused(err, t))?;
-        held(path, t)
+        f.set_modified(t).map_err(|err| refused(err, t))?;
+        held(f, t)
     });
-    #[cfg(unix)]
-    if let Some(mode) = e.mode {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+    let keep = if e.kind == Kind::Dir { 0o7777 } else { 0o1777 };
+    if let Some(mode) = e.mode.map(|m| m & keep).or(usual) {
+        set_mode(f, mode)?;
     }
     time
+}
+
+fn set_mode(f: &File, mode: u32) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        f.set_permissions(fs::Permissions::from_mode(mode))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (f, mode);
+        Ok(())
+    }
 }
 
 /// The Windows attributes from the backup, set once the file is where it
@@ -1104,11 +1220,11 @@ fn set_metadata(path: &Path, e: &Entry) -> io::Result<()> {
 /// were (other attributes, such as archive, left as they are); elsewhere a
 /// file that was read-only on Windows becomes read-only, and hidden and
 /// system have nothing to map to. A backup from Linux or macOS has none.
-fn set_attrs(path: &Path, e: &Entry) -> io::Result<()> {
+fn set_attrs(f: &File, e: &Entry) -> io::Result<()> {
     let Some(want) = e.attrs.map(|a| a & ATTRS_KEPT) else { return Ok(()) };
     #[cfg(windows)]
     {
-        win::set_attributes(path, want)
+        win::set_attributes(f, want)
     }
     #[cfg(not(windows))]
     {
@@ -1116,9 +1232,9 @@ fn set_attrs(path: &Path, e: &Entry) -> io::Result<()> {
         // backup has none. A folder read-only on Windows only marks a
         // customised folder, so folders are left.
         if want & crate::tree::ATTR_READONLY != 0 && e.mode.is_none() && e.kind == Kind::File {
-            let mut p = fs::metadata(path)?.permissions();
+            let mut p = f.metadata()?.permissions();
             p.set_readonly(true);
-            fs::set_permissions(path, p)?;
+            f.set_permissions(p)?;
         }
         Ok(())
     }
@@ -1176,8 +1292,8 @@ fn refused(err: io::Error, t: SystemTime) -> io::Error {
 /// A disk can store a date it can't hold as another one without an error
 /// (APFS stores dates before 1677-09-21 as that day): read it back. Two
 /// seconds of slack for FAT's two-second steps.
-fn held(path: &Path, t: SystemTime) -> io::Result<()> {
-    let got = fs::metadata(path)?.modified()?;
+fn held(f: &File, t: SystemTime) -> io::Result<()> {
+    let got = f.metadata()?.modified()?;
     let off = got.duration_since(t).unwrap_or_else(|e| e.duration());
     if off > Duration::from_secs(2) {
         return Err(io::Error::other(format!(
@@ -1195,20 +1311,6 @@ fn modified(e: &Entry) -> io::Result<SystemTime> {
     let d = Duration::new(e.mtime_secs.unsigned_abs(), e.mtime_nanos);
     if e.mtime_secs >= 0 { UNIX_EPOCH.checked_add(d) } else { UNIX_EPOCH.checked_sub(d) }
         .ok_or_else(|| io::Error::other("this computer can't hold a date that far back or ahead"))
-}
-
-fn set_modified(path: &Path, kind: Kind, t: SystemTime) -> io::Result<()> {
-    #[cfg(windows)]
-    if kind == Kind::Dir {
-        use std::os::windows::fs::OpenOptionsExt;
-        // Windows opens a folder only with FILE_FLAG_BACKUP_SEMANTICS;
-        // FILE_WRITE_ATTRIBUTES is all setting its time needs.
-        return OpenOptions::new().access_mode(0x100).custom_flags(0x0200_0000).open(path)?.set_modified(t);
-    }
-    let _ = kind;
-    File::open(path)?
-        .set_modified(t)
-        .or_else(|_| OpenOptions::new().write(true).open(path)?.set_modified(t))
 }
 
 #[derive(Clone, Copy)]
@@ -1263,7 +1365,11 @@ impl Drop for Checking<'_> {
 /// file(s) it belongs to. Ranges no file in the batch needs are skipped.
 struct Dispatcher<'a> {
     jobs: Vec<Job>,
-    files: &'a [Pending],
+    files: &'a [Placement],
+    disk: &'a Beneath,
+    /// Files that can't be opened as the ones made any more, and why: their
+    /// ranges are skipped.
+    lost: &'a mut HashMap<usize, String>,
     pos: u64,
     first: usize,
     open: HashMap<usize, File>,
@@ -1296,12 +1402,21 @@ impl Write for Dispatcher<'_> {
         while j < self.jobs.len() && self.jobs[j].offset < end {
             let job = self.jobs[j];
             let (s, e) = (job.offset.max(start), job.end().min(end));
-            if s < e {
+            if s < e && !self.lost.contains_key(&job.file) {
                 let file = match self.open.get_mut(&job.file) {
                     Some(f) => f,
                     None => {
-                        let f = OpenOptions::new().write(true).open(&self.files[job.file].path)?;
-                        self.open.entry(job.file).or_insert(f)
+                        let p = &self.files[job.file];
+                        match self.disk.same_file(&p.path, p.made.expect("a restored file was made"), true) {
+                            Ok(f) => self.open.entry(job.file).or_insert(f),
+                            // Someone took it away; not a fault of the disk.
+                            Err(e) if is_swapped(&e) || matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied) => {
+                                self.lost.insert(job.file, e.to_string());
+                                j += 1;
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        }
                     }
                 };
                 file.seek(SeekFrom::Start(job.file_offset + (s - job.offset)))?;
@@ -1362,17 +1477,18 @@ mod tests {
     fn small_files_are_closed_as_soon_as_they_are_written() {
         let d = tempfile::tempdir().unwrap();
         let n = 2_000;
-        let files: Vec<Pending> = (0..n)
+        let files: Vec<Placement> = (0..n)
             .map(|i| {
                 let path = d.path().join(format!("f{i}"));
-                File::create(&path).unwrap();
-                Pending { path, entry: entry(0), replace: None }
+                let f = File::create(&path).unwrap();
+                Placement { path, entry: entry(0), replace: None, made: Some(Id::of(&f.metadata().unwrap())) }
             })
             .collect();
         // Each file 4 bytes of one block; the last spans two writes.
         let jobs = (0..n).map(|i| Job { offset: 4 * i as u64, len: 4, file: i, file_offset: 0, seek: None }).collect();
         let (progress, mut left) = (RestoreProgress::default(), vec![4; n]);
-        let mut dsp = Dispatcher { jobs, files: &files, pos: 0, first: 0, open: HashMap::new(), left: &mut left, progress: Some(&progress) };
+        let (disk, mut lost) = (Beneath::new(d.path()).unwrap(), HashMap::new());
+        let mut dsp = Dispatcher { jobs, files: &files, disk: &disk, lost: &mut lost, pos: 0, first: 0, open: HashMap::new(), left: &mut left, progress: Some(&progress) };
         let block: Vec<u8> = (0..4 * n).map(|i| (i / 4) as u8).collect();
         dsp.write_all(&block[..4 * n - 2]).unwrap();
         assert_eq!(dsp.open.len(), 1, "only the file still being written stays open");
@@ -1394,10 +1510,10 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         for (name, attrs, ro) in [("ro", Some(crate::tree::ATTR_READONLY | 0x2), true), ("hidden", Some(0x2 | 0x4), false), ("plain", None, false)] {
             let p = d.path().join(name);
-            File::create(&p).unwrap();
+            let f = File::create(&p).unwrap();
             let e = Entry { attrs, ..entry(1_700_000_000) };
-            set_metadata(&p, &e).unwrap();
-            set_attrs(&p, &e).unwrap();
+            set_metadata(&f, &e, None).unwrap();
+            set_attrs(&f, &e).unwrap();
             assert_eq!(fs::metadata(&p).unwrap().permissions().readonly(), ro, "{name}");
         }
     }
@@ -1406,9 +1522,9 @@ mod tests {
     fn a_date_the_disk_stored_as_another_is_reported() {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("f");
-        File::create(&p).unwrap();
+        let p = File::create(p).unwrap();
         let t = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-        set_modified(&p, Kind::File, t).unwrap();
+        p.set_modified(t).unwrap();
         held(&p, t).unwrap();
         held(&p, t + Duration::from_secs(1)).unwrap();
         let err = held(&p, t - Duration::from_secs(400 * 365 * 86_400)).unwrap_err().to_string();
