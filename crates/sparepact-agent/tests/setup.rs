@@ -47,6 +47,9 @@ struct Db {
     /// The account's recovery code.
     code: Option<String>,
     calls: Vec<String>,
+    /// The first try is still on its way: `/v0/account` doesn't know the
+    /// device until another request was refused.
+    late: bool,
 }
 
 struct Fake {
@@ -70,12 +73,13 @@ async fn handle(AxState(f): AxState<Arc<Fake>>, method: Method, uri: Uri, h: Hea
         let known = db.devices.contains_key(&dev);
         match path.as_str() {
             "/v0/health" => (200, format!(r#"{{"status":"ok","coordinator_key":"{}"}}"#, f.key.device_id())),
-            "/v0/account" if known => (200, format!(r#"{{"account_id":"{acct}","has_recovery_code":true,"pending":[]}}"#)),
+            "/v0/account" if known && !db.late => (200, format!(r#"{{"account_id":"{acct}","has_recovery_code":true,"pending":[]}}"#)),
             "/v0/account" => (401, r#"{"error":"unknown or removed device"}"#.into()),
             "/v0/recovery-code" => {
                 db.code = Some(serde_json::from_slice::<SetRecoveryCode>(&body).unwrap().recovery_code);
                 (200, r#"{"pending":null}"#.into())
             }
+            _ if known && std::mem::take(&mut db.late) => (409, r#"{"error":"device is already registered"}"#.into()),
             _ if known => (409, r#"{"error":"device is already registered"}"#.into()),
             "/v0/accounts" => {
                 db.code = serde_json::from_slice::<CreateAccountRequest>(&body).unwrap().recovery_code;
@@ -193,6 +197,27 @@ async fn a_request_that_never_arrived_is_sent_again() {
         let r = run(flow, &dir, &base, &old).await.unwrap();
         assert_eq!(r.kit.map(|k| k.encode()), shown, "{flow}");
         assert!(setup::is_set_up(&dir) && leftovers(&dir).is_empty());
+    }
+}
+
+/// The first request arrives after all, between the second try's question
+/// and its request: refused as a device that exists, it's still finished.
+#[tokio::test]
+async fn a_first_request_that_lands_late_is_not_a_refusal() {
+    for flow in ["create", "join", "recover"] {
+        let (f, base) = fake().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("state");
+        let old = Kit::new(Some(MasterKey::generate()));
+        f.db.lock().unwrap().code = Some(old.code_hex());
+        *f.answer.lock().unwrap() = Answer::Unsigned;
+        let e = run(flow, &dir, &base, &old).await.err().unwrap();
+        let shown = setup::unsure(&e).unwrap().kit.as_ref().map(Kit::encode);
+        *f.answer.lock().unwrap() = Answer::Good;
+        f.db.lock().unwrap().late = true;
+        let r = run(flow, &dir, &base, &old).await.unwrap_or_else(|e| panic!("{flow}: {e:#}"));
+        assert_eq!(r.kit.map(|k| k.encode()), shown, "{flow}");
+        assert!(setup::is_set_up(&dir));
     }
 }
 

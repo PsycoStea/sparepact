@@ -4,7 +4,7 @@
 use std::{
     fs,
     io::{Read, Write},
-    net::{Shutdown, TcpListener, TcpStream},
+    net::{TcpListener, TcpStream},
     path::Path,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -17,7 +17,7 @@ struct Page {
     dir: tempfile::TempDir,
     port: u16,
     secret: String,
-    rt: tokio::runtime::Runtime,
+    _rt: tokio::runtime::Runtime,
 }
 
 fn page() -> Page {
@@ -28,7 +28,7 @@ fn page() -> Page {
     let (router, secret) = app::test_router(dir.path().to_path_buf(), ServiceCtl::channel().0, port).unwrap();
     rt.spawn(app::serve(l, router));
     publish(dir.path(), port);
-    Page { dir, port, secret, rt }
+    Page { dir, port, secret, _rt: rt }
 }
 
 fn publish(dir: &Path, port: u16) {
@@ -88,8 +88,14 @@ fn a_listener_that_is_not_the_agent_never_gets_the_secret() {
                     let answer = if relay {
                         let mut r = connect(to);
                         r.write_all(text.as_bytes()).unwrap();
-                        let n = r.read(&mut buf).unwrap();
-                        buf[..n].to_vec()
+                        // The whole answer: its head and 64 characters.
+                        let mut all = Vec::new();
+                        while all.windows(4).position(|w| w == b"\r\n\r\n").is_none_or(|i| all.len() < i + 4 + 64) {
+                            let n = r.read(&mut buf).unwrap();
+                            assert!(n > 0, "cut off");
+                            all.extend(&buf[..n]);
+                        }
+                        all
                     } else {
                         format!("HTTP/1.1 200 OK\r\nContent-Length: 64\r\n\r\n{}", "0".repeat(64)).into_bytes()
                     };
@@ -157,6 +163,14 @@ fn proof_and_tokens_are_only_for_the_right_question() {
         assert_eq!(status(&ask(p.port, "GET", &format!("/proof?n={bad}"), "", "")), 403, "{bad}");
     }
     assert_eq!(status(&ask(p.port, "POST", "/login-token", "", "")), 403);
+    // A page elsewhere whose name was pointed at this computer.
+    for (method, path) in [("GET", format!("/proof?n={n}")), ("POST", "/login-token".into())] {
+        let mut s = connect(p.port);
+        s.write_all(format!("{method} {path} HTTP/1.1\r\nHost: evil.example:{}\r\nAuthorization: Bearer {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", p.port, p.secret).as_bytes()).unwrap();
+        let mut a = String::new();
+        s.read_to_string(&mut a).unwrap();
+        assert_eq!(status(&a), 403, "{path}");
+    }
     assert_eq!(status(&ask(p.port, "POST", "/login-token", &format!("Authorization: Bearer {n}\r\n"), "")), 403);
 }
 
@@ -255,11 +269,10 @@ fn many_connections_do_not_use_up_the_agents_files() {
     let n = accepted(p.port);
     assert!((60..=64).contains(&n), "{n} accepted");
     for s in &held {
-        let _ = s.shutdown(Shutdown::Both);
+        let _ = s.shutdown(std::net::Shutdown::Both);
     }
     drop(held);
     assert_eq!(status(&ask(p.port, "GET", "/proof?n=x", "", "")), 403, "the page answers again");
-    let _ = &p.rt;
 }
 
 /// For a look with a real browser: serves the page for some minutes and

@@ -156,7 +156,9 @@ fn ask_token(s: TcpStream, port: u16, secret: &str) -> Result<String> {
 
 /// One request on an open connection, which stays open.
 fn call(s: &mut BufReader<TcpStream>, port: u16, method: &str, path: &str, head: &str) -> Result<(u16, String)> {
-    write!(s.get_mut(), "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{head}Content-Length: 0\r\n\r\n")?;
+    // In one piece: `write!` to a socket sends every part by itself.
+    let req = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{head}Content-Length: 0\r\n\r\n");
+    s.get_mut().write_all(req.as_bytes())?;
     let mut lines = s.by_ref().take(16 * 1024);
     let mut line = String::new();
     lines.read_line(&mut line)?;
@@ -285,7 +287,7 @@ fn script_hash(script: &str) -> String {
 pub(super) async fn guard(State(()): State<()>, req: Request, next: Next) -> Response {
     let mut r = match admit(req).await {
         Ok(req) => next.run(req).await,
-        Err(r) => r,
+        Err(why) => why.into_response(),
     };
     let h = r.headers_mut();
     h.insert(header::CONTENT_SECURITY_POLICY, CSP.clone());
@@ -296,7 +298,7 @@ pub(super) async fn guard(State(()): State<()>, req: Request, next: Next) -> Res
     r
 }
 
-async fn admit(req: Request) -> std::result::Result<Request, Response> {
+async fn admit(req: Request) -> std::result::Result<Request, (StatusCode, &'static str)> {
     if matches!(*req.method(), Method::GET | Method::HEAD) {
         return Ok(req);
     }
@@ -306,13 +308,13 @@ async fn admit(req: Request) -> std::result::Result<Request, Response> {
         && site != "same-origin"
         && site != "none"
     {
-        return Err((StatusCode::FORBIDDEN, "sent from another page").into_response());
+        return Err((StatusCode::FORBIDDEN, "sent from another page"));
     }
     let (parts, body) = req.into_parts();
     match tokio::time::timeout(BODY_WAIT, axum::body::to_bytes(body, BODY_MAX)).await {
         Ok(Ok(b)) => Ok(Request::from_parts(parts, b.into())),
-        Ok(Err(_)) => Err(StatusCode::PAYLOAD_TOO_LARGE.into_response()),
-        Err(_) => Err(StatusCode::REQUEST_TIMEOUT.into_response()),
+        Ok(Err(_)) => Err((StatusCode::PAYLOAD_TOO_LARGE, "too large")),
+        Err(_) => Err((StatusCode::REQUEST_TIMEOUT, "too slow")),
     }
 }
 

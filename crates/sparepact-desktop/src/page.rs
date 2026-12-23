@@ -57,7 +57,9 @@ impl Agent {
     }
 
     fn call(&mut self, method: &str, path: &str, head: &str) -> Option<(u16, Vec<u8>)> {
-        write!(self.s.get_mut(), "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{head}Content-Length: 0\r\n\r\n", self.port).ok()?;
+        // In one piece: `write!` to a socket sends every part by itself.
+        let req = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{head}Content-Length: 0\r\n\r\n", self.port);
+        self.s.get_mut().write_all(req.as_bytes()).ok()?;
         answer(&mut self.s)
     }
 }
