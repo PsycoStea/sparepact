@@ -41,7 +41,7 @@ use sparepact_core::MasterKey;
 
 use crate::{
     backup::hash_open,
-    beneath::{Beneath, Id, is_swapped},
+    beneath::{Beneath, Id, taken_away},
     fsmeta::{as_stored, os_target},
     names::{Clash, Folder, Placed, Rules, numbered},
     repo::{Repo, SnapshotIndex},
@@ -445,7 +445,10 @@ fn run<S: BlockStore, I: SnapshotIndex>(
     };
 
     match include.map(|s| s.trim_matches('/')).filter(|s| !s.is_empty()) {
-        None => r.visit_dir(&mut reader, &header.root, target, "")?,
+        None => {
+            let names = r.folder(target)?;
+            r.visit_dir(&mut reader, &header.root, target, "", names)?
+        }
         Some(inc) => {
             let parts: Vec<&str> = inc.split('/').collect();
             let (mut node_ref, mut dir) = (header.root.clone(), target.to_path_buf());
@@ -591,25 +594,26 @@ impl Restorer<'_> {
     /// the snapshot.
     fn enter_dir(&mut self, reader: &mut TreeReader, p: Placement, snap: &str) -> Result<()> {
         let sub = p.entry.subtree.clone().context("folder entry has no node")?;
-        match self.visit_dir(reader, &sub, &p.path, snap) {
-            Ok(()) => {
-                self.stats.dirs += 1;
-                self.dir_meta.push(p);
-                Ok(())
-            }
-            // Taken away since it was placed: the rest carries on.
-            Err(e) if e.downcast_ref::<io::Error>().is_some_and(is_swapped) => {
+        // Only the folder itself: a block missing from the backup is an
+        // error of the same kind, and must end the restore.
+        let names = match self.folder(&p.path) {
+            Ok(n) => n,
+            Err(e) if e.downcast_ref::<io::Error>().is_some_and(taken_away) => {
                 self.stats.failed.push(format!("{}: folder not restored: {e:#}", p.path.display()));
-                Ok(())
+                return Ok(());
             }
-            Err(e) => Err(e),
-        }
+            Err(e) => return Err(e),
+        };
+        self.visit_dir(reader, &sub, &p.path, snap, names)?;
+        self.stats.dirs += 1;
+        self.dir_meta.push(p);
+        Ok(())
     }
 
-    /// Restores the folder node `r` into `dir`; `snap` is its path in the snapshot.
-    fn visit_dir(&mut self, reader: &mut TreeReader, r: &NodeRef, dir: &Path, snap: &str) -> Result<()> {
+    /// Restores the folder node `r` into `dir`, which holds `names`; `snap`
+    /// is its path in the snapshot.
+    fn visit_dir(&mut self, reader: &mut TreeReader, r: &NodeRef, dir: &Path, snap: &str, mut names: Folder) -> Result<()> {
         let node: Node = reader.read(r)?;
-        let mut names = self.folder(dir)?;
         for p in self.place(&mut names, dir, snap, node.entries) {
             match p.entry.kind {
                 Kind::File if p.entry.link.is_some() => self.link_made(&p.path, &p.entry),
@@ -962,7 +966,9 @@ impl Restorer<'_> {
             };
             if let Some(f) = &file {
                 let usual = self.usual_mode(&e);
-                self.stats.setid_dropped += u64::from(cfg!(unix) && e.mode.is_some_and(|m| m & 0o6000 != 0));
+                // One that's removed below isn't there to run.
+                let kept = problem.is_none() || replace.is_none();
+                self.stats.setid_dropped += u64::from(cfg!(unix) && kept && e.mode.is_some_and(|m| m & 0o6000 != 0));
                 if let Err(err) = set_metadata(f, &e, usual) {
                     self.stats.warnings.push(format!("{}: couldn't restore its modified time/permissions: {err}", path.display()));
                 }
@@ -987,7 +993,7 @@ impl Restorer<'_> {
                 }
                 (None, Some(t)) => {
                     self.stats.verified += 1;
-                    match replace_with(self.disk(), &path, &t) {
+                    match replace_with(self.disk(), &path, &t, id) {
                         Ok(()) => {
                             self.stats.choices.push(format!("{}: replaced with the backup's, as you chose", t.display()));
                             attrs(self, &t);
@@ -1016,7 +1022,15 @@ impl Restorer<'_> {
 /// Renames the verified copy `from` over `to`. Windows refuses to replace a
 /// read-only file, which Linux and macOS don't: the user chose to replace
 /// it, so the flag is cleared first, and put back if the rename still fails.
-fn replace_with(disk: &Beneath, from: &Path, to: &Path) -> io::Result<()> {
+///
+/// `id` is the copy. Renaming goes by name, so another file could take the
+/// copy's name just before: what arrived is compared, and reported if so.
+fn replace_with(disk: &Beneath, from: &Path, to: &Path, id: Id) -> io::Result<()> {
+    rename_over(disk, from, to)?;
+    if disk.is(to, id)? { Ok(()) } else { Err(io::Error::other("another file took the verified copy's name meanwhile")) }
+}
+
+fn rename_over(disk: &Beneath, from: &Path, to: &Path) -> io::Result<()> {
     let r = disk.rename(from, to);
     #[cfg(windows)]
     if r.is_err()
@@ -1410,7 +1424,7 @@ impl Write for Dispatcher<'_> {
                         match self.disk.same_file(&p.path, p.made.expect("a restored file was made"), true) {
                             Ok(f) => self.open.entry(job.file).or_insert(f),
                             // Someone took it away; not a fault of the disk.
-                            Err(e) if is_swapped(&e) || matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied) => {
+                            Err(e) if taken_away(&e) => {
                                 self.lost.insert(job.file, e.to_string());
                                 j += 1;
                                 continue;
@@ -1560,6 +1574,24 @@ mod tests {
         // Only on the way to one file: the folder is made the usual way too.
         restore(&repo, &key, &h, &t.path().join("one"), Some("new/f")).unwrap();
         assert_eq!((mode("one/new"), mode("one/new/f")), (mode("usual"), mode("usual/f")));
+    }
+
+    /// Renaming goes by name: another file under the copy's name is noticed.
+    #[cfg(unix)]
+    #[test]
+    fn a_replacement_that_is_not_the_verified_copy_is_reported() {
+        let d = tempfile::tempdir().unwrap();
+        let (copy, to) = (d.path().join("f (2)"), d.path().join("f"));
+        let disk = Beneath::new(d.path()).unwrap();
+        let id = Id::of(&disk.create_file(&copy).unwrap().metadata().unwrap());
+        fs::write(&to, "old").unwrap();
+        fs::rename(&copy, d.path().join("aside")).unwrap();
+        fs::write(&copy, "someone else's").unwrap();
+        assert!(replace_with(&disk, &copy, &to, id).is_err());
+        // The control: the copy itself.
+        fs::rename(d.path().join("aside"), &copy).unwrap();
+        replace_with(&disk, &copy, &to, id).unwrap();
+        assert_eq!(fs::read_to_string(&to).unwrap(), "");
     }
 
     #[test]

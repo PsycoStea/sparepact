@@ -29,7 +29,7 @@ use anyhow::{Context, Result, bail};
 use sparepact_core::{EncodeOptions, MasterKey, keys::random_bytes, suite::DEFAULT_BLOCK_LEN};
 
 use crate::{
-    beneath::{Beneath, Id, is_swapped},
+    beneath::{Beneath, Id, is_swapped, still},
     fsmeta::{DirIds, LinkOf, attrs, dir_ids, ino_ctime, link_of, mode, mtime, online_only, windows_own},
     repo::SnapshotIndex,
     repo::{Repo, SnapshotRef, source_tag},
@@ -630,9 +630,8 @@ impl Walker<'_> {
                 self.maybe_checkpoint()?;
                 return Ok(true);
             }
-            let recheck = same == Same::Recheck;
-            let unread = |r: &mut Self, base: Entry, e: io::Error| {
-                match prev.filter(|_| recheck && e.kind() != io::ErrorKind::NotFound) {
+            let unread = |r: &mut Self, base: Entry, same: Same, e: io::Error| {
+                match prev.filter(|_| same == Same::Recheck && e.kind() != io::ErrorKind::NotFound) {
                     // Unreadable now (e.g. a `chmod 000`, the change that
                     // moved its change time): 0.2.20 kept it without
                     // reading, so keep the previous version, with the
@@ -657,16 +656,21 @@ impl Walker<'_> {
                     return Ok(last);
                 }
                 Err(e) => {
-                    self.stats.rechecked += u64::from(recheck);
-                    unread(self, base, e);
+                    self.stats.rechecked += u64::from(same == Same::Recheck);
+                    unread(self, base, same, e);
                     return Ok(true);
                 }
             };
-            if (Id::of(&now), now.len(), mtime(&now)) != (Id::of(&meta), meta.len(), mtime(&meta)) {
+            if !still(&file, Id::of(&meta), Id::of(&now)) || (now.len(), mtime(&now)) != (meta.len(), mtime(&meta)) {
                 if !last {
                     return Ok(false);
                 }
-                (base, same) = (entry(&now), Same::Changed);
+                base = entry(&now);
+                // Never kept unread: it's a file that won't hold still.
+                same = match prev.map_or(Same::Changed, |p| same_file(p, &base, now.len())) {
+                    Same::Unchanged => Same::Recheck,
+                    s => s,
+                };
             }
             // Read it again; the same content keeps the parent's bytes
             // (small files aren't deduplicated, so `store_file` would
@@ -684,7 +688,7 @@ impl Walker<'_> {
                     }
                     Ok(_) => {}
                     Err(e) => {
-                        unread(self, base, e);
+                        unread(self, base, same, e);
                         return Ok(true);
                     }
                 }
@@ -1611,6 +1615,40 @@ mod tests {
         assert_ne!(text, "busy 0");
         assert_eq!(got("calm").0, "calm");
         assert_eq!((st.skipped, st.links), (0, 2), "{h:?}");
+    }
+
+    /// A file that's another one each time it's opened, with the same size
+    /// and time (as on disks that number files anew), is read and compared:
+    /// neither packed again nor kept unread.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_never_holds_still_is_compared_not_packed_again() {
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("src");
+        fs::create_dir(&src).unwrap();
+        for n in ["same", "other"] {
+            fs::write(src.join(n), "text 1").unwrap();
+        }
+        let (repo, key) = (Repo::open(t.path().join("repo")).unwrap(), MasterKey::generate());
+        backup(&repo, &key, &src, &BackupOptions::default(), 1_790_000_000).unwrap();
+        // Moves their change time, so they're looked at again at all.
+        for n in ["same", "other"] {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(src.join(n), fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let new = t.path().join("new");
+        LOOKED_AT.set(Some(Box::new(move |p| {
+            let time = fs::metadata(p).unwrap().modified().unwrap();
+            fs::write(&new, if p.ends_with("same") { "text 1" } else { "text 2" }).unwrap();
+            File::options().write(true).open(&new).unwrap().set_modified(time).unwrap();
+            fs::rename(&new, p).unwrap();
+        })));
+        let (_, h, st) = backup(&repo, &key, &src, &BackupOptions::default(), 1_790_000_100).unwrap();
+        LOOKED_AT.set(None);
+        assert_eq!((st.rechecked, st.rechecked_same, st.unchanged, st.skipped), (2, 1, 0, 0));
+        let out = t.path().join("out");
+        crate::restore(&repo, &key, &h, &out, None).unwrap();
+        assert_eq!(fs::read_to_string(out.join("other")).unwrap(), "text 2");
     }
 
     /// A file that grows while it's read, or never ends, is saved at the

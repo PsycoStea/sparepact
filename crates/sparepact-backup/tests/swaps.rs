@@ -15,7 +15,7 @@ use std::{
 
 use anyhow::Result;
 use sparepact_backup::{
-    BackupOptions, BlockKind, BlockListing, BlockSink, BlockStore, LocalIndex, LocalStore, Repo, RestoreStats, Seek, SnapshotHeader,
+    BackupOptions, BlockKind, BlockListing, BlockSink, BlockStore, Keep, LocalIndex, LocalStore, Repo, RestoreStats, Seek, SnapshotHeader,
     backup, names::Rules, restore, restore::restore_batched, restore_choosing, scan, store::BlockId,
 };
 use sparepact_core::{DecodeReport, EncodeOptions, MasterKey};
@@ -176,34 +176,104 @@ fn a_restore_never_writes_through_a_link_swapped_in() {
     assert_eq!(st.verified, 1, "{st:?}");
 }
 
-/// R5-F3: a folder swapped for a link before its content is made.
+/// R5-F3: a folder swapped for a link before its content is made, moved
+/// away, or replaced by one this user can't open. The rest is restored.
 #[test]
-fn a_restore_never_makes_entries_inside_a_folder_swapped_for_a_link() {
+fn a_restore_never_makes_entries_inside_a_folder_taken_away() {
+    for how in ["link", "gone", "locked"] {
+        let lab = Lab::new();
+        let src = lab.dir("src", 0o755);
+        for i in 1..=5 {
+            put(src.join(format!("a{i}")), &format!("top file {i}\n"), 0o644);
+        }
+        lab.dir("src/z/sub", 0o755);
+        put(src.join("z/sub/planted.txt"), "planted\n", 0o644);
+        lab.dir("src/zz", 0o755);
+        put(src.join("zz/after.txt"), "after\n", 0o644);
+        let h = lab.back_up(&src);
+        let private = lab.dir("private", 0o700);
+        let shared = lab.dir("shared", 0o777);
+        let (s, v) = (shared.clone(), private.clone());
+        let repo = lab.repo(move || {
+            if !s.join("z").is_dir() || s.join("z/sub").exists() {
+                return false;
+            }
+            fs::rename(s.join("z"), s.join(".z")).unwrap();
+            match how {
+                "link" => symlink(&v, s.join("z")).unwrap(),
+                "locked" => {
+                    fs::create_dir(s.join("z")).unwrap();
+                    chmod(&s.join("z"), 0);
+                }
+                _ => {}
+            }
+            true
+        });
+        let r = restore_batched(&repo, &lab.key, &h, &shared, None, Rules::probe(&shared), 1, None);
+        assert!(lab.fired.get());
+        assert_eq!(state(&private), [(private.clone(), 0o700, None)], "{how}: made in the user's private folder");
+        if how == "locked" {
+            chmod(&shared.join("z"), 0o700);
+        }
+        let st = r.unwrap_or_else(|e| panic!("{how}: the rest is still restored: {e:#}"));
+        assert!(failed(&st, "z: folder not restored"), "{how}: {st:?}");
+        assert_eq!(read(shared.join("a5")), "top file 5\n");
+        assert_eq!(read(shared.join("zz/after.txt")), "after\n", "{how}: a folder after it");
+    }
+}
+
+/// A block missing from the backup is a "not found" too, but still ends the
+/// restore: it isn't a folder someone took away.
+#[test]
+fn a_missing_block_still_ends_the_restore() {
     let lab = Lab::new();
     let src = lab.dir("src", 0o755);
-    for i in 1..=5 {
-        put(src.join(format!("a{i}")), &format!("top file {i}\n"), 0o644);
+    lab.dir("src/z", 0o755);
+    put(src.join("z/f"), "text\n", 0o644);
+    // A folder with a long list, written between z's list and the top one:
+    // those two are in different blocks. Its files are empty, so no content
+    // is fetched that would fail as well.
+    lab.dir("src/zz", 0o755);
+    for i in 0..400 {
+        put(src.join(format!("zz/a{i:03}")), "", 0o644);
     }
-    lab.dir("src/z/sub", 0o755);
-    put(src.join("z/sub/planted.txt"), "planted\n", 0o644);
     let h = lab.back_up(&src);
-    let private = lab.dir("private", 0o700);
     let shared = lab.dir("shared", 0o777);
-    let (s, v) = (shared.clone(), private.clone());
+    let (s, blocks) = (shared.clone(), lab.root.join("repo/blocks"));
     let repo = lab.repo(move || {
-        if !s.join("z").is_dir() || s.join("z/sub").exists() {
+        if !s.join("z").is_dir() {
             return false;
         }
-        fs::rename(s.join("z"), s.join(".z")).unwrap();
-        symlink(&v, s.join("z")).unwrap();
+        fs::remove_dir_all(&blocks).unwrap();
         true
     });
     let r = restore_batched(&repo, &lab.key, &h, &shared, None, Rules::probe(&shared), 1, None);
     assert!(lab.fired.get());
-    assert_eq!(state(&private), [(private.clone(), 0o700, None)], "made in the user's private folder");
-    let st = r.expect("the rest is still restored");
-    assert!(failed(&st, "z"), "{st:?}");
-    assert_eq!(read(shared.join("a5")), "top file 5\n");
+    assert!(r.is_err(), "{r:?}");
+    assert!(!shared.join("z/f").exists(), "the missing block was the subfolder's list");
+}
+
+/// Deeper than the folders kept open.
+#[test]
+fn a_deep_tree_comes_back_whole() {
+    let lab = Lab::new();
+    let src = lab.dir("src", 0o755);
+    let mut p = src.clone();
+    for i in 0..45 {
+        p.push(format!("d{i}"));
+        fs::create_dir(&p).unwrap();
+        put(p.join("f"), &format!("level {i}\n"), 0o640);
+        fs::create_dir(p.join("zside")).unwrap();
+        put(p.join("zside/g"), &format!("side {i}\n"), 0o600);
+    }
+    let h = lab.back_up(&src);
+    let out = lab.dir("out", 0o755);
+    let st = restore(&lab.repo(|| false), &lab.key, &h, &out, None).unwrap();
+    assert!(st.verified == 90 && st.failed.is_empty() && st.warnings.is_empty(), "{st:?}");
+    let rel = |root: &Path| state(root).into_iter().map(|(p, m, t)| (p.strip_prefix(root).unwrap().to_path_buf(), m, t)).collect::<Vec<_>>();
+    assert_eq!(rel(&out), rel(&src));
+    let again = restore(&lab.repo(|| false), &lab.key, &h, &out, None).unwrap();
+    assert_eq!((again.unchanged, again.renamed.len()), (90, 0), "{again:?}");
 }
 
 /// R5-F7: nobody else can read a restored file or folder before it has its
@@ -257,6 +327,36 @@ fn setuid_and_setgid_do_not_come_back_on_files() {
     let said: Vec<_> = st.lines().into_iter().filter(|l| l.contains("setuid")).collect();
     assert_eq!(said.len(), 1, "{said:?}");
     assert!(said[0].contains('2') && st.failed.is_empty(), "{said:?}");
+}
+
+/// A copy that failed and was removed isn't counted as restored without its
+/// setuid.
+#[test]
+fn a_removed_copy_is_not_counted_as_losing_its_setuid() {
+    for spoil in [false, true] {
+        let lab = Lab::new();
+        let src = lab.dir("src", 0o755);
+        put(src.join("tool"), "from the backup", 0o4755);
+        let h = lab.back_up(&src);
+        let target = lab.dir("target", 0o755);
+        put(target.join("tool"), "mine", 0o644);
+        let sc = scan(&lab.repo(|| false), &lab.key, &h, &target, None).unwrap();
+        let t = target.clone();
+        let repo = lab.repo(move || {
+            // The copy, once it's made: longer than it should be.
+            let copy = fs::read_dir(&t).unwrap().map(|e| e.unwrap().path()).find(|p| p.file_name().unwrap() != "tool");
+            let Some(copy) = copy else { return false };
+            if spoil {
+                fs::OpenOptions::new().append(true).open(copy).unwrap().write_all(b"!").unwrap();
+            }
+            true
+        });
+        let st = restore_choosing(&repo, &lab.key, &h, &target, None, &sc, &[Keep::This]).unwrap();
+        assert!(lab.fired.get());
+        assert_eq!((st.setid_dropped, st.failed.len()), if spoil { (0, 1) } else { (1, 0) }, "{st:?}");
+        assert_eq!(read(target.join("tool")), if spoil { "mine" } else { "from the backup" });
+        assert_eq!(mode(&target.join("tool")), if spoil { 0o644 } else { 0o755 });
+    }
 }
 
 /// R5-F6: a link to a file with the backup's content isn't the restored

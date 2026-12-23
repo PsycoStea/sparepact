@@ -64,6 +64,13 @@ pub(crate) fn is_swapped(e: &io::Error) -> bool {
     e.get_ref().is_some_and(|e| e.is::<Swapped>())
 }
 
+/// Another user can have done this to a file or folder met before: swapped
+/// it, moved it away, or put one there this user can't open. Not a fault of
+/// the disk, so the rest can carry on.
+pub(crate) fn taken_away(e: &io::Error) -> bool {
+    is_swapped(e) || matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied)
+}
+
 pub(crate) struct Beneath {
     root: PathBuf,
     top: Rc<File>,
@@ -143,6 +150,20 @@ impl Beneath {
         let f = self.file(path, write)?;
         check(&f, id, Id::of(&f.metadata()?))?;
         Ok(f)
+    }
+
+    /// Whether the file or folder at `path` is `id`. Nothing is opened, so
+    /// this works whatever its permissions are.
+    pub(crate) fn is(&self, path: &Path, id: Id) -> io::Result<bool> {
+        let (d, name) = self.parent(path)?;
+        let c = c(name)?;
+        // SAFETY: all zeroes is a valid stat; the call fills it in.
+        let mut s: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: as in `mkdir`, and a stat.
+        done(unsafe { libc::fstatat(d.as_raw_fd(), c.as_ptr(), &mut s, libc::AT_SYMLINK_NOFOLLOW) })?;
+        #[allow(clippy::unnecessary_cast)] // their sizes differ by system
+        let now = Id { dev: s.st_dev as u64, ino: s.st_ino as u64, uid: s.st_uid };
+        Ok(still(&d, id, now) && s.st_mode & libc::S_IFMT != libc::S_IFLNK)
     }
 
     /// Makes a new file, readable only by this user until its permissions
@@ -264,10 +285,14 @@ impl Beneath {
     }
 }
 
-/// `f` is the file or folder it was. On disks that number their files anew
-/// as they go, only "not a link" is known (they hold no links either).
 fn check(f: &File, known: Id, now: Id) -> io::Result<()> {
-    if known == now || renumbers(f) { Ok(()) } else { Err(swapped()) }
+    if still(f, known, now) { Ok(()) } else { Err(swapped()) }
+}
+
+/// `now` is the file or folder `known`; `f` is on the same disk. On disks that number their files anew
+/// as they go, only "not a link" is known (they hold no links either).
+pub(crate) fn still(f: &File, known: Id, now: Id) -> bool {
+    known == now || renumbers(f)
 }
 
 /// FAT, exFAT, FUSE and SMB: a file's number can change while nothing
@@ -448,6 +473,47 @@ mod tests {
         assert_eq!(s, "two");
         fs::rename(top.join("old/f"), top.join("one/f")).unwrap();
         assert!(is_swapped(&b.same_file(&top.join("one/f"), id, false).unwrap_err()));
+    }
+
+    /// Below the folders kept open, each step is still checked.
+    #[test]
+    fn a_folder_swapped_far_down_is_noticed() {
+        let t = tempfile::tempdir().unwrap();
+        let mut p = t.path().to_path_buf();
+        let mut all = Vec::new();
+        for i in 0..KEPT + 10 {
+            p.push(format!("d{i}"));
+            fs::create_dir(&p).unwrap();
+            all.push(p.clone());
+        }
+        fs::write(p.join("f"), "x").unwrap();
+        let b = Beneath::new(t.path()).unwrap();
+        b.file(&p.join("f"), false).unwrap();
+        assert!(b.open.borrow().len() <= KEPT);
+        let mid = &all[KEPT + 4];
+        fs::rename(mid, t.path().join("aside")).unwrap();
+        std::os::unix::fs::symlink(t.path().join("aside"), mid).unwrap();
+        assert!(is_swapped(&b.file(&p.join("f"), false).unwrap_err()), "a link");
+        fs::remove_file(mid).unwrap();
+        fs::create_dir_all(&p).unwrap();
+        fs::write(p.join("f"), "x").unwrap();
+        assert!(is_swapped(&b.file(&p.join("f"), false).unwrap_err()), "another folder");
+    }
+
+    #[test]
+    fn is_tells_a_file_from_another_whatever_its_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let (a, other) = (t.path().join("a"), t.path().join("b"));
+        let b = Beneath::new(t.path()).unwrap();
+        let id = Id::of(&b.create_file(&a).unwrap().metadata().unwrap());
+        b.create_file(&other).unwrap();
+        fs::set_permissions(&a, fs::Permissions::from_mode(0o0)).unwrap();
+        assert!(b.is(&a, id).unwrap());
+        assert!(!b.is(&other, id).unwrap());
+        std::os::unix::fs::symlink(&a, t.path().join("l")).unwrap();
+        assert!(!b.is(&t.path().join("l"), id).unwrap());
+        assert_eq!(b.is(&t.path().join("none"), id).unwrap_err().kind(), io::ErrorKind::NotFound);
     }
 
     #[test]
