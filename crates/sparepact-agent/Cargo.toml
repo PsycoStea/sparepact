@@ -39,6 +39,12 @@ zstd = "0.13"
 # Checks update manifests against the release key (docs/research/packaging.md).
 minisign-verify = "0.2"
 axum = "0.8"
+# The page's connections: a limit and timeouts, which `axum::serve` hasn't.
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["service", "tokio"] }
+# The page's proof of itself, and its scripts' hashes.
+sha2 = "0.10"
+base64 = "0.22"
 # Local time for the bandwidth schedule.
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 

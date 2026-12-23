@@ -36,7 +36,7 @@ use crate::{
 
 const COORD_TIMEOUT: Duration = Duration::from_secs(8);
 
-fn now() -> i64 {
+pub(super) fn now() -> i64 {
     autobackup::now()
 }
 
@@ -589,7 +589,7 @@ pub async fn home(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
     // After a watched backup ends the page reloads; the headline arrives
     // instead of swapping in place (once: the flag is the live script's).
     let hero = format!(
-        r#"<div class="card tmhero"><span class="badge {kind}">{badge_icon}</span><div><h1>{h1}</h1>{}{}</div>{}</div><script>try{{if(sessionStorage.getItem('sp.done')){{sessionStorage.removeItem('sp.done');document.currentScript.previousElementSibling.classList.add('arrived')}}}}catch(e){{}}</script>"#,
+        r#"<div class="card tmhero"><span class="badge {kind}">{badge_icon}</span><div><h1>{h1}</h1>{}{}</div>{}</div>{ARRIVED_JS}"#,
         if sub.is_empty() { String::new() } else { format!(r#"<p class="sub">{sub}</p>"#) },
         if acts.is_empty() { String::new() } else { format!(r#"<div class="acts">{acts}</div>"#) },
         if stats.is_empty() { String::new() } else { format!(r#"<div class="stats">{stats}</div>"#) },
@@ -813,6 +813,12 @@ pub async fn live(AxState(_ctx): AxState<Ctx>, _me: Me) -> Response {
 /// visible; the upload speed is worked out here over the last 30 s (bytes
 /// arrive a block at a time). When the run ends or moves to the next folder
 /// the page reloads once, so the headline follows.
+/// The scripts of the pages here.
+pub(super) const SCRIPTS: [&str; 7] = [ARRIVED_JS, LIVE_JS, RESTORE_JS, RESTORE_LIVE_JS, KIT_JS, FOLDERS_JS, DONATE_JS];
+
+/// After a watched backup: Home's headline arrives (once).
+const ARRIVED_JS: &str = r#"<script>try{if(sessionStorage.getItem('sp.done')){sessionStorage.removeItem('sp.done');document.currentScript.previousElementSibling.classList.add('arrived')}}catch(e){}</script>"#;
+
 const LIVE_JS: &str = r#"<script>
 (() => {
   const card = document.getElementById('live');
@@ -1542,7 +1548,7 @@ fn drive_roots(is_dir: impl Fn(&Path) -> bool) -> Vec<String> {
 /// paths its own file picker sees).
 pub async fn browse(AxState(ctx): AxState<Ctx>, me: Me, Query(q): Query<BrowseQuery>) -> Response {
     // The return address must be one of ours.
-    let then = if q.then.starts_with('/') && !q.then.starts_with("//") { q.then.clone() } else { "/".to_string() };
+    let then = super::next_page(&q.then).to_string();
     let sep = if then.contains('?') { '&' } else { '?' };
     let folder_icon = super::svg(r#"<path d="M3 6.5h6l2 2h10V19H3z"/>"#);
     if q.path == DRIVES && cfg!(windows) {

@@ -100,11 +100,11 @@ pub fn page_of(u: &Url) -> Option<String> {
 
 /// `http://127.0.0.1:<port>/login?t=<secret>[&next=<page>]`, each value
 /// encoded as one query value. Home needs no `next`.
-pub fn login_url(port: u16, secret: &str, next: Option<&str>) -> Url {
+pub fn login_url(port: u16, token: &str, next: Option<&str>) -> Url {
     let mut u = Url::parse(&format!("http://127.0.0.1:{port}/login")).expect("a fixed address");
     {
         let mut q = u.query_pairs_mut();
-        q.append_pair("t", secret);
+        q.append_pair("t", token);
         if let Some(n) = next.filter(|n| *n != "/") {
             q.append_pair("next", n);
         }
@@ -248,31 +248,6 @@ pub fn tray_icon_name(kind: TrayKind, frame: usize, motion: bool) -> String {
     }
 }
 
-/// The status code and body of an HTTP/1.1 answer (`Connection: close`),
-/// chunked or not. `None` when it isn't one.
-pub fn parse_http(raw: &[u8]) -> Option<(u16, Vec<u8>)> {
-    let end = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
-    let head = std::str::from_utf8(&raw[..end]).ok()?;
-    let mut lines = head.split("\r\n");
-    let status: u16 = lines.next()?.strip_prefix("HTTP/1.")?.get(2..)?.split(' ').next()?.parse().ok()?;
-    let chunked = lines.any(|l| l.split_once(':').is_some_and(|(k, v)| k.trim().eq_ignore_ascii_case("transfer-encoding") && v.trim().eq_ignore_ascii_case("chunked")));
-    let mut body = &raw[end + 4..];
-    if !chunked {
-        return Some((status, body.to_vec()));
-    }
-    let mut out = Vec::new();
-    loop {
-        let nl = body.windows(2).position(|w| w == b"\r\n")?;
-        let size = usize::from_str_radix(std::str::from_utf8(&body[..nl]).ok()?.split(';').next()?.trim(), 16).ok()?;
-        body = &body[nl + 2..];
-        if size == 0 {
-            return Some((status, out));
-        }
-        out.extend_from_slice(body.get(..size)?);
-        body = body.get(size + 2..)?;
-    }
-}
-
 /// The XDG settings portal's `color-scheme` from `gdbus call ... ReadOne`
 /// ("(<<uint32 1>>,)"): `Some(true)` dark, `Some(false)` light, `None` no
 /// preference or not understood. (Only Linux asks the portal.)
@@ -357,16 +332,6 @@ mod tests {
         assert_eq!(tray_icon_name(TrayKind::Busy, 0, true), "busy-0");
         assert_eq!(tray_icon_name(TrayKind::Busy, 7, true), "busy-2", "frames go round");
         assert_eq!(tray_icon_name(TrayKind::Busy, 7, false), "normal", "reduced motion: no running light");
-    }
-
-    #[test]
-    fn http_answers_are_read_plain_or_chunked() {
-        assert_eq!(parse_http(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}"), Some((200, b"{}".to_vec())));
-        assert_eq!(parse_http(b"HTTP/1.1 404 Not Found\r\n\r\n"), Some((404, vec![])));
-        assert_eq!(parse_http(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n"), Some((200, b"abcde".to_vec())));
-        assert_eq!(parse_http(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nab"), None, "cut short");
-        assert_eq!(parse_http(b"garbage"), None);
-        assert_eq!(parse_http(b"SSH-2.0\r\n\r\n"), None);
     }
 
     #[test]

@@ -10,7 +10,8 @@
 //! closing the window then leaves the icon (src/tray.rs).
 //!
 //! It finds the agent (`--state`; on a Mac the LaunchAgent's; else the
-//! agent's default folder), logs in with `app.json` + `app.secret`, logs in
+//! agent's default folder), logs in with `app.json` + `app.secret` once the
+//! page has proven it's the agent's (`page.rs`), logs in
 //! again whenever the agent starts anew (it rewrites `app.json` each time;
 //! sessions don't survive), back on the page it was on. Only the agent's
 //! pages stay in the window; web links go to the browser. The recovery
@@ -18,10 +19,11 @@
 //! and the page is told where. The pages get nothing else from the app.
 //!
 //! Log: the app's log folder, `sparepact-desktop.log`, addresses without
-//! their query (the login secret never lands there).
+//! their query (login tokens never land there).
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod logic;
+mod page;
 mod platform;
 mod tray;
 
@@ -29,7 +31,6 @@ use std::{
     collections::HashMap,
     fs,
     io::Write,
-    net::{SocketAddr, TcpStream},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -39,7 +40,7 @@ use std::{
 };
 
 use logic::Nav;
-use tauri::{AppHandle, Manager, RunEvent, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent, webview::DownloadEvent, webview::PageLoadEvent};
+use tauri::{AppHandle, Manager, ipc::CapabilityBuilder, RunEvent, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent, webview::{DownloadEvent, PageLoadEvent}};
 
 /// The app's own screens' origin (Tauri serves `ui/` there).
 #[cfg(windows)]
@@ -98,7 +99,8 @@ struct Shared {
     /// The agent page the window last showed (path and query), to come back to.
     page: Mutex<Option<String>>,
     /// Downloads in progress: address -> where the app put the file.
-    saving: Mutex<HashMap<String, PathBuf>>,
+    /// Downloads under way, by address: the file being written and where it goes.
+    saving: Mutex<HashMap<String, (PathBuf, PathBuf)>>,
 }
 
 /// The release's version: `SPAREPACT_BUILD_VERSION` when a lab build sets
@@ -250,8 +252,8 @@ fn in_the_browser(state: &Path, why: &str) {
     log.line(format!("start {VERSION}: the window didn't start ({why}); opening the browser"));
     let started = Instant::now();
     while started.elapsed() < START_WAIT {
-        if let Some((port, secret)) = agent_page(state) {
-            if let Err(e) = tauri_plugin_opener::open_url(logic::login_url(port, &secret, None).as_str(), None::<&str>) {
+        if let Some((port, token)) = page::agent(state).and_then(|mut a| Some((a.port, a.login_token(false)?))) {
+            if let Err(e) = tauri_plugin_opener::open_url(logic::login_url(port, &token, None).as_str(), None::<&str>) {
                 log.line(format!("couldn't open the browser: {e}"));
             }
             return;
@@ -316,7 +318,7 @@ fn window(app: &AppHandle, sh: &Arc<Shared>) -> tauri::Result<WebviewWindow> {
 }
 
 /// The kit's "Download as a file": to Downloads (else home) under a clean,
-/// unused name, owner-only once written, then the page hears where.
+/// unused name, owner-only from the start, then the page hears where.
 fn download(sh: &Shared, w: &tauri::Webview, ev: DownloadEvent<'_>) -> bool {
     match ev {
         DownloadEvent::Requested { url, destination } => {
@@ -332,25 +334,32 @@ fn download(sh: &Shared, w: &tauri::Webview, ev: DownloadEvent<'_>) -> bool {
                 let _ = w.eval(logic::saved_js(None, Some("there's no Downloads or home folder to save it in")));
                 return false;
             };
+            let part = match private_part(&to) {
+                Ok(p) => p,
+                Err(e) => {
+                    sh.log.line(format!("download: couldn't make a private folder: {e}"));
+                    let _ = w.eval(logic::saved_js(None, Some("couldn't write there")));
+                    return false;
+                }
+            };
             sh.log.line(format!("download to {}", to.display()));
-            sh.saving.lock().unwrap().insert(url.to_string(), to.clone());
-            *destination = to;
+            sh.saving.lock().unwrap().insert(url.to_string(), (part.clone(), to));
+            *destination = part;
             true
         }
-        DownloadEvent::Finished { url, path, success } => {
-            let to = {
+        DownloadEvent::Finished { url, success, .. } => {
+            let saved = {
                 let mut saving = sh.saving.lock().unwrap();
                 saving.remove(url.as_str()).or_else(|| (saving.len() == 1).then(|| saving.drain().next().map(|(_, p)| p)).flatten())
-            }
-            .or(path);
-            match (success, to) {
-                (true, Some(to)) => {
-                    owner_only(&to).unwrap_or_else(|e| sh.log.line(format!("download: couldn't make it owner-only: {e}")));
+            };
+            let saved = saved.map(|(part, to)| if success { place(&part, &to) } else { let _ = fs::remove_dir_all(part.parent().unwrap_or(&part)); Err(std::io::Error::other("cut off")) });
+            match saved {
+                Some(Ok(to)) => {
                     sh.log.line(format!("download saved: {}", to.display()));
                     let _ = w.eval(logic::saved_js(Some(&to), None));
                 }
-                (ok, to) => {
-                    sh.log.line(format!("download failed: success={ok} path={to:?}"));
+                other => {
+                    sh.log.line(format!("download failed: success={success} {other:?}"));
                     let _ = w.eval(logic::saved_js(None, Some("the download didn't finish")));
                 }
             }
@@ -360,8 +369,39 @@ fn download(sh: &Shared, w: &tauri::Webview, ev: DownloadEvent<'_>) -> bool {
     }
 }
 
-/// Readable by its owner only (the kit unlocks the backups). Windows: the
-/// user's own Downloads folder already is.
+/// The file a download is written to: in a new folder beside `to` that only
+/// this user can open, since the kit in it unlocks the backups and the web
+/// view makes files others can read.
+fn private_part(to: &Path) -> std::io::Result<PathBuf> {
+    let name = to.file_name().unwrap_or_default();
+    let mut n = [0u8; 8];
+    getrandom::fill(&mut n).map_err(|e| std::io::Error::other(e.to_string()))?;
+    let dir = to.with_file_name(format!(".sparepact-{:016x}", u64::from_ne_bytes(n)));
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut b = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+    b.create(&dir)?;
+    Ok(dir.join(name))
+}
+
+/// Moves the finished download to `to` (or the next free name, never over
+/// another file), readable by its owner only. Windows: the user's own
+/// Downloads folder already is.
+fn place(part: &Path, to: &Path) -> std::io::Result<PathBuf> {
+    owner_only(part)?;
+    let (dir, name) = (to.parent().unwrap_or(to), to.file_name().unwrap_or_default().to_string_lossy());
+    let free = logic::free_path(dir, &name, |p| fs::symlink_metadata(p).is_ok()).ok_or_else(|| std::io::Error::other("no free name"))?;
+    // A hard link never replaces a file; not every disk has them.
+    if fs::hard_link(part, &free).is_err() {
+        fs::rename(part, &free)?;
+    }
+    if let Some(d) = part.parent() {
+        let _ = fs::remove_dir_all(d);
+    }
+    Ok(free)
+}
+
 fn owner_only(p: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
@@ -403,13 +443,11 @@ fn not_set_up(state: &Path) -> bool {
     !state.is_dir()
 }
 
-/// The agent's page, if it answers: port from `app.json`, secret from `app.secret`.
-pub(crate) fn agent_page(state: &Path) -> Option<(u16, String)> {
-    let j: serde_json::Value = serde_json::from_slice(&fs::read(state.join("app.json")).ok()?).ok()?;
-    let port = u16::try_from(j.get("port")?.as_u64()?).ok().filter(|p| *p != 0)?;
-    let secret = fs::read_to_string(state.join("app.secret")).ok()?.trim().to_string();
-    TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_secs(1)).ok()?;
-    Some((port, secret))
+/// Lets the agent's pages, and nothing else on this computer, print
+/// (WKWebView routes `window.print()` through Tauri). The only thing a page
+/// may ask of the app.
+fn may_print(app: &AppHandle, port: u16) -> tauri::Result<()> {
+    app.add_capability(CapabilityBuilder::new(format!("agent-pages-print-{port}")).local(false).window("main").remote(format!("http://127.0.0.1:{port}/*")).permission("core:webview:allow-print"))
 }
 
 fn stamp(state: &Path) -> Option<SystemTime> {
@@ -446,10 +484,16 @@ fn follow_agent(app: &AppHandle, sh: &Shared, state: &Path) {
         }
         let win = &win;
         let now = stamp(state);
-        match agent_page(state) {
-            Some((port, secret)) => {
+        match page::agent(state) {
+            Some(mut agent) => {
                 gone_since = None;
                 if !on_agent || now != seen {
+                    let port = agent.port;
+                    // Tried again in a second; the agent may have just stopped.
+                    let Some(token) = agent.login_token(true) else {
+                        std::thread::sleep(Duration::from_secs(1));
+                        continue;
+                    };
                     let next = sh.page.lock().unwrap().clone();
                     sh.log.line(format!(
                         "{} on port {port} after {:.1}s, back to {}",
@@ -460,8 +504,10 @@ fn follow_agent(app: &AppHandle, sh: &Shared, state: &Path) {
                     seen = now;
                     on_agent = true;
                     screen = "";
-                    sh.port.store(port, Ordering::SeqCst);
-                    go(win, sh, logic::login_url(port, &secret, next.as_deref()));
+                    if sh.port.swap(port, Ordering::SeqCst) != port {
+                        let _ = may_print(app, port).inspect_err(|e| sh.log.line(format!("the page can't print: {e}")));
+                    }
+                    go(win, sh, logic::login_url(port, &token, next.as_deref()));
                 }
             }
             None => {
@@ -478,5 +524,36 @@ fn follow_agent(app: &AppHandle, sh: &Shared, state: &Path) {
             }
         }
         std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn downloads_are_private_from_the_start_and_replace_nothing() {
+        let dir = std::env::temp_dir().join(format!("sp-desktop-dl-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir).unwrap();
+        let to = dir.join("kit.txt");
+        let part = private_part(&to).unwrap();
+        fs::write(&part, "SPR1").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(part.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+        // One made under that name while it was saving.
+        fs::write(&to, "mine").unwrap();
+        let at = place(&part, &to).unwrap();
+        assert_eq!((fs::read_to_string(&to).unwrap(), fs::read_to_string(&at).unwrap()), ("mine".into(), "SPR1".into()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&at).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2, "nothing left behind");
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

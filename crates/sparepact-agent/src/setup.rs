@@ -140,6 +140,11 @@ impl NewDevice {
     }
 }
 
+/// The kit's line in `text`: the line itself, or a saved kit's file.
+pub fn kit_line(text: &str) -> Option<&str> {
+    text.lines().map(str::trim).find(|l| l.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("SPR1")))
+}
+
 /// This computer's name, for a new device's default name.
 pub fn default_name() -> String {
     std::env::var("HOSTNAME")

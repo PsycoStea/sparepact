@@ -2,21 +2,24 @@
 //! only (docs/research/app.md). Users never need a terminal.
 //!
 //! **Access** (decisions 1, 2): it listens on `127.0.0.1` (port 7450, or the
-//! next free one, saved in `app.json`). A random secret in `app.secret`
-//! (readable only by this user) is what `sparepact-agent app` puts in the
-//! address it opens; `/login` swaps it for a session cookie (HttpOnly,
-//! SameSite=Strict). Every request must name `127.0.0.1` or `localhost` as
+//! next free one, saved in `app.json`). A random secret in `app.secret`, new
+//! at each start and readable only by this user, gets `sparepact-agent app`
+//! a login token that works once, for the address it opens; `/login` swaps
+//! it for a session cookie (HttpOnly, SameSite=Strict). Clients let the page
+//! prove itself before they send the secret (`door.rs`). Every request must name `127.0.0.1` or `localhost` as
 //! its host (against DNS rebinding) and carry the session; every button
 //! carries the session's anti-forgery token.
 
+mod door;
 mod pages;
 
+pub use door::{Session, proof, serve, url};
+use door::{Sessions, Tokens, eq};
 pub(crate) use pages::size_text;
 
 use std::{
     collections::HashMap,
     fmt::Write as _,
-    fs,
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -30,25 +33,13 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use serde::{Deserialize, Serialize};
-use sparepact_core::keys::random_bytes;
+use serde::Deserialize;
 use sparepact_protocol::Standing;
 use tracing::info;
 
 use crate::{autobackup::SharedStanding, service::ServiceCtl};
 
 pub const DEFAULT_PORT: u16 = 7450;
-
-#[derive(Serialize, Deserialize)]
-struct AppFile {
-    port: u16,
-}
-
-pub struct Session {
-    pub csrf: String,
-    /// A message for the next page (already escaped HTML).
-    pub flash: Option<String>,
-}
 
 /// A long task the page started (backup now, restore): one at a time.
 #[derive(Clone, Default)]
@@ -107,7 +98,8 @@ pub struct AppCtx {
     pub ctl: ServiceCtl,
     secret: String,
     port: u16,
-    sessions: Mutex<HashMap<String, Session>>,
+    sessions: Mutex<Sessions>,
+    tokens: Mutex<Tokens>,
     pub job: Mutex<Option<Job>>,
     /// One network endpoint for the app's restores, made on first use:
     /// coming online takes seconds, too slow for every page.
@@ -143,44 +135,10 @@ pub struct FolderCount {
 
 pub type Ctx = Arc<AppCtx>;
 
-fn secret_path(dir: &Path) -> PathBuf {
-    dir.join("app.secret")
-}
-
-/// Creates the state folder (owner-only) if needed, and the secret.
-fn load_or_create_secret(dir: &Path) -> Result<String> {
-    if !dir.exists() {
-        fs::create_dir_all(dir)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
-        }
-    }
-    let p = secret_path(dir);
-    if let Ok(s) = fs::read_to_string(&p) {
-        let s = s.trim().to_string();
-        if s.len() == 64 {
-            return Ok(s);
-        }
-    }
-    let s = hex::encode(random_bytes::<32>());
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    std::io::Write::write_all(&mut opts.open(&p)?, s.as_bytes())?;
-    Ok(s)
-}
-
 /// Starts the page (in the background): on last time's port if it's free,
 /// so a bookmark keeps working, else the first free one from 7450.
 pub async fn start(dir: PathBuf, ctl: ServiceCtl, standing: SharedStanding) -> Result<()> {
-    let secret = load_or_create_secret(&dir)?;
-    let last = fs::read(dir.join("app.json")).ok().and_then(|b| serde_json::from_slice::<AppFile>(&b).ok()).map(|f| f.port);
+    let last = door::last_port(&dir);
     let mut bound = None;
     for port in last.into_iter().chain(DEFAULT_PORT..DEFAULT_PORT + 20) {
         if let Ok(l) = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port))).await {
@@ -189,13 +147,16 @@ pub async fn start(dir: PathBuf, ctl: ServiceCtl, standing: SharedStanding) -> R
         }
     }
     let (listener, port) = bound.context("no free port from 7450")?;
-    fs::write(dir.join("app.json"), serde_json::to_vec(&AppFile { port })?)?;
+    // The page answers once both are written (the port is ours already).
+    let secret = door::new_secret(&dir)?;
+    door::publish(&dir, port)?;
     let ctx = Arc::new(AppCtx {
         dir,
         ctl,
         secret,
         port,
-        sessions: Mutex::new(HashMap::new()),
+        sessions: Mutex::default(),
+        tokens: Mutex::default(),
         job: Mutex::new(None),
         endpoint: tokio::sync::OnceCell::new(),
         asking: Mutex::new(None),
@@ -207,11 +168,7 @@ pub async fn start(dir: PathBuf, ctl: ServiceCtl, standing: SharedStanding) -> R
     });
     let app = router(ctx);
     info!(%port, "the app's page is at http://127.0.0.1:{port}/ (open it with `sparepact-agent app`)");
-    tokio::spawn(async move {
-        if let Err(e) = axum::serve(listener, app).await {
-            tracing::warn!("the app's page stopped: {e:#}");
-        }
-    });
+    tokio::spawn(door::serve(listener, app));
     Ok(())
 }
 
@@ -222,13 +179,14 @@ pub fn test_router(dir: PathBuf, ctl: ServiceCtl, port: u16) -> Result<(Router, 
 
 /// [`test_router`], and its context.
 pub fn test_router_ctx(dir: PathBuf, ctl: ServiceCtl, port: u16) -> Result<(Router, String, Ctx)> {
-    let secret = load_or_create_secret(&dir)?;
+    let secret = door::new_secret(&dir)?;
     let ctx = Arc::new(AppCtx {
         dir,
         ctl,
         secret: secret.clone(),
         port,
-        sessions: Mutex::new(HashMap::new()),
+        sessions: Mutex::default(),
+        tokens: Mutex::default(),
         job: Mutex::new(None),
         endpoint: tokio::sync::OnceCell::new(),
         asking: Mutex::new(None),
@@ -244,6 +202,9 @@ pub fn test_router_ctx(dir: PathBuf, ctl: ServiceCtl, port: u16) -> Result<(Rout
 fn router(ctx: Ctx) -> Router {
     Router::new()
         .route("/login", get(login))
+        .route("/logout", post(logout))
+        .route("/proof", get(prove))
+        .route("/login-token", post(login_token))
         .route("/fonts/{name}", get(font))
         .route("/stars", get(pages::stars))
         .route("/live", get(pages::live))
@@ -293,32 +254,13 @@ fn router(ctx: Ctx) -> Router {
         .route("/setup/sizes", get(pages::setup_sizes))
         .route("/setup/donate", get(pages::setup_donate).post(pages::setup_donate_save))
         .with_state(ctx)
-}
-
-/// The address `sparepact-agent app` opens (with the secret), if the
-/// service's page is running.
-pub fn url(dir: &Path) -> Result<String> {
-    let f: AppFile = serde_json::from_slice(&fs::read(dir.join("app.json")).context("the Sparepact service hasn't started its page (is it running? Installed versions start it when you sign in; otherwise start it with `sparepact-agent run`)")?)?;
-    // app.json stays after the service stops: check the page answers.
-    let addr = SocketAddr::from(([127, 0, 0, 1], f.port));
-    if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(2)).is_err() {
-        anyhow::bail!(
-            "the Sparepact service isn't running (nothing answers on port {}); installed versions start it when you sign in, otherwise start it with `sparepact-agent run`",
-            f.port
-        );
-    }
-    let secret = fs::read_to_string(secret_path(dir))?.trim().to_string();
-    Ok(format!("http://127.0.0.1:{}/login?t={secret}", f.port))
+        .layer(axum::middleware::from_fn_with_state((), door::guard))
 }
 
 fn cookie_name(port: u16) -> String {
     // Cookies are per host, not per port: several agents on one computer
     // (tests) need their own.
     format!("sp_app_{port}")
-}
-
-fn eq(a: &str, b: &str) -> bool {
-    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(true, |ok, (x, y)| ok & (x == y))
 }
 
 /// The desktop app's own calls (its tray): `Authorization: Bearer
@@ -378,7 +320,7 @@ pub fn next_page(next: &str) -> &str {
     if ok { next } else { "/" }
 }
 
-/// `GET /login?t=SECRET[&next=/page]`: swaps the secret for a session
+/// `GET /login?t=TOKEN[&next=/page]`: swaps the token for a session
 /// cookie, then goes to `next` (`next_page`) or Home.
 ///
 /// It goes there with a page of its own (a refresh), not a redirect: the
@@ -390,11 +332,18 @@ async fn login(State(ctx): State<Ctx>, headers: HeaderMap, Query(q): Query<Login
     if !host_ok(&headers, ctx.port) {
         return (StatusCode::FORBIDDEN, "wrong host").into_response();
     }
-    if !eq(&q.t, &ctx.secret) {
+    let now = pages::now();
+    // The secret itself still opens it, for the desktop app of 0.2.49 and
+    // before; it can't be told from a newer one's window.
+    let window = if eq(&q.t, &ctx.secret) { Some(true) } else { ctx.tokens.lock().unwrap().take(&q.t, now) };
+    let Some(window) = window else {
+        // The page was loaded again: its token is used up, its session isn't.
+        if session_token(&headers, ctx.port).is_some_and(|t| ctx.sessions.lock().unwrap().get(&t, now).is_some()) {
+            return see_other(next_page(&q.next));
+        }
         return (StatusCode::FORBIDDEN, html(shell_bare("Sparepact", &format!("<p>This link isn't valid. {}</p>", how_to_open())))).into_response();
-    }
-    let token = hex::encode(random_bytes::<32>());
-    ctx.sessions.lock().unwrap().insert(token.clone(), Session { csrf: hex::encode(random_bytes::<16>()), flash: None });
+    };
+    let token = ctx.sessions.lock().unwrap().start(window, now);
     let to = esc(next_page(&q.next));
     let mut r = html(format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"color-scheme\" content=\"light dark\">\
@@ -404,6 +353,62 @@ async fn login(State(ctx): State<Ctx>, headers: HeaderMap, Query(q): Query<Login
     let cookie = format!("{}={token}; Path=/; HttpOnly; SameSite=Strict", cookie_name(ctx.port));
     r.headers_mut().insert(header::SET_COOKIE, cookie.parse().unwrap());
     r
+}
+
+#[derive(Deserialize)]
+struct ProofQuery {
+    #[serde(default)]
+    n: String,
+}
+
+/// `GET /proof?n=NONCE`: this is the page of whoever can read `app.secret`.
+async fn prove(State(ctx): State<Ctx>, headers: HeaderMap, Query(q): Query<ProofQuery>) -> Response {
+    if !host_ok(&headers, ctx.port) || !door::nonce_ok(&q.n) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    ([(header::CACHE_CONTROL, "no-store")], door::proof(&ctx.secret, ctx.port, &q.n)).into_response()
+}
+
+#[derive(Deserialize)]
+struct TokenQuery {
+    /// `window`: the desktop app's own window, which has its own cookies.
+    #[serde(default, rename = "for")]
+    whom: String,
+}
+
+/// `POST /login-token[?for=window]`, with the secret: a login token that
+/// works once.
+async fn login_token(State(ctx): State<Ctx>, headers: HeaderMap, Query(q): Query<TokenQuery>) -> Response {
+    if !app_bearer_ok(&ctx, &headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let t = ctx.tokens.lock().unwrap().give(q.whom == "window", pages::now());
+    ([(header::CACHE_CONTROL, "no-store")], t).into_response()
+}
+
+#[derive(Deserialize)]
+struct LogoutForm {
+    #[serde(default)]
+    csrf: String,
+}
+
+/// `POST /logout`: ends this browser's session.
+async fn logout(State(ctx): State<Ctx>, me: Me, axum::Form(f): axum::Form<LogoutForm>) -> Response {
+    if ctx.csrf_ok(&me, &f.csrf) {
+        ctx.sessions.lock().unwrap().end(&me.token);
+    }
+    html(shell_bare("Sparepact", &format!("<p>You're logged out. {}</p>", how_to_open())))
+}
+
+/// The session cookie a request carries.
+fn session_token(headers: &HeaderMap, port: u16) -> Option<String> {
+    let name = cookie_name(port);
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .find_map(|c| c.trim().split_once('=').filter(|(k, _)| *k == name).map(|(_, v)| v.to_string()))
 }
 
 /// The fonts, bundled (OFL, assets/fonts): the page loads nothing from the
@@ -425,6 +430,8 @@ async fn font(State(ctx): State<Ctx>, headers: HeaderMap, UrlPath(name): UrlPath
 /// A request from this computer's user: right host, a live session.
 pub struct Me {
     pub token: String,
+    /// In the desktop app's window, not a browser.
+    pub window: bool,
     pub csrf: String,
     pub flash: Option<String>,
     /// The standing at this request, for the stars badge.
@@ -437,17 +444,10 @@ impl FromRequestParts<Ctx> for Me {
         if !host_ok(&parts.headers, ctx.port) {
             return Err((StatusCode::FORBIDDEN, "wrong host").into_response());
         }
-        let name = cookie_name(ctx.port);
-        let token = parts
-            .headers
-            .get_all(header::COOKIE)
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .flat_map(|v| v.split(';'))
-            .find_map(|c| c.trim().split_once('=').filter(|(k, _)| *k == name).map(|(_, v)| v.to_string()));
+        let token = session_token(&parts.headers, ctx.port);
         let mut sessions = ctx.sessions.lock().unwrap();
-        match token.and_then(|t| sessions.get_mut(&t).map(|s| (t, s))) {
-            Some((token, s)) => Ok(Me { token, csrf: s.csrf.clone(), flash: s.flash.take(), standing: ctx.standing.lock().unwrap().clone() }),
+        match token.and_then(|t| sessions.get(&t, pages::now()).map(|s| (t, s))) {
+            Some((token, s)) => Ok(Me { token, window: s.window, csrf: s.csrf.clone(), flash: s.flash.take(), standing: ctx.standing.lock().unwrap().clone() }),
             None => Err((
                 StatusCode::UNAUTHORIZED,
                 html(shell_bare("Sparepact", &format!("<p>{} For your safety this page only opens that way.</p>", how_to_open()))),
@@ -465,7 +465,7 @@ impl AppCtx {
 
     /// A message for the session's next page (already escaped HTML).
     pub fn flash(&self, me: &Me, msg: String) {
-        if let Some(s) = self.sessions.lock().unwrap().get_mut(&me.token) {
+        if let Some(s) = self.sessions.lock().unwrap().get(&me.token, pages::now()) {
             s.flash = Some(msg);
         }
     }
@@ -533,6 +533,7 @@ h1{font:600 var(--fs-xl)/1.2 var(--f-display);margin:0 0 var(--s4)}h2{font-size:
 .side .nav[aria-current=page]{color:var(--side-text);background:var(--side-item);font-weight:600}
 .side .nav[aria-current=page]::before{content:"";position:absolute;left:calc(-1 * var(--s3));top:7px;bottom:7px;width:3px;border-radius:0 2px 2px 0;background:var(--accent)}
 .side .foot{margin-top:auto}
+.side form{margin:0}.side .out{width:100%;background:none;border:0;font-family:inherit;text-align:left;cursor:pointer}
 .main{padding:var(--s7) var(--s6);min-width:0}.main:focus{outline:none}
 .mainbar{display:flex;justify-content:flex-end;margin:calc(-1 * var(--s5)) 0 var(--s4);min-height:32px}
 .lvlbadge{display:inline-flex;align-items:center;gap:var(--s2);font-size:var(--fs-sm);color:var(--muted);text-decoration:none;padding:6px 10px;border-radius:var(--r);white-space:nowrap}.lvlbadge b{color:var(--text);font-weight:600}.lvlbadge:hover,.lvlbadge[aria-current=page]{background:var(--surface)}
@@ -780,6 +781,13 @@ no.type=yes.type='button';no.className='plain';no.textContent=f.getAttribute('da
 no.onclick=function(){d.close()};yes.onclick=function(){yes.disabled=true;d.close();f.submit()};
 d.addEventListener('close',function(){d.remove()});a.append(no,yes);d.append(p,a);document.body.append(d);d.showModal();no.focus()},true)</script>"#;
 
+/// Every script a page can hold; no other runs (`door::guard`).
+fn scripts() -> Vec<&'static str> {
+    let mut v = vec![CONFIRM_JS];
+    v.extend(pages::SCRIPTS);
+    v
+}
+
 const HEAD: &str = r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="data:,">"#;
 
 /// A page without navigation (login problems, setup).
@@ -805,10 +813,16 @@ pub fn shell(title: &str, active: &str, me: &Me, device: &str, backs_up: bool, s
         write!(nav, r#"<a class="nav" href="{path}"{cur}>{}{label}</a>"#, svg(icon(path))).unwrap();
     }
     let log_cur = if active == "/log" { r#" aria-current="page""# } else { "" };
+    // A browser's session can be ended; the window's goes with the agent.
+    let out = if me.window {
+        String::new()
+    } else {
+        format!(r#"<form method="post" action="/logout"><input type="hidden" name="csrf" value="{}"><button class="nav out">Log out</button></form>"#, esc(&me.csrf))
+    };
     let badge = standing.map_or(String::new(), |st| star_badge(st, active));
     let flash = me.flash.as_deref().map_or(String::new(), |f| format!(r#"<div class="flash">{f}</div>"#));
     format!(
-        r##"{HEAD}<title>{t} · Sparepact</title><style>{CSS}</style></head><body><a class="skip" href="#main">Skip to content</a><div class="app"><nav class="side" aria-label="Sparepact"><a class="word" href="/">Sparepact</a><span class="dev">{d}</span>{nav}<a class="nav foot" href="/log"{log_cur}>Log</a></nav><main class="main" id="main" tabindex="-1"><div class="mainbar">{badge}</div><div class="wrap">{flash}{inner}</div></main></div>{CONFIRM_JS}</body></html>"##,
+        r##"{HEAD}<title>{t} · Sparepact</title><style>{CSS}</style></head><body><a class="skip" href="#main">Skip to content</a><div class="app"><nav class="side" aria-label="Sparepact"><a class="word" href="/">Sparepact</a><span class="dev">{d}</span>{nav}<a class="nav foot" href="/log"{log_cur}>Log</a>{out}</nav><main class="main" id="main" tabindex="-1"><div class="mainbar">{badge}</div><div class="wrap">{flash}{inner}</div></main></div>{CONFIRM_JS}</body></html>"##,
         t = esc(title),
         d = esc(device)
     )
@@ -817,6 +831,21 @@ pub fn shell(title: &str, active: &str, me: &Me, device: &str, backs_up: bool, s
 #[cfg(test)]
 mod tests {
     use super::open_hint;
+
+    /// `door::guard` lets only these run: one that's missing there would
+    /// silently do nothing.
+    #[test]
+    fn every_script_in_the_pages_is_allowed_to_run() {
+        let src = [include_str!("mod.rs"), include_str!("pages.rs")].concat();
+        // Before the tests: a script is only ever a constant of its own.
+        let pages: String = src.split("#[cfg(test)]").step_by(1).filter(|p| p.contains("_JS: &str")).collect();
+        let lines: Vec<&str> = pages.lines().filter(|l| l.contains(concat!("<scr", "ipt")) && !l.trim_start().starts_with("//")).collect();
+        for l in &lines {
+            assert!(l.contains(concat!("_JS: &str = r#\"<scr", "ipt>")), "not a constant: {l}");
+        }
+        assert_eq!(lines.len(), super::scripts().len());
+        assert!(!pages.contains(concat!(" on", "click=\"")), "an inline handler never runs");
+    }
 
     #[test]
     fn refusals_name_the_shortcut_each_install_made() {

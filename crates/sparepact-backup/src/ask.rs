@@ -3,7 +3,18 @@
 
 use std::io::{self, BufRead, IsTerminal, Write};
 
+use std::borrow::Cow;
+
 use crate::restore::{Conflict, Keep, utc};
+
+/// A name or path from a backup, safe to print on a terminal: whoever made
+/// the file chose its name, and a terminal obeys the control characters in
+/// it (clear the line, move up). Those, and the ones that reverse or hide
+/// text, show as the replacement character.
+pub fn plain(s: &str) -> Cow<'_, str> {
+    let hides = |c: char| c.is_control() || matches!(c, '\u{061c}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{feff}');
+    if s.contains(hides) { s.replace(hides, "\u{fffd}").into() } else { s.into() }
+}
 
 /// The answers for `conflicts`, asked on this terminal when there is one
 /// (stdin and stdout both). With no one to ask, both files are kept.
@@ -79,6 +90,7 @@ fn describe(out: &mut impl Write, i: usize, n: usize, c: &Conflict, like: usize)
     writeln!(out)?;
     if c.in_backup {
         let (this, other) = c.labels();
+        let (this, other) = (plain(&this), plain(&other));
         writeln!(out, "[{}/{n}] {other} and {this} are both in the backup, and are one name on this disk:", i + 1)?;
         writeln!(out, "    {other}:  {}, {}{}", size(c.other_size), when(c.other_modified), other_newer(c.other_modified, c.modified))?;
         writeln!(out, "    {this}:  {}, {}{}", size(c.size), when(Some(c.modified)), newer(c.modified, c.other_modified))?;
@@ -86,7 +98,7 @@ fn describe(out: &mut impl Write, i: usize, n: usize, c: &Conflict, like: usize)
         writeln!(out, "  s  keep {this}")?;
         writeln!(out, "  b  keep both: {this} is restored as {both_as}")?;
     } else {
-        writeln!(out, "[{}/{n}] {}: a different file of that name is already there, {}", i + 1, c.path, c.other)?;
+        writeln!(out, "[{}/{n}] {}: a different file of that name is already there, {}", i + 1, plain(&c.path), plain(&c.other))?;
         writeln!(out, "    from the backup:  {}, {}{}", size(c.size), when(Some(c.modified)), newer(c.modified, c.other_modified))?;
         writeln!(out, "    already there:    {}, {}{}", size(c.other_size), when(c.other_modified), other_newer(c.other_modified, c.modified))?;
         writeln!(out, "  r  replace it with the backup's")?;
@@ -165,6 +177,19 @@ mod tests {
         // Names that differ on screen stay as they are.
         let (_, out) = answers(&[c("docs/file.txt", true)], "b\n");
         assert!(out.contains("docs/File.txt and docs/file.txt are both"), "{out}");
+    }
+
+    #[test]
+    fn names_cannot_steer_the_terminal() {
+        assert_eq!(plain("a\u{1b}[2K\r\nb\u{202e}gpj.exe\u{9b}"), "a\u{fffd}[2K\u{fffd}\u{fffd}b\u{fffd}gpj.exe\u{fffd}");
+        assert_eq!(plain("caf\u{e9} \u{65e5}\u{672c} \u{1f600}.txt"), "caf\u{e9} \u{65e5}\u{672c} \u{1f600}.txt");
+        for in_backup in [false, true] {
+            let mut x = c("docs/\u{1b}[1A\u{1b}[2Kx", in_backup);
+            x.other = "docs/\u{1b}]0;y\u{7}".into();
+            x.both_name = "\u{1b}[8mz".into();
+            let (_, out) = answers(&[x], "b\n");
+            assert!(!out.contains(['\u{1b}', '\u{7}']), "{out:?}");
+        }
     }
 
     #[test]

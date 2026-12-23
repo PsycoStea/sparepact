@@ -11,12 +11,13 @@
 //!   sparepact-agent app                               (open the Sparepact page in the browser)
 //!   sparepact-agent status
 //!   sparepact-agent recovery-kit                      (new kit; replaces the old one after 24 h)
-//!   sparepact-agent recover --coordinator URL --kit SPR1-... [--keep-devices] (every device lost)
+//!   sparepact-agent recover --coordinator URL [--kit-file FILE] [--keep-devices] (every device lost; asks for the kit)
 //!   sparepact-agent remove-device <id> | cancel <change-id> | delete-account [--yes|--cancel]
 //!
 //! `--state <dir>` picks the state folder (default: platform data dir + "sparepact").
 
 use std::{
+    io::{BufRead, IsTerminal, Read},
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -76,11 +77,16 @@ enum Cmd {
         #[arg(long)]
         code: String,
         /// The account's master.key (copied from a backup device). Required
-        /// to back up (or --kit); donate-only devices don't need it.
-        #[arg(long, conflicts_with = "kit")]
+        /// to back up (or --kit-file); donate-only devices don't need it.
+        #[arg(long, conflicts_with = "kit_file")]
         master_key: Option<PathBuf>,
-        /// The account's recovery kit (SPR1-...), which holds the master key.
+        /// A file with the account's recovery kit (SPR1-...), which holds the
+        /// master key; "-" reads it from standard input. On a terminal you're
+        /// asked for it when it's needed.
         #[arg(long)]
+        kit_file: Option<PathBuf>,
+        /// Not taken any more: other users of this computer can see it.
+        #[arg(long, hide = true)]
         kit: Option<String>,
         #[command(flatten)]
         device: DeviceArgs,
@@ -190,9 +196,13 @@ enum Cmd {
     Recover {
         #[arg(long)]
         coordinator: String,
-        /// The kit, SPR1-... (case and dashes don't matter).
+        /// A file with the kit, SPR1-... (case and dashes don't matter);
+        /// "-" reads it from standard input. Without it, you're asked.
         #[arg(long)]
-        kit: String,
+        kit_file: Option<PathBuf>,
+        /// Not taken any more: other users of this computer can see it.
+        #[arg(long, hide = true)]
+        kit: Option<String>,
         #[arg(long)]
         keep_devices: bool,
         #[command(flatten)]
@@ -495,13 +505,15 @@ async fn real_main() -> Result<()> {
                 println!("A new backup device also needs a copy of {}", state.master_key_path().display());
             }
         }
-        Cmd::Join { coordinator, code, master_key, kit, device } => {
-            let master = match (&master_key, &kit) {
+        Cmd::Join { coordinator, code, master_key, kit_file, kit, device } => {
+            no_kit_argument(&kit)?;
+            let dev = device.new_device();
+            let master = match (&master_key, &kit_file) {
                 (Some(p), _) => Some(read_master(p)?),
-                (None, Some(k)) => Kit::decode(k)?.master,
-                (None, None) => None,
+                (None, None) if !(dev.can_backup && std::io::stdin().is_terminal()) => None,
+                (None, f) => Kit::decode(&read_kit(f.as_deref())?)?.master,
             };
-            let r = setup::join(&dir, &coordinator, &code, master, &device.new_device()).await?;
+            let r = setup::join(&dir, &coordinator, &code, master, &dev).await?;
             println!("joined account {}; this device is {}", &r.account_id[..8], &r.device_id[..8]);
         }
         Cmd::Status => {
@@ -830,17 +842,17 @@ async fn real_main() -> Result<()> {
                 println!(
                     "snapshot {} of {} ({} files, {} folders, {:.1} MB)",
                     h.id,
-                    h.source,
+                    ask::plain(&h.source),
                     h.files,
                     h.dirs,
                     mb(h.bytes)
                 );
                 walk(&mut TreeReader::new(net.repo.store(), &key), &h.root, &mut |path, e| match e.kind {
                     Kind::File => match &e.link {
-                        Some(l) => println!("{:>12}  {path} -> {}", "link", l.target),
-                        None => println!("{:>12}  {path}", e.size),
+                        Some(l) => println!("{:>12}  {} -> {}", "link", ask::plain(path), ask::plain(&l.target)),
+                        None => println!("{:>12}  {}", e.size, ask::plain(path)),
                     },
-                    Kind::Dir => println!("{:>12}  {path}/", ""),
+                    Kind::Dir => println!("{:>12}  {}/", "", ask::plain(path)),
                 })
             })
             .await??;
@@ -871,7 +883,7 @@ async fn real_main() -> Result<()> {
                 took.as_secs_f64()
             );
             for l in s.lines() {
-                println!("  {l}");
+                println!("  {}", ask::plain(&l));
             }
             print_net(&repo.store().stats());
             if !s.failed.is_empty() {
@@ -928,7 +940,9 @@ async fn real_main() -> Result<()> {
                 }
             }
         }
-        Cmd::Recover { coordinator, kit, keep_devices, device } => {
+        Cmd::Recover { coordinator, kit_file, kit, keep_devices, device } => {
+            no_kit_argument(&kit)?;
+            let kit = read_kit(kit_file.as_deref())?;
             let r = setup::recover(&dir, &coordinator, &kit, keep_devices, &device.new_device()).await?;
             println!("recovered account {}; this device is {}", &r.account_id[..8], &r.device_id[..8]);
             if r.removed > 0 {
@@ -1190,6 +1204,39 @@ fn open_browser(url: &str) -> bool {
 
 fn coordinator(state: &State) -> Result<Coordinator> {
     Coordinator::for_state(state)
+}
+
+/// A program's arguments are visible to every user of the computer, and stay
+/// in the shell's history; the kit unlocks the account and its backups.
+fn no_kit_argument(kit: &Option<String>) -> Result<()> {
+    if kit.is_some() {
+        bail!(
+            "--kit isn't taken any more: other users of this computer can see a program's arguments, and your shell may have saved this line \
+             in its history (delete it there). Run the command without --kit and paste the kit when asked, or use --kit-file FILE"
+        );
+    }
+    Ok(())
+}
+
+/// The recovery kit's line, from `file` ("-" and no terminal: standard
+/// input), else asked for.
+fn read_kit(file: Option<&Path>) -> Result<String> {
+    // A saved kit's file (the app's download) is a few hundred bytes.
+    const MAX: u64 = 64 * 1024;
+    let mut text = String::new();
+    match file {
+        Some(p) if p != Path::new("-") => {
+            std::fs::File::open(p).and_then(|f| f.take(MAX).read_to_string(&mut text)).with_context(|| format!("reading {}", p.display()))?;
+        }
+        None if std::io::stdin().is_terminal() => {
+            eprint!("Your recovery kit (SPR1-...): ");
+            std::io::stdin().lock().take(MAX).read_line(&mut text)?;
+        }
+        _ => {
+            std::io::stdin().lock().take(MAX).read_to_string(&mut text)?;
+        }
+    }
+    setup::kit_line(&text).map(str::to_string).context("there's no recovery kit in that (a line that starts with SPR1-)")
 }
 
 fn read_master(path: &Path) -> Result<MasterKey> {

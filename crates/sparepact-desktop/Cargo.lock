@@ -3184,11 +3184,13 @@ name = "sparepact-desktop"
 version = "0.2.49"
 dependencies = [
  "dirs 6.0.0",
+ "getrandom 0.3.4",
  "libloading",
  "objc2-app-kit",
  "objc2-foundation",
  "plist",
  "serde_json",
+ "sha2",
  "tauri",
  "tauri-build",
  "tauri-plugin-opener",

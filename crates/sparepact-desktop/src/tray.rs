@@ -10,8 +10,6 @@
 //! login.
 
 use std::{
-    io::{Read, Write},
-    net::{SocketAddr, TcpStream},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -126,7 +124,7 @@ pub fn start(app: &AppHandle, sh: Arc<Shared>, state: PathBuf) -> tauri::Result<
             log.log.line("tray: Back up now");
             let (st, app) = (st.clone(), app.clone());
             std::thread::spawn(move || {
-                let r = crate::agent_page(&st).and_then(|(port, secret)| http(port, "POST", "/tray/backup-now", &secret));
+                let r = crate::page::agent(&st).and_then(|mut a| a.ask("POST", "/tray/backup-now"));
                 if let Some(sh) = app.try_state::<Arc<Shared>>() {
                     sh.log.line(format!("tray: Back up now answered {:?}", r.map(|r| r.0)));
                 }
@@ -177,7 +175,7 @@ fn ask(t: &Tray, sh: &Shared, state: &Path) {
     let mut last: Option<TrayStatus> = None;
     let mut misses = 0;
     loop {
-        let answer = crate::agent_page(state).and_then(|(port, secret)| http(port, "GET", "/tray.json", &secret));
+        let answer = crate::page::agent(state).and_then(|mut a| a.ask("GET", "/tray.json"));
         let status = TrayStatus::after_poll(last.as_ref(), answer, &mut misses);
         if last.as_ref() != Some(&status) {
             sh.log.line(format!("tray: {:?}: {}", status.kind, status.line));
@@ -265,16 +263,4 @@ fn menu_bar_dark(icon: &TrayIcon) -> Option<bool> {
     })
     .ok()
     .flatten()
-}
-
-/// One HTTP/1.1 request to the agent's page on this computer, with the
-/// app's secret. `None` when it doesn't answer.
-fn http(port: u16, method: &str, path: &str, secret: &str) -> Option<(u16, Vec<u8>)> {
-    let mut s = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_secs(1)).ok()?;
-    s.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
-    s.set_write_timeout(Some(Duration::from_secs(5))).ok()?;
-    write!(s, "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {secret}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").ok()?;
-    let mut buf = Vec::new();
-    s.take(1 << 20).read_to_end(&mut buf).ok()?;
-    logic::parse_http(&buf)
 }
