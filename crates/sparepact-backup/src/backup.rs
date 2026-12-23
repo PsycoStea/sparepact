@@ -1676,10 +1676,15 @@ mod tests {
         }
         let (repo, key) = (Repo::open(t.path().join("repo")).unwrap(), MasterKey::generate());
         backup(&repo, &key, &src, &BackupOptions::default(), 1_790_000_000).unwrap();
-        // Moves their change time, so they're looked at again at all.
+        // Moves their change time, so they're looked at again at all. The
+        // clock behind it only moves every few milliseconds.
         for n in ["same", "other"] {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(src.join(n), fs::Permissions::from_mode(0o600)).unwrap();
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let changed = || fs::metadata(src.join(n)).map(|m| (m.ctime(), m.ctime_nsec())).unwrap();
+            let was = changed();
+            while changed() == was {
+                fs::set_permissions(src.join(n), fs::Permissions::from_mode(0o600)).unwrap();
+            }
         }
         let new = t.path().join("new");
         LOOKED_AT.set(Some(Box::new(move |p| {
