@@ -322,7 +322,7 @@ pub async fn run(state: &State, opts: RunOptions) -> Result<()> {
             }
             Err(e) => {
                 warn!("check-in failed: {e:#}");
-                crate::update::checkin_failed(&state.dir);
+                crate::update::checkin_failed(&state.dir, &e);
                 crate::transfers::put_back(&state.dir, req.transfers);
                 opts.checkin_secs.unwrap_or(60).min(60)
             }

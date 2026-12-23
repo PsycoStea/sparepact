@@ -102,11 +102,10 @@ impl State {
         if dir.join("config.json").exists() {
             bail!("{} already holds a Sparepact device; use a different --state folder", dir.display());
         }
-        fs::create_dir_all(dir)?;
-        restrict_dir(dir)?;
-        write_secret(&dir.join("device.key"), &device.to_bytes())?;
+        prepare_dir(dir)?;
+        write_key(&dir.join("device.key"), &device.to_bytes())?;
         if let Some(m) = master {
-            write_secret(&dir.join("master.key"), m.as_bytes())?;
+            write_key(&dir.join("master.key"), m.as_bytes())?;
         }
         let state = Self { dir: dir.to_path_buf(), config };
         state.save_config()?;
@@ -270,6 +269,27 @@ pub fn write_secret(path: &Path, bytes: &[u8]) -> Result<()> {
     f.write_all(bytes)?;
     f.sync_all()?;
     Ok(())
+}
+
+/// The state folder, readable only by its owner.
+pub(crate) fn prepare_dir(dir: &Path) -> Result<()> {
+    fs::create_dir_all(dir)?;
+    restrict_dir(dir)
+}
+
+/// [`write_secret`], unless a setup that was cut short left this same key.
+fn write_key(path: &Path, bytes: &[u8]) -> Result<()> {
+    if fs::read(path).is_ok_and(|b| b == bytes) { Ok(()) } else { write_secret(path, bytes) }
+}
+
+/// Writes `name` in `dir` whole or not at all, readable only by its owner,
+/// over one that's there.
+pub(crate) fn replace_secret(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
+    let tmp = dir.join(format!("{name}.new"));
+    // One left by a crash.
+    let _ = fs::remove_file(&tmp);
+    write_secret(&tmp, bytes)?;
+    fs::rename(&tmp, dir.join(name)).with_context(|| format!("writing {name}"))
 }
 
 /// Only the owner may read the state folder (it holds the keys). Done before

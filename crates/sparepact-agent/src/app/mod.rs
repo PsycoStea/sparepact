@@ -139,6 +139,10 @@ pub type Ctx = Arc<AppCtx>;
 /// so a bookmark keeps working, else the first free one from 7450.
 pub async fn start(dir: PathBuf, ctl: ServiceCtl, standing: SharedStanding) -> Result<()> {
     let last = door::last_port(&dir);
+    // Finished, but this program ended before it could tidy up.
+    if crate::setup::is_set_up(&dir) {
+        crate::setup::forget_attempt(&dir);
+    }
     let mut bound = None;
     for port in last.into_iter().chain(DEFAULT_PORT..DEFAULT_PORT + 20) {
         if let Ok(l) = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port))).await {

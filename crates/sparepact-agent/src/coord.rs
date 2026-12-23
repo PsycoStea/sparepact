@@ -9,7 +9,7 @@
 
 use std::{
     sync::RwLock,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result};
@@ -23,6 +23,18 @@ const MAX_RATE_LIMIT_RETRIES: u32 = 5;
 /// Longer waits are reported as errors instead (the caller retries later).
 const MAX_RATE_LIMIT_WAIT_SECS: u64 = 300;
 const HEALTH: &str = "/v0/health";
+
+/// The longest a reply may be: whatever answers at the coordinator's address
+/// is read before its signature can be checked (R3-F1).
+const MAX_REPLY: usize = 16 << 20;
+/// The two listings of everything an account has: about 160 bytes for each
+/// 64 MiB block, so this is some 100 TB of backups.
+const MAX_LISTING: usize = 256 << 20;
+/// Nothing at all arrived for this long. Longer than `/v0/wait` is held (50
+/// s; 80 at most) and a big request takes on a slow line.
+const SILENCE: Duration = Duration::from_secs(180);
+/// The whole call, however slowly it trickles in.
+const WHOLE_CALL: Duration = Duration::from_secs(30 * 60);
 
 pub struct Coordinator {
     base: String,
@@ -39,7 +51,12 @@ impl Coordinator {
         Self::install_tls();
         Self {
             base: base.trim_end_matches('/').to_string(),
-            http: reqwest::Client::new(),
+            http: reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(20))
+                .read_timeout(SILENCE)
+                .timeout(WHOLE_CALL)
+                .build()
+                .unwrap_or_default(),
             key,
             pinned: RwLock::new(None),
         }
@@ -99,7 +116,8 @@ impl Coordinator {
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.trim().parse().ok());
         let sig = resp.headers().get(HDR_RESPONSE_SIGNATURE).and_then(|v| v.to_str().ok()).map(str::to_string);
-        let bytes = resp.bytes().await?.to_vec();
+        let most = if matches!(path, "/v0/blocks" | "/v0/snapshots") { MAX_LISTING } else { MAX_REPLY };
+        let bytes = read_capped(resp, most).await.with_context(|| format!("coordinator: {method} {path}"))?;
         self.verify(method, path, &nonce, status, &bytes, sig.as_deref()).await?;
         Ok((status, retry_after, bytes))
     }
@@ -109,13 +127,8 @@ impl Coordinator {
             Some(k) => k,
             // Learning the key: the one reply taken on trust.
             None if path == HEALTH => return Ok(()),
-            None => {
-                // Boxed: health() comes back through raw().
-                let h = Box::pin(self.health()).await.context("learning the coordinator's key")?;
-                let k = h.coordinator_key.context("the coordinator publishes no key")?;
-                *self.pinned.write().unwrap() = Some(k.clone());
-                k
-            }
+            // Boxed: health() comes back through raw().
+            None => Box::pin(self.learn_key()).await?,
         };
         verify_response(&key, &self.key.device_id(), nonce, method, path, status, body, sig).map_err(|e| {
             anyhow::Error::new(Unverified { method: method.into(), path: path.into(), status, why: e.to_string() })
@@ -180,6 +193,18 @@ impl Coordinator {
         self.checked(method, path, body).await.map(|_| ())
     }
 
+    /// The coordinator's key: the pinned one, else the one it publishes,
+    /// which replies are checked against from now on.
+    pub async fn learn_key(&self) -> Result<String> {
+        if let Some(k) = self.pinned() {
+            return Ok(k);
+        }
+        let h = self.health().await.context("learning the coordinator's key")?;
+        let k = h.coordinator_key.context("the coordinator publishes no key")?;
+        *self.pinned.write().unwrap() = Some(k.clone());
+        Ok(k)
+    }
+
     /// `GET /v0/health`: liveness and the coordinator's public key.
     pub async fn health(&self) -> Result<sparepact_protocol::Health> {
         self.get("/v0/health").await
@@ -200,6 +225,23 @@ impl Coordinator {
             Err(e) => GaveBack::Failed(e),
         }
     }
+}
+
+/// The body of `resp`, at most `most` bytes of it: a longer one is an error
+/// and isn't read to its end.
+pub async fn read_capped(mut resp: reqwest::Response, most: usize) -> Result<Vec<u8>> {
+    let too_long = || anyhow::anyhow!("the reply is longer than {most} bytes: ignored");
+    if resp.content_length().is_some_and(|n| n > most as u64) {
+        return Err(too_long());
+    }
+    let mut out = Vec::new();
+    while let Some(b) = resp.chunk().await? {
+        if out.len() + b.len() > most {
+            return Err(too_long());
+        }
+        out.extend_from_slice(&b);
+    }
+    Ok(out)
 }
 
 /// What came of giving a repair job back ([`Coordinator::give_back_repair`]).
@@ -261,6 +303,21 @@ impl std::error::Error for Unverified {}
 /// The coordinator refused with this status (a verified reply).
 pub fn refused(e: &anyhow::Error, status: u16) -> Option<&Refused> {
     e.chain().find_map(|c| c.downcast_ref::<Refused>()).filter(|r| r.status == status)
+}
+
+/// The coordinator itself refused (a verified 4xx): what was asked didn't
+/// happen. After any other error of a call that changes something, it may
+/// have.
+pub fn said_no(e: &anyhow::Error) -> bool {
+    e.chain().find_map(|c| c.downcast_ref::<Refused>()).is_some_and(|r| (400..500).contains(&r.status))
+}
+
+/// A failure that says nothing about this version of the agent: nothing
+/// answered, something else did, or the coordinator was busy or broken.
+pub fn passing(e: &anyhow::Error) -> bool {
+    unreachable(e)
+        || e.chain().any(|c| c.is::<Unverified>() || c.is::<reqwest::Error>())
+        || e.chain().find_map(|c| c.downcast_ref::<Refused>()).is_some_and(|r| r.status == 429 || r.status >= 500)
 }
 
 /// An error in plain words, for the app and the CLI: a refusal (4xx) is the

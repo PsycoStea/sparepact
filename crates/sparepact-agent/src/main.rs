@@ -39,8 +39,7 @@ use sparepact_agent::{
 use sparepact_backup::{Kind, Repo, TreeReader, ask, prune, restore_choosing, scan, walk};
 use sparepact_core::MasterKey;
 use sparepact_protocol::{
-    AccountStatus, DeviceList, DeviceRegistration, LeaveStatus, LinkCode, PendingChange, RecoveryCodeSet,
-    SetRecoveryCode,
+    AccountStatus, DeviceList, DeviceRegistration, LeaveStatus, LinkCode, PendingChange,
 };
 use tracing_subscriber::EnvFilter;
 
@@ -487,7 +486,7 @@ async fn real_main() -> Result<()> {
 
     match cli.cmd {
         Cmd::Init { coordinator, email, invite, device } => {
-            let r = setup::create(&dir, &coordinator, &email, invite, &device.new_device()).await?;
+            let r = setup::create(&dir, &coordinator, &email, invite, &device.new_device()).await.map_err(show_unsure_kit)?;
             println!("account {} created; this device is {}", &r.account_id[..8], &r.device_id[..8]);
             println!("state: {}", dir.display());
             if let Some(kit) = &r.kit {
@@ -923,14 +922,7 @@ async fn real_main() -> Result<()> {
         Cmd::UpdateWatch { exe, to, args } => sparepact_agent::update::watch(&dir, &exe, &to, &args)?,
         Cmd::RecoveryKit => {
             let state = State::load(&dir)?;
-            // A donate-only account's kit holds just the code; the
-            // coordinator refuses a donate-only device when the account has
-            // backup devices (the kit must carry their master key).
-            let master = if state.config.can_backup { Some(state.master_key()?) } else { None };
-            let kit = Kit::new(master);
-            let r: RecoveryCodeSet = coordinator(&state)?
-                .send("POST", "/v0/recovery-code", Some(&SetRecoveryCode { recovery_code: kit.code_hex() }))
-                .await?;
+            let (kit, r) = setup::new_kit(&state).await.map_err(show_unsure_kit)?;
             print_kit(&kit);
             match r.pending {
                 None => println!("This kit is in effect now."),
@@ -943,7 +935,7 @@ async fn real_main() -> Result<()> {
         Cmd::Recover { coordinator, kit_file, kit, keep_devices, device } => {
             no_kit_argument(&kit)?;
             let kit = read_kit(kit_file.as_deref())?;
-            let r = setup::recover(&dir, &coordinator, &kit, keep_devices, &device.new_device()).await?;
+            let r = setup::recover(&dir, &coordinator, &kit, keep_devices, &device.new_device()).await.map_err(show_unsure_kit)?;
             println!("recovered account {}; this device is {}", &r.account_id[..8], &r.device_id[..8]);
             if r.removed > 0 {
                 println!("removed {} other device(s); their pieces will be rebuilt elsewhere", r.removed);
@@ -1188,6 +1180,13 @@ fn print_kit(kit: &Kit) {
         println!("Keep it somewhere safe: if every device is lost, it gets you back into your account.");
     }
     println!();
+}
+
+/// Shows the kit of a request that may have worked before the error is.
+fn show_unsure_kit(e: anyhow::Error) -> anyhow::Error {
+    let Some(kit) = setup::unsure(&e).and_then(|u| u.kit.as_ref()) else { return e };
+    print_kit(kit);
+    e.context("save the recovery kit above and keep any older one too: one of them works. Then run the same command again; if it had worked, it carries on from there")
 }
 
 /// Opens `url` in the default browser.

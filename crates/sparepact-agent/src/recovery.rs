@@ -18,6 +18,13 @@ pub struct Kit {
     pub master: Option<MasterKey>,
 }
 
+/// Without its secrets.
+impl std::fmt::Debug for Kit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Kit")
+    }
+}
+
 impl Kit {
     /// A new code, with the master key if the account backs up.
     pub fn new(master: Option<MasterKey>) -> Self {

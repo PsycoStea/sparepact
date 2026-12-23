@@ -253,6 +253,10 @@ pub struct Pending {
     /// Check-ins `to` tried and couldn't make.
     #[serde(default)]
     pub failed_checkins: u32,
+    /// One of them was refused, or its answer not understood: not an
+    /// outage, but this version.
+    #[serde(default)]
+    pub at_fault: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -336,9 +340,10 @@ pub fn describe(dir: &Path, cfg: &Mode, base: &str, now: i64) -> Vec<String> {
     };
     let checked = s.checked_at.map_or("not checked yet".to_string(), |t| format!("checked {}", ago(now - t)));
     match s.latest.as_deref() {
-        Some(l) if newer(l, VERSION) && s.undone.as_ref().is_some_and(|u| u.from == l) => match s.undone.as_ref().and_then(|u| u.retry_after) {
-            Some(t) => out.push(format!(
-                "version {VERSION} · {l} couldn't reach the coordinator after updating and was undone · trying it again {} · {how}",
+        Some(l) if newer(l, VERSION) && s.undone.as_ref().is_some_and(|u| u.from == l) => match s.undone.as_ref().and_then(|u| retry_at(&s, u).map(|t| (t, u.retry_after.is_some()))) {
+            Some((t, unreachable)) => out.push(format!(
+                "version {VERSION} · {l} {} and was undone · trying it again {} · {how}",
+                if unreachable { "couldn't reach the coordinator after updating" } else { "didn't work properly here" },
                 later(t - now)
             )),
             None => out.push(format!("version {VERSION} · {l} didn't work properly here and was undone · {how}")),
@@ -636,31 +641,43 @@ fn undo_update(dir: &Path, why: &str, retry_after: Option<i64>) -> Result<()> {
 }
 
 /// A check-in this version couldn't make: counted while it's a new version
-/// waiting for its first good check-in.
-pub fn checkin_failed(dir: &Path) {
+/// waiting for its first good check-in, and whether it was this version's
+/// own fault.
+pub fn checkin_failed(dir: &Path, e: &anyhow::Error) {
     if Status::load(dir).pending.is_some_and(|p| p.to == VERSION) {
         Status::change(dir, |s| {
             if let Some(p) = s.pending.as_mut().filter(|p| p.to == VERSION) {
                 p.failed_checkins += 1;
+                p.at_fault |= !crate::coord::passing(e);
             }
         });
     }
 }
 
-/// The version not to install (again) now: the last one undone, unless it
-/// was undone for being unreachable and its retry time has come.
+/// The version not to install (again) now: the last one undone, unless its
+/// retry time has come (see [`retry_at`]).
 pub fn skipped(s: &Status, now: i64) -> Option<String> {
-    s.undone.as_ref().filter(|d| d.retry_after.is_none_or(|t| now < t)).map(|d| d.from.clone())
+    s.undone.as_ref().filter(|d| retry_at(s, d).is_none_or(|t| now < t)).map(|d| d.from.clone())
+}
+
+/// When the undone `d` is tried again. One undone for being unreachable has
+/// its own time. One that didn't work is skipped for good, but not while this
+/// version is below the network's minimum: staying on it would shut this
+/// device out, so it's tried once a day.
+fn retry_at(s: &Status, d: &Done) -> Option<i64> {
+    let below = s.min_version.as_deref().is_some_and(|m| newer(m, VERSION));
+    d.retry_after.or_else(|| below.then(|| d.at + check_every_secs()))
 }
 
 /// What to do about a new version still waiting for its first check-in.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Unconfirmed {
     Wait,
-    /// The coordinator answers but this version can't check in: undo, skip
-    /// it for good.
+    /// The coordinator answers but this version can't check in, by its own
+    /// fault: undo, skip it for good.
     Undo,
-    /// Nothing answers this version, after enough tries: undo, retry later.
+    /// Nothing answers this version, or the coordinator was busy or broken,
+    /// after enough tries: undo, retry later.
     UndoRetry,
 }
 
@@ -674,10 +691,11 @@ fn awake_secs() -> i64 {
 }
 
 /// `awake`: seconds this process (the new version) has been running awake.
+/// `coordinator_up`: it answered with its own signature.
 pub fn unconfirmed(p: &Pending, awake: i64, coordinator_up: bool) -> Unconfirmed {
     if p.to != VERSION || awake <= confirm_within_secs() {
         Unconfirmed::Wait
-    } else if coordinator_up {
+    } else if coordinator_up && (p.at_fault || p.failed_checkins == 0) {
         Unconfirmed::Undo
     } else if p.failed_checkins >= unreachable_fails() {
         Unconfirmed::UndoRetry
@@ -739,26 +757,32 @@ fn http() -> reqwest::Client {
     reqwest::Client::builder().timeout(Duration::from_secs(600)).build().unwrap_or_default()
 }
 
+/// The manifest and its signature are read before they can be checked: no
+/// more than this of either (both are under 2 KB).
+const MAX_MANIFEST: usize = 64 * 1024;
+const MAX_SIGNATURE: usize = 4 * 1024;
+
 /// Fetches and verifies the manifest. `None`: none published yet.
 pub async fn fetch_manifest(base: &str, keys: &[&str]) -> Result<Option<Manifest>> {
     let base = base.trim_end_matches('/');
-    let get = |path: &'static str| {
+    let get = |path: &'static str, most: usize| {
         let url = format!("{base}/download/{path}");
         async move {
             let r = http()
                 .get(&url)
                 .header("cache-control", "no-cache")
+                .timeout(Duration::from_secs(60))
                 .send()
                 .await
                 .with_context(|| format!("contacting {base}"))?;
             match r.status().as_u16() {
-                200 => Ok(Some(r.bytes().await?.to_vec())),
+                200 => crate::coord::read_capped(r, most).await.with_context(|| url.clone()).map(Some),
                 404 => Ok(None),
                 s => bail!("{url}: HTTP {s}"),
             }
         }
     };
-    let (Some(json), Some(sig)) = (get("manifest.json").await?, get("manifest.json.minisig").await?) else {
+    let (Some(json), Some(sig)) = (get("manifest.json", MAX_MANIFEST).await?, get("manifest.json.minisig", MAX_SIGNATURE).await?) else {
         return Ok(None);
     };
     // A manifest and signature from different releases (one cached, one
@@ -995,7 +1019,7 @@ pub fn install(dir: &Path, staged: Staged) -> Result<()> {
         return Err(e);
     }
     Status::change(dir, |s| {
-        s.pending = Some(Pending { from: VERSION.to_string(), to: staged.version.clone(), at: now_secs(), starts: 0, failed_checkins: 0 })
+        s.pending = Some(Pending { from: VERSION.to_string(), to: staged.version.clone(), at: now_secs(), starts: 0, failed_checkins: 0, at_fault: false })
     });
     info!(from = VERSION, to = %staged.version, "updated: restarting into the new version");
     restart_into(dir, &staged.version)
@@ -1120,7 +1144,7 @@ pub async fn run_loop(dir: PathBuf, tx: tokio::sync::mpsc::Sender<crate::service
             && p.to == VERSION
             && awake_secs() > confirm_within_secs()
         {
-            let undone = match unconfirmed(&p, awake_secs(), coordinator_up(&base).await) {
+            let undone = match unconfirmed(&p, awake_secs(), coordinator_up(&state).await) {
                 Unconfirmed::Wait => None,
                 Unconfirmed::Undo => Some(undo_update(&dir, "it couldn't check in", None)),
                 Unconfirmed::UndoRetry => {
@@ -1155,16 +1179,15 @@ pub async fn run_loop(dir: PathBuf, tx: tokio::sync::mpsc::Sender<crate::service
     }
 }
 
-async fn coordinator_up(base: &str) -> bool {
-    if lab_break("offline") {
+/// Is the coordinator well? Only its own signed answer counts: a hotel's
+/// login page, or anyone on the way, can say "200 OK" too, and would have
+/// this version skipped for good.
+async fn coordinator_up(state: &crate::state::State) -> bool {
+    if lab_break("offline") || state.config.coordinator_key.is_none() {
         return false;
     }
-    http()
-        .get(format!("{}/v0/health", base.trim_end_matches('/')))
-        .timeout(Duration::from_secs(20))
-        .send()
-        .await
-        .is_ok_and(|r| r.status().is_success())
+    let Ok(c) = crate::coord::Coordinator::for_state(state) else { return false };
+    tokio::time::timeout(Duration::from_secs(20), c.health()).await.is_ok_and(|h| h.is_ok())
 }
 
 /// Good enough to spread start times: the clock's nanoseconds and the PID.
@@ -1340,7 +1363,7 @@ mod tests {
 
     #[test]
     fn watch_steps() {
-        let p = Pending { from: "1.0.0".into(), to: "1.0.1".into(), at: 0, starts: 1, failed_checkins: 0 };
+        let p = Pending { from: "1.0.0".into(), to: "1.0.1".into(), at: 0, starts: 1, failed_checkins: 0, at_fault: false };
         assert_eq!(watch_step(Some(&p), "1.0.1", false, false), WatchStep::Wait);
         assert_eq!(watch_step(Some(&p), "1.0.1", true, false), WatchStep::Undo, "stopped before checking in");
         assert_eq!(watch_step(Some(&p), "1.0.1", true, true), WatchStep::Undo);
@@ -1364,7 +1387,7 @@ mod tests {
         let mark = d.path().join("previous-started");
         script(&prev_path(&exe), &format!("touch {}", mark.display()));
         Status::change(d.path(), |s| {
-            s.pending = Some(Pending { from: VERSION.into(), to: "99.0.0".into(), at: 0, starts: 1, failed_checkins: 0 })
+            s.pending = Some(Pending { from: VERSION.into(), to: "99.0.0".into(), at: 0, starts: 1, failed_checkins: 0, at_fault: false })
         });
         watch(d.path(), &exe, "99.0.0", &[]).unwrap();
         let s = Status::load(d.path());
@@ -1404,7 +1427,7 @@ mod tests {
 
     #[test]
     fn a_new_version_nothing_answers_is_undone_after_enough_tries_and_retried_later() {
-        let p = |failed| Pending { from: "1.0.0".into(), to: VERSION.into(), at: 0, starts: 1, failed_checkins: failed };
+        let p = |failed| Pending { from: "1.0.0".into(), to: VERSION.into(), at: 0, starts: 1, failed_checkins: failed, at_fault: false };
         let window = confirm_within_secs();
         // Awake in this process for less than the window (however long ago
         // the swap was, e.g. a laptop that slept since): wait.
@@ -1434,7 +1457,7 @@ mod tests {
         // The retried version checks in: the undo is forgotten.
         let d = tempfile::tempdir().unwrap();
         Status::change(d.path(), |s| {
-            s.pending = Some(Pending { from: "1.0.0".into(), to: VERSION.into(), at: 0, starts: 1, failed_checkins: 0 });
+            s.pending = Some(Pending { from: "1.0.0".into(), to: VERSION.into(), at: 0, starts: 1, failed_checkins: 0, at_fault: false });
             s.undone = Some(Done { from: VERSION.into(), to: "1.0.0".into(), at: 0, retry_after: Some(10) });
         });
         after_checkin(d.path(), None, 100);
@@ -1446,16 +1469,16 @@ mod tests {
     #[test]
     fn failed_checkins_count_only_for_this_version() {
         let d = tempfile::tempdir().unwrap();
-        checkin_failed(d.path());
+        checkin_failed(d.path(), &anyhow::anyhow!("x"));
         assert_eq!(Status::load(d.path()), Status::default(), "nothing pending: nothing written");
         Status::change(d.path(), |s| {
-            s.pending = Some(Pending { from: "1.0.0".into(), to: VERSION.into(), at: 0, starts: 1, failed_checkins: 0 })
+            s.pending = Some(Pending { from: "1.0.0".into(), to: VERSION.into(), at: 0, starts: 1, failed_checkins: 0, at_fault: false })
         });
-        checkin_failed(d.path());
-        checkin_failed(d.path());
+        checkin_failed(d.path(), &anyhow::anyhow!("x"));
+        checkin_failed(d.path(), &anyhow::anyhow!("x"));
         assert_eq!(Status::load(d.path()).pending.unwrap().failed_checkins, 2);
         Status::change(d.path(), |s| s.pending.as_mut().unwrap().to = "0.0.1".into());
-        checkin_failed(d.path());
+        checkin_failed(d.path(), &anyhow::anyhow!("x"));
         assert_eq!(Status::load(d.path()).pending.unwrap().failed_checkins, 2);
     }
 
@@ -1723,5 +1746,100 @@ mod tests {
             lines.iter().any(|l| l == "! couldn't check for updates: the download stopped at 12.3 of 24.9 MB (continues from there next time) · trying again in 59 min"),
             "{lines:?}"
         );
+    }
+
+    fn refused(status: u16) -> anyhow::Error {
+        crate::coord::Refused { method: "POST".into(), path: "/v0/checkin".into(), status, msg: String::new(), body: vec![] }.into()
+    }
+
+    /// An outage or a busy coordinator never skips a version for good, also
+    /// when health answers; a refusal of this version does.
+    #[test]
+    fn only_this_versions_own_fault_skips_it_for_good() {
+        let unverified = || crate::coord::Unverified { method: "POST".into(), path: "/v0/checkin".into(), status: 200, why: "x".into() }.into();
+        let window = confirm_within_secs();
+        for (e, fault) in [(refused(500), false), (refused(503), false), (refused(429), false), (unverified(), false), (refused(400), true), (refused(401), true), (anyhow::anyhow!("unexpected response"), true)] {
+            let d = tempfile::tempdir().unwrap();
+            Status::change(d.path(), |s| {
+                s.pending = Some(Pending { from: "1.0.0".into(), to: VERSION.into(), at: 0, starts: 1, failed_checkins: 0, at_fault: false })
+            });
+            for _ in 0..unreachable_fails() {
+                checkin_failed(d.path(), &e);
+            }
+            let p = Status::load(d.path()).pending.unwrap();
+            let want = if fault { Unconfirmed::Undo } else { Unconfirmed::UndoRetry };
+            assert_eq!(unconfirmed(&p, window + 1, true), want, "{e:#}");
+            assert_eq!(unconfirmed(&p, window + 1, false), Unconfirmed::UndoRetry, "{e:#}");
+        }
+    }
+
+    #[test]
+    fn the_networks_minimum_overrides_a_skip_once_a_day() {
+        let day = check_every_secs();
+        let mut s = Status { undone: Some(Done { from: "99.0.0".into(), to: VERSION.into(), at: 1000, retry_after: None }), ..Status::default() };
+        assert_eq!(skipped(&s, 1000 + 100 * day).as_deref(), Some("99.0.0"));
+        s.min_version = Some(VERSION.into());
+        assert_eq!(skipped(&s, 1000 + 100 * day).as_deref(), Some("99.0.0"), "at the minimum: no need");
+        s.min_version = Some("99.0.0".into());
+        assert_eq!(skipped(&s, 1000 + day - 1).as_deref(), Some("99.0.0"));
+        assert_eq!(skipped(&s, 1000 + day), None);
+    }
+
+    /// Only the coordinator's own signed answer says it's up.
+    #[tokio::test]
+    async fn a_login_page_that_says_ok_is_not_the_coordinator() {
+        use axum::{Router, http::HeaderMap, routing::get};
+        let key = sparepact_protocol::auth::DeviceKey::generate();
+        let (genuine, k) = (std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)), key.device_id());
+        let key = std::sync::Arc::new(key);
+        let g = genuine.clone();
+        let app = Router::new().route("/v0/health", get(move |h: HeaderMap| {
+            let get = |n: &str| h.get(n).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+            let body = br#"{"status":"ok"}"#.to_vec();
+            use sparepact_protocol::auth::{HDR_DEVICE, HDR_NONCE, HDR_RESPONSE_SIGNATURE};
+            let sig = key.sign_response(&get(HDR_DEVICE), &get(HDR_NONCE), "GET", "/v0/health", 200, &body);
+            let sig = if g.load(std::sync::atomic::Ordering::SeqCst) { sig } else { "00".repeat(64) };
+            async move { ([(HDR_RESPONSE_SIGNATURE, sig)], body) }
+        }));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await });
+        let d = tempfile::tempdir().unwrap();
+        let created = sparepact_protocol::AccountCreated { account_id: "a".repeat(32), device_id: "d".repeat(64) };
+        let dev = crate::setup::NewDevice { name: "x".into(), can_backup: false, donates: true, donate_bytes: 1 };
+        let mut cfg = crate::setup::config(&base, &created, &dev.registration(), 1);
+        cfg.coordinator_key = Some(k);
+        let state = crate::state::State::create(&d.path().join("s"), cfg, &sparepact_protocol::auth::DeviceKey::generate(), None).unwrap();
+        assert!(!coordinator_up(&state).await);
+        genuine.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(coordinator_up(&state).await);
+    }
+
+    /// R3-F1: whatever is served as the manifest or its signature, only a
+    /// little of it is read. The body here never ends.
+    #[tokio::test]
+    async fn an_endless_manifest_is_given_up_at_once() {
+        use axum::{Router, body::Body, routing::get};
+        let sent = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let endless = |sent: std::sync::Arc<std::sync::atomic::AtomicUsize>| {
+            Body::from_stream(futures::stream::repeat_with(move || {
+                sent.fetch_add(16 * 1024, std::sync::atomic::Ordering::SeqCst);
+                Ok::<_, std::io::Error>(vec![b' '; 16 * 1024])
+            }))
+        };
+        for bad in ["manifest", "signature"] {
+            let (a, b) = (sent.clone(), sent.clone());
+            let app = Router::new()
+                .route("/download/manifest.json", get(move || async move { if bad == "manifest" { endless(a) } else { Body::from("{}") } }))
+                .route("/download/manifest.json.minisig", get(move || async move { if bad == "signature" { endless(b) } else { Body::from("x") } }));
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", l.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(l, app).await });
+            let r = tokio::time::timeout(Duration::from_secs(10), fetch_manifest(&base, &[test_key()])).await.expect("given up");
+            assert!(format!("{:#}", r.unwrap_err()).contains("longer than"), "{bad}");
+            server.abort();
+        }
+        // What the sockets buffered, not what a slow reader would take.
+        assert!(sent.load(std::sync::atomic::Ordering::SeqCst) < 32 << 20);
     }
 }

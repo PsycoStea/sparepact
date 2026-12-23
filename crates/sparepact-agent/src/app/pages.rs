@@ -18,7 +18,7 @@ use axum::{
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use sparepact_backup::{Conflict, Entry, Keep, Kind, Node, RestoreProgress, SnapshotHeader, TreeReader, restore_choosing_watched, scan};
-use sparepact_protocol::{AccountStatus, DeviceList, LeaveStatus, LinkCode, PendingChange, RecoveryCodeSet, SetRecoveryCode, Standing, change};
+use sparepact_protocol::{AccountStatus, DeviceList, LeaveStatus, LinkCode, PendingChange, RecoveryCodeSet, Standing, change};
 
 use super::{Asking, Ctx, Job, Me, RestoreJob, esc, html, level_name, see_other, shell, shell_bare, svg};
 use crate::{
@@ -3609,25 +3609,35 @@ pub async fn new_kit(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<CsrfOnly>
             page(&me, &state, "Recovery kit", "/devices", &h)
         }
         Err(e) => {
+            if let Some((why, kit)) = unsure_kit(&e) {
+                let h = format!(
+                    r#"<div class="pagehead"><h1>Your new recovery kit, maybe</h1></div><p class="lead">{why}. Save this kit and keep your old one too: one of them works. Then make another one when Sparepact's server answers again.</p><div class="formcard">{}<div class="formacts noprint"><a class="button" href="/devices">I've saved it</a></div></div>{KIT_JS}"#,
+                    kit_box(&kit.encode(), kit.master.is_some())
+                );
+                return page(&me, &state, "Recovery kit", "/devices", &h);
+            }
             ctx.flash(&me, format!("No new kit: {}", esc(&crate::coord::plain(&e))));
             see_other("/devices")
         }
     }
 }
 
+/// The kit of a request that may have worked, and what happened.
+fn unsure_kit(e: &anyhow::Error) -> Option<(String, &Kit)> {
+    let u = setup::unsure(e)?;
+    let mut why = esc(&u.to_string());
+    if let Some(c) = why.get(..1).map(str::to_uppercase) {
+        why.replace_range(..1, &c);
+    }
+    Some((why, u.kit.as_ref()?))
+}
+
 /// A new kit for this account, sent to the coordinator. The first kit
 /// takes effect at once; a replacement waits 24 hours (`set.pending`).
 async fn make_kit(state: &State) -> Result<(Kit, RecoveryCodeSet)> {
-    let master = if state.config.can_backup { Some(state.master_key()?) } else { None };
-    let kit = Kit::new(master);
-    let c = coordinator(state)?;
-    let set = tokio::time::timeout(
-        COORD_TIMEOUT,
-        c.send::<_, RecoveryCodeSet>("POST", "/v0/recovery-code", Some(&SetRecoveryCode { recovery_code: kit.code_hex() })),
-    )
-    .await
-    .context("the coordinator didn't answer in time")??;
-    Ok((kit, set))
+    // Not cut short here: the kit would be lost with it. The client has its
+    // own limits.
+    setup::new_kit(state).await
 }
 
 // ----------------------------------------------------------------- setup
@@ -3815,6 +3825,13 @@ async fn setup_sent(ctx: &Ctx, me: &Me, flow: Flow, f: &SetupForm, r: impl std::
             if !setup::is_set_up(&ctx.dir) {
                 let _ = setup::set_step(&ctx.dir, None);
             }
+            if let Some((why, kit)) = unsure_kit(&e) {
+                let msg = format!(
+                    r#"{why}. Save this recovery kit now: it may already be the only way into your account. Then send this form again as it is; if it had worked, setup carries on.</div>{}{KIT_JS}<div hidden>"#,
+                    kit_box(&kit.encode(), kit.master.is_some())
+                );
+                return setup_form(me, flow, Some(f), Some(&msg));
+            }
             setup_form(me, flow, Some(f), Some(&format!("Not set up: {}", esc(&crate::coord::plain(&e)))))
         }
     }
@@ -3939,7 +3956,13 @@ pub async fn setup_kit_new(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<Csr
                 ctx.flash(&me, "This kit replaces the first one in 24 hours; until then the first one still works.".into());
             }
         }
-        Err(e) => ctx.flash(&me, format!("No new kit: {}", esc(&crate::coord::plain(&e)))),
+        Err(e) => match unsure_kit(&e) {
+            Some((why, kit)) => {
+                *ctx.kit.lock().unwrap() = Some((kit.encode(), kit.master.is_some()));
+                ctx.flash(&me, format!("{why}. Save this kit, and keep any earlier one too: one of them works."));
+            }
+            None => ctx.flash(&me, format!("No new kit: {}", esc(&crate::coord::plain(&e)))),
+        },
     }
     see_other("/setup/kit")
 }

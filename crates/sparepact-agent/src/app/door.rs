@@ -31,6 +31,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sparepact_core::keys::random_bytes;
 
+use crate::state::replace_secret;
+
 /// Connections at once: a browser uses about six.
 const CONNECTIONS: usize = 64;
 /// To send a request's head, also the wait for the next request on a kept
@@ -63,22 +65,6 @@ fn secret_path(dir: &Path) -> PathBuf {
     dir.join("app.secret")
 }
 
-/// Writes `name` in `dir`, whole or not at all, readable only by this user.
-fn write_private(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
-    let tmp = dir.join(format!("{name}.new"));
-    // One left by a crash.
-    let _ = fs::remove_file(&tmp);
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    opts.open(&tmp)?.write_all(bytes)?;
-    fs::rename(&tmp, dir.join(name)).with_context(|| format!("writing {name}"))
-}
-
 /// A new secret for this start of the agent, in `app.secret`: one that
 /// leaked from an earlier run opens nothing. Creates the state folder
 /// (owner-only) if needed.
@@ -92,7 +78,7 @@ pub(super) fn new_secret(dir: &Path) -> Result<String> {
         }
     }
     let s = hex::encode(random_bytes::<32>());
-    write_private(dir, "app.secret", s.as_bytes())?;
+    replace_secret(dir, "app.secret", s.as_bytes())?;
     Ok(s)
 }
 
@@ -104,7 +90,7 @@ pub(super) fn last_port(dir: &Path) -> Option<u16> {
 /// Tells clients the page is up. After the secret: the desktop app logs in
 /// again when `app.json` changes, and reads `app.secret` then.
 pub(super) fn publish(dir: &Path, port: u16) -> Result<()> {
-    write_private(dir, "app.json", &serde_json::to_vec(&AppFile { port })?)
+    replace_secret(dir, "app.json", &serde_json::to_vec(&AppFile { port })?)
 }
 
 fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
