@@ -868,7 +868,7 @@ async fn sparepacts_own_controls_show_on_home_stars_and_speed() {
             { "stars": 2, "days": 30, "uptime_pct": 90, "backup_devices": 4, "ratio": "2:1" },
             { "stars": 3, "days": 60, "uptime_pct": 93, "backup_devices": 4, "ratio": "2:1" },
             { "stars": 4, "days": 120, "uptime_pct": 95, "backup_devices": 5, "ratio": "1.75:1" },
-            { "stars": 5, "days": 180, "uptime_pct": 97, "backup_devices": 5, "ratio": "1.5:1" }
+            { "stars": 5, "days": 180, "uptime_pct": 97, "backup_devices": 5, "ratio": "1.7:1" }
         ], "day_secs": 86400, "warning_days": 7, "strike_days": 30, "donating_gap_days": 30 }
     }))
     .unwrap();

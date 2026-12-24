@@ -593,6 +593,12 @@ pub struct Standing {
     /// (account-control-p2b.md). Older coordinators send none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub backups_paused: Vec<PausedDevice>,
+    /// The whole network is nearly full since then: new blocks are refused
+    /// (503) for everyone until there is room again. Restores, repairs and
+    /// what is stored already carry on (docs/research/storage-rules.md).
+    /// Older coordinators don't send it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_full_since: Option<i64>,
 }
 
 /// Stars pinned by an admin.

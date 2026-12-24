@@ -903,6 +903,8 @@ pub fn plain(e: &anyhow::Error) -> String {
         format!("over your allowance ({detail}): donate more space or free some up to back up more")
     } else if s.contains("new backups are paused") {
         "new backups are paused: this account has a strike for lost data (details on the app's Home page or in `sparepact-agent status`)".into()
+    } else if s.contains("the network is nearly full") {
+        "the network is nearly full: new backups wait until there is room again (what is backed up already is safe)".into()
     } else if s.contains("placed") && s.contains("of") || s.contains("503") {
         // Only the count ("placed 10 of 16"), not the request behind it.
         let placed = s.find("placed ").map(|i| s[i..].split([';', ')', '(']).next().unwrap_or("").trim().to_string());
@@ -1563,6 +1565,14 @@ mod tests {
     fn over_the_allowance_in_plain_words() {
         let e = anyhow::anyhow!("coordinator: POST /v0/placements -> 403: over your allowance: backups use 4.80 GB of 5.00 GB; donate more space");
         assert_eq!(plain(&e), "over your allowance (backups use 4.80 GB of 5.00 GB): donate more space or free some up to back up more");
+    }
+
+    #[test]
+    fn a_full_network_in_plain_words() {
+        let e = anyhow::anyhow!("coordinator: POST /v0/placements -> 503 Service Unavailable: the network is nearly full: new blocks wait until there is more room; what is stored already is safe");
+        assert!(plain(&e).starts_with("the network is nearly full"), "{}", plain(&e));
+        // Any other 503 still means donors.
+        assert!(plain(&anyhow::anyhow!("coordinator: POST /v0/placements -> 503: placed 9 of 16")).starts_with("not enough donors"));
     }
 
     #[test]

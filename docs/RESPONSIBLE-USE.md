@@ -30,7 +30,7 @@ We act on **valid legal orders**. When we receive one:
 | We can hand over | We can't hand over | We can do |
 |---|---|---|
 | The account's email address | The contents of any file, because they're encrypted and we never have the key | Suspend the account (the tool for this comes before the public beta) |
-| Payment records (paid accounts) | | Delete all of the account's stored data from the network (likewise) |
+| | | Delete all of the account's stored data from the network (likewise) |
 | The account's list of devices | | |
 | How much the account stored and how many devices it had, one figure a day. It's deleted with the account, and copies in our database backups are normally gone within 35 days. | | |
 | The IP address each of the account's devices last connected from. We keep only the latest one per device, removed devices included; it's deleted with the account, and copies in our database backups are normally gone within 35 days. Our servers don't log users' addresses (Cloudflare, which carries the traffic, handles them under its own policy). | | |

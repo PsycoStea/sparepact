@@ -62,6 +62,11 @@ pub fn warning_text(w: &sparepact_protocol::StarWarning, now: i64) -> String {
     }
 }
 
+/// The network is nearly full (docs/research/storage-rules.md): nothing the
+/// account did, and nothing it can fix by itself.
+pub const NETWORK_FULL: &str =
+    "the network is nearly full: new backups wait until there is room again (what you have backed up is safe, and restores work)";
+
 /// One headline plus the things holding the account back, each a line.
 pub fn describe(st: &Standing, this_device: &str, now: i64) -> Vec<String> {
     let stars = "★".repeat(usize::from(st.stars.clamp(1, 5)));
@@ -129,6 +134,9 @@ pub fn describe(st: &Standing, this_device: &str, now: i64) -> Vec<String> {
             let who = if s.device_id == this_device { "this device".to_string() } else { format!("device {}", short(&s.device_id)) };
             out.push(format!("    {who}: {}", s.reason));
         }
+    }
+    if st.network_full_since.is_some() {
+        out.push(format!("! {NETWORK_FULL}"));
     }
     if st.frozen {
         out.push("! new backups are paused until the strike wears off (restores and donating carry on)".into());
@@ -239,6 +247,15 @@ mod tests {
         assert!(lines.iter().any(|l| l.starts_with("over the allowance, not enforced yet")) && !lines.iter().any(|l| l.contains("paused")), "{lines:?}");
         let lines = describe(&Standing { donating: false, ..Default::default() }, "me", 0);
         assert!(lines.iter().any(|l| l.contains("no allowance yet")));
+    }
+
+    #[test]
+    fn a_full_network_is_said_and_is_nobodys_fault() {
+        let st = Standing { stars: 2, donating: true, ratio: "2:1".into(), network_full_since: Some(5), ..Default::default() };
+        let lines = describe(&st, "me", 10);
+        assert!(lines.iter().any(|l| l.contains("the network is nearly full") && l.contains("safe")), "{lines:?}");
+        let calm = describe(&Standing { network_full_since: None, ..st }, "me", 10);
+        assert!(!calm.iter().any(|l| l.contains("full")), "{calm:?}");
     }
 
     #[test]

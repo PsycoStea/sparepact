@@ -494,6 +494,9 @@ pub async fn home(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
             let until = p.until.map_or_else(|| crate::standing::open_pause(p).to_string(), |u| format!("for {}", in_days(u - t).trim_start_matches("in ")));
             warn.push_str(&attention("warn", &format!("{who} gets no new data"), &esc(&format!("{} {until}.", capital(&p.reason))), ""));
         }
+        if st.network_full_since.is_some() && cfg.can_backup {
+            warn.push_str(&attention("warn", "The network is nearly full", "New backups wait until there is room again. What you have backed up is safe, and restores work.", ""));
+        }
         if let Some(w) = crate::standing::download_warning(st, t) {
             warn.push_str(&attention("warn", "Near the download limit", &esc(&capital(&w)), ""));
         }
@@ -1052,7 +1055,7 @@ pub async fn stars(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
     }
     let (warn_d, strike_d, gap_d) = table.map_or((7, 30, 30), |tb| (tb.warning_days, tb.strike_days, tb.donating_gap_days));
     let lost = [
-        ("Uptime falls below your level".to_string(), format!("Uptime is measured over the last 30 days, across all of the account's devices that share space. When it drops below what your level needs, the level badge and Home show a warning and you have {warn_d} days to bring it back up. If it is still low after {warn_d} days, the account drops one level. The level returns as soon as uptime is back above the line.")),
+        ("Uptime falls below your level".to_string(), format!("Uptime is measured over the last 30 days, across all of the account's devices that share space. When it drops below what your level needs, the level badge and Home show a warning and you have {warn_d} days to bring it back up. If it is still low after {warn_d} days, the account drops to the highest level your uptime still meets. The level returns as soon as uptime is back above the line.")),
         ("A storage check fails".to_string(), format!("Devices that share space are checked regularly to prove they still hold the backup data they were given. If data is missing or damaged, the account gets a strike and drops one level straight away, with no warning. The level returns after {strike_d} days without another strike. A second strike within those {strike_d} days removes that device from sharing space.")),
         ("A strike at Level 1".to_string(), "At Level 1 there is no level to take, so new backups pause until the strike wears off. Restores and sharing carry on as normal.".to_string()),
         (format!("No device sharing space for {gap_d} days"), format!("If none of the account's devices share space for {gap_d} days in a row, the days sharing space start again from zero and the account climbs again from Level 1.")),
