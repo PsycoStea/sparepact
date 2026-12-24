@@ -293,10 +293,10 @@ fn email_card(me: &Me, e: &EmailStatus, can_backup: bool) -> String {
     let csrf = csrf_input(me);
     let why = if e.required && can_backup { "New backups wait until it's confirmed." } else { "It's how Sparepact warns you before anything happens to your backups." };
     format!(
-        r#"<div class="card attn"><p class="card-t">{icon}Confirm your email address</p><p class="meta">We send a six-digit code to <b>{hint}</b>. {why}</p>
+        r#"<div class="card attn"><p class="card-t">{icon}Confirm your email address</p><div class="meta"><p>We send a six-digit code to <b>{hint}</b>. {why}</p>
+<form method="post" action="/email/code">{csrf}<div class="formacts"><button class="plain">Send me a code</button></div></form>
 <form method="post" action="/email/confirm">{csrf}<div class="field"><label class="stack">Code from the email <input class="short" type="text" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="9" required></label></div><div class="formacts"><button>Confirm</button></div></form>
-<details class="more"><summary>Wrong address?</summary><form method="post" action="/email/change">{csrf}<div class="field"><label class="stack">Correct address <input class="wide" type="email" name="email" maxlength="254" autocomplete="email" required></label></div><div class="formacts"><button class="plain">Change it and send a code</button></div></form></details>
-<div class="card-act"><form method="post" action="/email/code">{csrf}<button class="plain">Send me a code</button></form></div></div>"#,
+<details class="more"><summary>Wrong address?</summary><form method="post" action="/email/change">{csrf}<div class="field"><label class="stack">Correct address <input class="wide" type="email" name="email" maxlength="254" autocomplete="email" required></label></div><div class="formacts"><button class="plain">Change it and send a code</button></div></form></details></div></div>"#,
         icon = mark("warn"),
         hint = esc(&e.hint),
     )
