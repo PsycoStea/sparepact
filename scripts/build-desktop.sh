@@ -40,12 +40,9 @@ fi
 # rootless podman on the build machine: the systemd cgroup manager fails there, and
 # image RUN steps need chroot isolation.
 pod() { podman --cgroup-manager=cgroupfs "$@"; }
-# Tagged with a hash of the Containerfiles, so a change to one (a new base
-# image) is built rather than the old image used again. Images from other
-# Containerfiles go first: the disk can't hold two sets.
-tag="$(cat "$repo"/packaging/desktop/Containerfile.linux "$repo"/packaging/desktop/Containerfile.windows | sha256sum | cut -c1-12)"
-linux_image="localhost/sparepact-desktop-build:deb12-$tag"
-windows_image="localhost/sparepact-desktop-build:win-$tag"
+# $tag, $linux_image, $windows_image. Images from other Containerfiles go
+# first: the disk can't hold two sets.
+source "$repo/scripts/desktop-images.sh"
 image() {
   pod image exists "$1" && return
   local old

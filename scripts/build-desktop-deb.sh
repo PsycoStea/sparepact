@@ -28,7 +28,8 @@ version="$1" bin="$2" out="$3"
 bin="$(realpath "$bin")"
 
 repo="$(cd "$(dirname "$0")/.." && pwd)"
-image=localhost/sparepact-desktop-build:deb12
+source "$repo/scripts/desktop-images.sh"
+image="$linux_image"
 podman --cgroup-manager=cgroupfs image exists "$image" || { echo "no $image: run scripts/build-desktop.sh first" >&2; exit 1; }
 
 # shlibs:Depends=libc6 (>= 2.34), libgtk-3-0 (>= 3.24.20), ...
