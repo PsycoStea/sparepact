@@ -212,6 +212,17 @@ enum Cmd {
     RemoveDevice { device: String },
     /// Cancel a pending account change (its ID is shown by `status`).
     Cancel { id: String },
+    /// The account's email address: whether it's confirmed. `--send` emails a
+    /// new code, `--confirm CODE` confirms the address with it, and `--change
+    /// ADDRESS` corrects one that isn't confirmed yet (and sends a code)
+    Email {
+        #[arg(long, conflicts_with_all = ["confirm", "change"])]
+        send: bool,
+        #[arg(long, value_name = "CODE", conflicts_with = "change")]
+        confirm: Option<String>,
+        #[arg(long, value_name = "ADDRESS")]
+        change: Option<String>,
+    },
     /// Delete this account and everything it has backed up, after 7 days
     /// (cancellable from any device until then).
     DeleteAccount {
@@ -573,6 +584,10 @@ async fn real_main() -> Result<()> {
                         let here = c.can_backup || !list.devices.iter().any(|d| d.can_backup);
                         let where_ = if here { "here" } else { "on one of your backup devices" };
                         println!("! no recovery kit yet: run `sparepact-agent recovery-kit` {where_}");
+                    }
+                    if let Some(e) = acct.email.as_ref().filter(|e| !e.confirmed) {
+                        let wait = if e.required && c.can_backup { " (new backups wait until it is)" } else { "" };
+                        println!("! email address {} isn't confirmed{wait}: run `sparepact-agent email --send`", e.hint);
                     }
                     for p in &acct.pending {
                         println!("! pending: {}", describe(p, &c.device_id, now()));
@@ -974,6 +989,28 @@ async fn real_main() -> Result<()> {
             let state = State::load(&dir)?;
             coordinator(&state)?.send_empty::<()>("DELETE", &format!("/v0/pending/{id}"), None).await?;
             println!("cancelled");
+        }
+        Cmd::Email { send, confirm, change } => {
+            let state = State::load(&dir)?;
+            let coord = coordinator(&state)?;
+            if let Some(code) = confirm {
+                account_actions::email_confirm(&coord, &code).await?;
+                println!("email address confirmed");
+                return Ok(());
+            }
+            if let Some(address) = &change {
+                account_actions::email_change(&coord, address).await?;
+            }
+            if send || change.is_some() {
+                let s = account_actions::email_code(&coord).await?;
+                println!("code sent to {}; then run: sparepact-agent email --confirm CODE", s.hint);
+                return Ok(());
+            }
+            match coord.get::<AccountStatus>("/v0/account").await?.email {
+                None => println!("Sparepact doesn't send email yet, so there is nothing to confirm"),
+                Some(e) if e.confirmed => println!("{}: confirmed", e.hint),
+                Some(e) => println!("{}: not confirmed yet; run: sparepact-agent email --send", e.hint),
+            }
         }
         Cmd::DeleteAccount { yes, cancel } => {
             let state = State::load(&dir)?;

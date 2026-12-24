@@ -18,7 +18,7 @@ use axum::{
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use sparepact_backup::{Conflict, Entry, Keep, Kind, Node, RestoreProgress, SnapshotHeader, TreeReader, restore_choosing_watched, scan};
-use sparepact_protocol::{AccountStatus, DeviceList, LeaveStatus, LinkCode, PendingChange, RecoveryCodeSet, Standing, change};
+use sparepact_protocol::{AccountStatus, DeviceList, EmailStatus, LeaveStatus, LinkCode, PendingChange, RecoveryCodeSet, Standing, change};
 
 use super::{Asking, Ctx, Job, Me, RestoreJob, esc, html, level_name, see_other, shell, shell_bare, svg};
 use crate::{
@@ -288,6 +288,70 @@ fn pending_rows(me: &Me, list: &[PendingChange], this: &str, t: i64) -> String {
     h
 }
 
+/// Asks for the code that proves the account's address, where warnings go.
+fn email_card(me: &Me, e: &EmailStatus, can_backup: bool) -> String {
+    let csrf = csrf_input(me);
+    let why = if e.required && can_backup { "New backups wait until it's confirmed." } else { "It's how Sparepact warns you before anything happens to your backups." };
+    format!(
+        r#"<div class="card attn"><p class="card-t">{icon}Confirm your email address</p><p class="meta">We send a six-digit code to <b>{hint}</b>. {why}</p>
+<form method="post" action="/email/confirm">{csrf}<div class="field"><label class="stack">Code from the email <input class="short" type="text" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="9" required></label></div><div class="formacts"><button>Confirm</button></div></form>
+<details class="more"><summary>Wrong address?</summary><form method="post" action="/email/change">{csrf}<div class="field"><label class="stack">Correct address <input class="wide" type="email" name="email" maxlength="254" autocomplete="email" required></label></div><div class="formacts"><button class="plain">Change it and send a code</button></div></form></details>
+<div class="card-act"><form method="post" action="/email/code">{csrf}<button class="plain">Send me a code</button></form></div></div>"#,
+        icon = mark("warn"),
+        hint = esc(&e.hint),
+    )
+}
+
+#[derive(Deserialize)]
+pub struct EmailCodeForm {
+    csrf: String,
+    code: String,
+}
+
+#[derive(Deserialize)]
+pub struct EmailChangeForm {
+    csrf: String,
+    email: String,
+}
+
+fn code_sent(s: &sparepact_protocol::EmailCodeSent) -> String {
+    format!("Code sent to {}. It can take a minute; look in the spam folder too.", esc(&s.hint))
+}
+
+pub async fn email_code(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<CsrfOnly>) -> Response {
+    checked!(ctx, me, f.csrf);
+    let r = email_call(&ctx, |c| async move { crate::account_actions::email_code(&c).await }).await;
+    ctx.flash(&me, r.map_or_else(|e| format!("No code sent: {}", esc(&crate::coord::plain(&e))), |s| code_sent(&s)));
+    see_other("/")
+}
+
+pub async fn email_confirm(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<EmailCodeForm>) -> Response {
+    checked!(ctx, me, f.csrf);
+    let r = email_call(&ctx, |c| async move { crate::account_actions::email_confirm(&c, &f.code).await }).await;
+    ctx.flash(&me, r.map_or_else(|e| format!("Not confirmed: {}", esc(&crate::coord::plain(&e))), |()| "Email address confirmed.".into()));
+    see_other("/")
+}
+
+pub async fn email_change(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<EmailChangeForm>) -> Response {
+    checked!(ctx, me, f.csrf);
+    let r = email_call(&ctx, |c| async move {
+        crate::account_actions::email_change(&c, &f.email).await?;
+        crate::account_actions::email_code(&c).await
+    })
+    .await;
+    ctx.flash(&me, r.map_or_else(|e| format!("Not changed, or no code sent: {}", esc(&crate::coord::plain(&e))), |s| code_sent(&s)));
+    see_other("/")
+}
+
+/// One email call to the coordinator, with the app's usual time limit.
+async fn email_call<T, F>(ctx: &Ctx, call: impl FnOnce(Coordinator) -> F) -> anyhow::Result<T>
+where
+    F: std::future::Future<Output = anyhow::Result<T>>,
+{
+    let state = load(ctx).ok_or_else(|| anyhow::anyhow!("this device isn't set up"))?;
+    tokio::time::timeout(COORD_TIMEOUT, call(Coordinator::for_state(&state)?)).await.map_err(|_| anyhow::anyhow!("Sparepact's server didn't answer in time"))?
+}
+
 // ------------------------------------------------------------------ home
 
 /// Refused by the coordinator: offering "Back up now" would only fail.
@@ -527,6 +591,9 @@ pub async fn home(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
     let no_kit = account.is_some_and(|a| !a.has_recovery_code);
     if let Some(a) = account {
         warn.push_str(&pending_rows(&me, &a.pending, &cfg.device_id, t));
+        if let Some(e) = a.email.as_ref().filter(|e| !e.confirmed) {
+            warn.push_str(&email_card(&me, e, cfg.can_backup));
+        }
     }
     if leaving {
         warn.push_str(&attention("warn", "This device is leaving the network", "Its data is being moved to other devices. Keep it on until that's done.", &link_button("/devices", "Progress")));
@@ -4528,6 +4595,16 @@ pub async fn setup_donate_save(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_email_card_says_why_and_escapes_the_address() {
+        let me = super::Me { token: String::new(), window: false, csrf: "c1".into(), flash: None, standing: None };
+        let e = sparepact_protocol::EmailStatus { hint: "m...@<b>x".into(), confirmed: false, required: true };
+        let h = super::email_card(&me, &e, true);
+        assert!(h.contains("m...@&lt;b&gt;x") && h.contains("New backups wait until"), "{h}");
+        assert_eq!(h.matches(r#"name="csrf" value="c1""#).count(), 3, "every form carries the token");
+        assert!(!super::email_card(&me, &e, false).contains("New backups wait"), "a donate-only device has none");
+    }
+
     #[test]
     fn the_ring_fills_by_share_and_never_past_whole() {
         let r = |used, of| super::ring(used, of);

@@ -348,6 +348,15 @@ Each result has a **class** (`ChallengeResult.class`), which is what counts (doc
 
 All thresholds and timings are coordinator settings.
 
+### Email address
+
+Only while the coordinator has a mail host; otherwise the three calls answer 503 and `GET /v0/account` has no `email`.
+
+- **`email`** in `GET /v0/account`: `hint` ("m...@example.com", never the whole address), `confirmed`, and `required` (new blocks are refused with 403 "confirm your email address first…" until it is confirmed; restores and repairs never are).
+- **`POST /v0/email/code`** emails a new six-digit code and answers `hint` and `expires_at`. It works for 30 minutes and 5 tries, and any older code stops working. At most one a minute and 5 a day per account, whatever address they go to (429). 409 once the address is confirmed.
+- **`POST /v0/email/confirm`** (`code`): 204; 403 for a wrong, expired or used-up code. Every try counts.
+- **`POST /v0/email`** (`email`) corrects an address that isn't confirmed yet, from a backup device if the account has one. A confirmed address is changed only by the operator (403): warnings about the account go there, so a stolen device mustn't redirect them.
+
 ### Reconcile
 
 A donor tells the coordinator what it **actually** holds, so that lost pieces and leftover ones are found without waiting for a storage check to land on them. It does this at startup, when a storage location goes offline or comes back, and whenever a check-in response sets `reconcile`. The coordinator sets it once per reconcile interval (a setting, hourly by default) and when pieces of the device were marked lost for being away since its last reconcile.

@@ -3,7 +3,7 @@
 //! (docs/research/app-leave-delete.md), so the two can't disagree.
 
 use anyhow::{Result, bail};
-use sparepact_protocol::{AccountStatus, LeaveStatus, PendingChange, change};
+use sparepact_protocol::{AccountStatus, ChangeEmail, ConfirmEmail, EmailCodeSent, LeaveStatus, PendingChange, change};
 
 use crate::coord::Coordinator;
 
@@ -41,6 +41,28 @@ pub async fn delete_cancel(c: &Coordinator) -> Result<()> {
         bail!("no account deletion is pending");
     };
     c.send_empty::<()>("DELETE", &format!("/v0/pending/{}", p.id), None).await
+}
+
+/// Has the coordinator email the account a new code.
+pub async fn email_code(c: &Coordinator) -> Result<EmailCodeSent> {
+    c.send::<(), _>("POST", "/v0/email/code", None).await
+}
+
+/// Confirms the account's address with the code from the email.
+pub async fn email_confirm(c: &Coordinator, typed: &str) -> Result<()> {
+    let Some(code) = email_code_digits(typed) else { bail!("the code is six digits; copy it from the email") };
+    c.send_empty("POST", "/v0/email/confirm", Some(&ConfirmEmail { code })).await
+}
+
+/// Corrects an address that isn't confirmed yet.
+pub async fn email_change(c: &Coordinator, email: &str) -> Result<()> {
+    c.send_empty("POST", "/v0/email", Some(&ChangeEmail { email: email.trim().to_string() })).await
+}
+
+/// The six digits of a code as people type or paste it ("123 456").
+pub fn email_code_digits(typed: &str) -> Option<String> {
+    let digits: String = typed.chars().filter(|c| !c.is_whitespace() && *c != '-').collect();
+    (digits.len() == 6 && digits.bytes().all(|b| b.is_ascii_digit())).then_some(digits)
 }
 
 /// How far a leave has got, in one line.
@@ -87,6 +109,16 @@ pub fn own_removal_refused(can_donate: bool) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_code_is_six_digits_however_it_is_typed() {
+        for ok in ["123456", " 123 456 ", "123-456"] {
+            assert_eq!(email_code_digits(ok).as_deref(), Some("123456"), "{ok}");
+        }
+        for bad in ["", "12345", "1234567", "12345a", "١٢٣٤٥٦"] {
+            assert_eq!(email_code_digits(bad), None, "{bad}");
+        }
+    }
 
     #[test]
     fn a_donating_device_leaves_rather_than_removing_itself() {

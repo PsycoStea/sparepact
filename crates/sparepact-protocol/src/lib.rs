@@ -171,6 +171,44 @@ pub struct AccountStatus {
     pub pending: Vec<PendingChange>,
     #[serde(default)]
     pub standing: Option<Standing>,
+    /// The account's email address and whether it is confirmed
+    /// (docs/research/storage-rules.md). `None` from older coordinators and
+    /// ones that can't send email: there is nothing to ask the user then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<EmailStatus>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EmailStatus {
+    /// Enough to recognise the address, never the whole of it: any device of
+    /// the account can ask, a donate-only one too ("m...@example.com").
+    pub hint: String,
+    pub confirmed: bool,
+    /// New backups wait until it is confirmed.
+    #[serde(default)]
+    pub required: bool,
+}
+
+/// `POST /v0/email/code`: emails the account a new six-digit code (any older
+/// one stops working).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EmailCodeSent {
+    pub hint: String,
+    pub expires_at: i64,
+}
+
+/// `POST /v0/email/confirm`: the code from the email.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConfirmEmail {
+    pub code: String,
+}
+
+/// `POST /v0/email`: corrects an address that isn't confirmed yet. A
+/// confirmed one is changed by the operator only: it is where the warnings
+/// about the account go, so a stolen device mustn't redirect them.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChangeEmail {
+    pub email: String,
 }
 
 /// `POST /v0/link-codes`, signed by an existing device: approves one new device.

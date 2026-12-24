@@ -903,6 +903,8 @@ pub fn plain(e: &anyhow::Error) -> String {
         format!("over your allowance ({detail}): donate more space or free some up to back up more")
     } else if s.contains("new backups are paused") {
         "new backups are paused: this account has a strike for lost data (details on the app's Home page or in `sparepact-agent status`)".into()
+    } else if s.contains("confirm your email address") {
+        "new backups wait until you confirm your email address: open the app's Home page, or run `sparepact-agent email`".into()
     } else if s.contains("the network is nearly full") {
         "the network is nearly full: new backups wait until there is room again (what is backed up already is safe)".into()
     } else if s.contains("placed") && s.contains("of") || s.contains("503") {

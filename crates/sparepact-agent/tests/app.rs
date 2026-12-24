@@ -1084,3 +1084,28 @@ async fn pages_never_touch_the_donated_space() {
     let body = req(&app, "GET", "/donating", HOST, Some(&cookie), &[]).await.body;
     assert!(body.contains("space set aside") && body.contains("Offline"), "both places are still described");
 }
+
+/// The email forms need the page's token, and without the coordinator each
+/// says why nothing happened.
+#[tokio::test]
+async fn the_email_forms_refuse_a_stale_token_and_say_what_failed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("state");
+    set_up(&dir, false);
+    let (ctl, _rx) = ServiceCtl::channel();
+    let (app, secret, _ctx) = sparepact_agent::app::test_router_ctx(dir.clone(), ctl, PORT).unwrap();
+    let cookie = login(&app, &secret).await;
+    let csrf = csrf_of(&r_body(&app, &cookie, "/folders").await);
+    for (path, field, value, says) in [
+        ("/email/code", "x", "", "No code sent"),
+        ("/email/confirm", "code", "12", "the code is six digits"),
+        ("/email/change", "email", "me@example.test", "Not changed, or no code sent"),
+    ] {
+        let r = req(&app, "POST", path, HOST, Some(&cookie), &[("csrf", "stale"), (field, value)]).await;
+        assert!(r.body.contains("out of date"), "{path}");
+        let r = req(&app, "POST", path, HOST, Some(&cookie), &[("csrf", &csrf), (field, value)]).await;
+        assert_eq!(r.status, StatusCode::SEE_OTHER, "{path}: {}", r.body);
+        let home = r_body(&app, &cookie, "/").await;
+        assert!(home.contains(says), "{path}: {home}");
+    }
+}
