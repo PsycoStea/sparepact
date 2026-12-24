@@ -1681,8 +1681,9 @@ mod tests {
         for n in ["same", "other"] {
             use std::os::unix::fs::{MetadataExt, PermissionsExt};
             let changed = || fs::metadata(src.join(n)).map(|m| (m.ctime(), m.ctime_nsec())).unwrap();
-            let was = changed();
+            let (was, start) = (changed(), std::time::Instant::now());
             while changed() == was {
+                assert!(start.elapsed().as_secs() < 5, "chmod moves no change time on this disk (exFAT?)");
                 fs::set_permissions(src.join(n), fs::Permissions::from_mode(0o600)).unwrap();
             }
         }
