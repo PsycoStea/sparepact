@@ -13,6 +13,9 @@
 ;
 ; /S installs silently (no finish page, so the app isn't opened);
 ; /USERSID=<sid> skips the signed-in-user check (lab, over SSH).
+; Every program started here is named by its full path: a bare name is looked
+; for beside the installer first (the Downloads folder), and would run
+; elevated from there.
 ; -DWV2_CLIENT=<another GUID> (lab builds only) tests a PC without WebView2.
 
 !ifndef VERSION | AGENT | SERVICE | APP | OUTFILE
@@ -120,7 +123,7 @@ Section "Sparepact"
   ${EndIf}
 
   ; An open window would keep its files in use.
-  nsExec::ExecToLog 'taskkill /f /im sparepact-desktop.exe'
+  nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /f /im sparepact-desktop.exe'
   Pop $0
 
   SetOutPath "$INSTDIR"
@@ -157,9 +160,9 @@ Section "Sparepact"
   ${EndIf}
 
   ; All network profiles: Windows marks a new network Public.
-  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="Sparepact"'
+  nsExec::ExecToLog '"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="Sparepact"'
   Pop $0
-  nsExec::ExecToLog 'netsh advfirewall firewall add rule name="Sparepact" dir=in action=allow protocol=UDP program="$AgentDir\sparepact-agent.exe" profile=any'
+  nsExec::ExecToLog '"$SYSDIR\netsh.exe" advfirewall firewall add rule name="Sparepact" dir=in action=allow protocol=UDP program="$AgentDir\sparepact-agent.exe" profile=any'
   Pop $0
 
   ReadRegStr $R0 HKLM "${PARAMS}" "StatePath"
@@ -268,7 +271,7 @@ Section "Uninstall"
     MessageBox MB_ICONSTOP "Sparepact's service couldn't be removed (see Show details)." /SD IDOK
     Abort
   ${EndIf}
-  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="Sparepact"'
+  nsExec::ExecToLog '"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="Sparepact"'
   Pop $0
   ReadRegStr $R0 HKLM "${OWN}" "Shortcut"
   ${If} $R0 != ""
@@ -280,38 +283,38 @@ Section "Uninstall"
   ${AndIf} $ByHelper == 0
     Delete "$R0"
   ${EndIf}
-  nsExec::ExecToLog 'taskkill /f /im sparepact-desktop.exe'
+  nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /f /im sparepact-desktop.exe'
   Pop $0
   Delete "$INSTDIR\sparepact-desktop.exe"
   Delete "$INSTDIR\WebView2Loader.dll"
-  ; WebView2's helper processes let go of the profile a moment after.
+  ; Folders go through remove-own-files, never RMDir /r, which follows
+  ; junctions. It waits for WebView2's helper processes to let go of the
+  ; profile.
   ${If} $AppDataDir != ""
   ${AndIf} $ByHelper == 0
-    Sleep 2000
-    RMDir /r "$AppDataDir"
+    nsExec::ExecToLog '"$INSTDIR\sparepact-service.exe" remove-own-files --path "$AppDataDir"'
+    Pop $0
   ${EndIf}
   ; Ours alone: the agent and its .prev.exe, .bad.exe and staged downloads.
   ${If} $AgentDir != ""
   ${AndIf} $ByHelper == 0
-    RMDir /r "$AgentDir"
+    nsExec::ExecToLog '"$INSTDIR\sparepact-service.exe" remove-own-files --path "$AgentDir"'
+    Pop $0
   ${EndIf}
-  ReadEnvStr $R0 ProgramData
-  ${If} $R0 != ""
-    ${If} $ByHelper == 0
-      RMDir /r "$R0\Sparepact"
-    ${Else}
-      ; Not recursive: only the service's own log files, then the folder if empty.
-      Delete "$R0\Sparepact\service.log"
-      Delete "$R0\Sparepact\service.log.1"
-      RMDir "$R0\Sparepact"
-    ${EndIf}
-  ${EndIf}
+  ; C:\ProgramData\Sparepact (the service's log until 0.2.49) is left alone:
+  ; any user could have made that folder, so nothing elevated goes near it.
   ${If} $RemoveData == 1
-    RMDir /r "$StateDir"
+    nsExec::ExecToLog '"$INSTDIR\sparepact-service.exe" remove-own-files --path "$StateDir"'
+    Pop $0
   ${EndIf}
   DeleteRegKey HKLM "${ARP}"
   DeleteRegKey HKLM "${OWN}"
   Delete "$INSTDIR\sparepact-service.exe"
+  Delete "$INSTDIR\service.log"
+  Delete "$INSTDIR\service.log.1"
+  ; Started by the service's helper this runs in place (`_?=`), so this file
+  ; and the folder stay. Never /REBOOTOK: after a reinstall, the next restart
+  ; would delete the new one.
   Delete "$INSTDIR\uninstall.exe"
   RMDir "$INSTDIR"
 SectionEnd

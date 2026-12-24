@@ -1,7 +1,7 @@
 //! The service's decisions, kept apart from the Windows calls so they're
 //! tested on every system.
 
-use std::{path::PathBuf, time::Duration};
+use std::time::Duration;
 
 /// The agent's exit code asking to be started again at once (an update or an
 /// undo: `sparepact_agent::update::EXIT_RESTART`). Any other exit, 0
@@ -122,39 +122,6 @@ pub fn env_block_with(block: &[u16], name: &str, value: &str) -> Vec<u16> {
     out
 }
 
-/// What the installer takes over from a hand install's scheduled task (as
-/// the Windows PC's "Sparepact donor"): the agent it runs and its state folder.
-#[derive(Debug, PartialEq, Eq)]
-pub struct OldTask {
-    pub exe: PathBuf,
-    pub state: Option<String>,
-}
-
-/// Reads a task's action (its program and arguments, joined by a space):
-/// the agent's path, quoted or not, maybe inside a PowerShell `-Command`,
-/// and its `--state`.
-pub fn parse_task_action(action: &str) -> Option<OldTask> {
-    const NAME: &str = "sparepact-agent.exe";
-    let name = action.to_ascii_lowercase().find(NAME)?;
-    let end = name + NAME.len();
-    let before = &action[..name];
-    let start = match before.rfind(['\'', '"']) {
-        // Quoted: the same quote closes it right after the name.
-        Some(q) if action[end..].starts_with(&before[q..q + 1]) => q + 1,
-        // Unquoted: from the last space before the name.
-        _ => before.rfind(char::is_whitespace).map_or(0, |i| i + 1),
-    };
-    let exe = PathBuf::from(&action[start..end]);
-    let state = action[end..].find("--state").map(|i| {
-        let rest = action[end + i + "--state".len()..].trim_start_matches([' ', '=']);
-        match rest.chars().next() {
-            Some(q @ ('\'' | '"')) => rest[1..].split(q).next().unwrap_or("").to_string(),
-            _ => rest.split(char::is_whitespace).next().unwrap_or("").to_string(),
-        }
-    });
-    Some(OldTask { exe, state: state.filter(|s| !s.is_empty()) })
-}
-
 /// `x.y.z` as numbers.
 pub fn parse_version(v: &str) -> Option<(u64, u64, u64)> {
     let mut it = v.trim().split('.').map(|p| p.parse::<u64>().ok());
@@ -197,9 +164,15 @@ pub fn own_paths(kind: &str, agent_dir: &str, app_data_dir: &str, shortcut: &str
     v.into_iter().filter(|p| !p.trim().is_empty()).map(str::to_string).collect()
 }
 
-/// The uninstaller's arguments when the removal helper starts it: silent,
-/// and `/HELPER` so it leaves the user's folders to the helper.
-pub const UNINSTALL_ARGS: [&str; 2] = ["/S", "/HELPER"];
+/// The uninstaller's arguments when the removal helper starts it, as one raw
+/// piece of command line: silent, `/HELPER` so it leaves the user's folders
+/// to the helper, and `_?=<its folder>` so it runs where it is. Without that
+/// NSIS copies itself to a folder in SYSTEM's %TEMP%, with a name anyone can
+/// guess, and runs from there. NSIS wants `_?=` last and never quoted,
+/// spaces or not.
+pub fn uninstall_args(dir: &str) -> String {
+    format!("/S /HELPER _?={dir}")
+}
 
 #[cfg(test)]
 mod tests {
@@ -270,36 +243,6 @@ mod tests {
     }
 
     #[test]
-    fn old_donor_task() {
-        let action = r#"powershell.exe -NoProfile -WindowStyle Hidden -Command "& 'D:\SparePact\bin\sparepact-agent.exe' --state D:\SparePact\state run *>> D:\SparePact\agent.log""#;
-        assert_eq!(
-            parse_task_action(action),
-            Some(OldTask { exe: r"D:\SparePact\bin\sparepact-agent.exe".into(), state: Some(r"D:\SparePact\state".into()) })
-        );
-    }
-
-    #[test]
-    fn other_task_shapes() {
-        assert_eq!(
-            parse_task_action(r#""C:\Program Files\Spare Pact\sparepact-agent.exe" --state "D:\My State" run"#),
-            Some(OldTask { exe: r"C:\Program Files\Spare Pact\sparepact-agent.exe".into(), state: Some(r"D:\My State".into()) })
-        );
-        assert_eq!(
-            parse_task_action(r"C:\sp\sparepact-agent.exe run"),
-            Some(OldTask { exe: r"C:\sp\sparepact-agent.exe".into(), state: None })
-        );
-        assert_eq!(
-            parse_task_action(r"C:\sp\Sparepact-Agent.exe --state=C:\st run"),
-            Some(OldTask { exe: r"C:\sp\Sparepact-Agent.exe".into(), state: Some(r"C:\st".into()) })
-        );
-        assert_eq!(
-            parse_task_action(r#"powershell -Command "& 'C:\a b\sparepact-agent.exe' --state 'C:\c d' run""#),
-            Some(OldTask { exe: r"C:\a b\sparepact-agent.exe".into(), state: Some(r"C:\c d".into()) })
-        );
-        assert_eq!(parse_task_action("notepad.exe"), None);
-    }
-
-    #[test]
     fn versions() {
         assert_eq!(version_in("sparepact-agent 0.2.3\r\n").as_deref(), Some("0.2.3"));
         assert!(newer("0.2.10", "0.2.9"));
@@ -324,6 +267,6 @@ mod tests {
         // An install from before the tray icon has no Startup shortcut recorded.
         assert_eq!(own_paths(REMOVED, "A", "B", "C", "", "S"), ["A", "B", "C"]);
         assert_eq!(p(ACCOUNT_DELETED).last().unwrap(), r"C:\U\a\sparepact");
-        assert_eq!(UNINSTALL_ARGS, ["/S", "/HELPER"]);
+        assert_eq!(uninstall_args(r"C:\Program Files\Sparepact"), r"/S /HELPER _?=C:\Program Files\Sparepact", "last and unquoted");
     }
 }

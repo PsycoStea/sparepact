@@ -34,6 +34,21 @@ pub const EXIT_REMOVED: i32 = 76;
 /// Rotating the coordinator key means a new helper (installer) first.
 pub const PRODUCTION_COORDINATOR_KEY: &str = "4ef2e4f561702ff81d6a9721108fd1d1b8757d1e436f5a2dc6e1ab8f08b7b900";
 
+/// How long after a removal its instruction can still uninstall Sparepact by
+/// itself. The instruction carries the day of the removal, not the day it was
+/// fetched, so this has to cover a device that was switched off for months.
+/// Past it the device still obeys (pieces deleted, acknowledged) and the app
+/// says how to uninstall by hand. Without a limit, an instruction kept from
+/// any earlier removal of the device would work forever.
+pub const VALID_SECS: i64 = 180 * 86400;
+
+/// Whether a removal of `removed_at` can still uninstall at `now` (Unix
+/// seconds). Asked by the agent before it hands over and by every helper. A
+/// removal in the future passes: that is this device's clock running behind.
+pub fn still_valid(removed_at: i64, now: i64) -> bool {
+    now.saturating_sub(removed_at) <= VALID_SECS
+}
+
 /// The key a helper trusts: the override's text (first line, hex), if an
 /// override exists, otherwise the built-in key. A malformed override is an
 /// error, never a fallback.
@@ -48,12 +63,16 @@ pub fn trusted_key(override_text: Option<&str>) -> Result<String, String> {
 }
 
 /// `request` (the bytes of [`REQUEST_FILE`]) as a checked instruction:
-/// signed with `key`, naming `device_id`, of a known kind.
-pub fn check_request(request: &[u8], device_id: &str, key: &str) -> Result<RemovalInstruction, String> {
+/// signed with `key`, naming `device_id`, of a known kind, not expired at
+/// `now` ([`still_valid`]).
+pub fn check_request(request: &[u8], device_id: &str, key: &str, now: i64) -> Result<RemovalInstruction, String> {
     let r: RemovalInstruction = serde_json::from_slice(request).map_err(|e| format!("not a removal instruction: {e}"))?;
     verify_removal(key, device_id, &r).map_err(|e| format!("removal instruction refused: {e}"))?;
     if ![removal_kind::REMOVED, removal_kind::ACCOUNT_DELETED].contains(&r.kind.as_str()) {
         return Err(format!("removal instruction of an unknown kind {:?}", r.kind));
+    }
+    if !still_valid(r.removed_at, now) {
+        return Err("the removal instruction has expired: uninstall Sparepact by hand".into());
     }
     Ok(r)
 }
@@ -76,17 +95,29 @@ mod tests {
         let me = DeviceKey::generate().device_id();
         let key = coord.device_id();
         let good = serde_json::to_vec(&coord.sign_removal(&me, removal_kind::ACCOUNT_DELETED, 7)).unwrap();
-        assert_eq!(check_request(&good, &me, &key).unwrap().kind, removal_kind::ACCOUNT_DELETED);
+        assert_eq!(check_request(&good, &me, &key, 7).unwrap().kind, removal_kind::ACCOUNT_DELETED);
         // Signed by a key the user planted (or any other), for another
         // device, of an unknown kind, or not an instruction at all.
         let planted = DeviceKey::generate();
         let forged = serde_json::to_vec(&planted.sign_removal(&me, removal_kind::REMOVED, 7)).unwrap();
-        assert!(check_request(&forged, &me, &key).is_err());
-        assert!(check_request(&forged, &me, &planted.device_id()).is_ok(), "the control: it verifies under its own key");
-        assert!(check_request(&good, &DeviceKey::generate().device_id(), &key).is_err());
+        assert!(check_request(&forged, &me, &key, 7).is_err());
+        assert!(check_request(&forged, &me, &planted.device_id(), 7).is_ok(), "the control: it verifies under its own key");
+        assert!(check_request(&good, &DeviceKey::generate().device_id(), &key, 7).is_err());
         let odd = serde_json::to_vec(&coord.sign_removal(&me, "wipe", 7)).unwrap();
-        assert!(check_request(&odd, &me, &key).is_err());
-        assert!(check_request(b"{}", &me, &key).is_err());
+        assert!(check_request(&odd, &me, &key, 7).is_err());
+        assert!(check_request(b"{}", &me, &key, 7).is_err());
+    }
+
+    #[test]
+    fn an_old_instruction_no_longer_uninstalls() {
+        let coord = DeviceKey::generate();
+        let me = DeviceKey::generate().device_id();
+        let at = 1_800_000_000;
+        let r = serde_json::to_vec(&coord.sign_removal(&me, removal_kind::REMOVED, at)).unwrap();
+        let ok = |now| check_request(&r, &me, &coord.device_id(), now).is_ok();
+        assert!(ok(at) && ok(at + VALID_SECS), "a device switched off for months still uninstalls");
+        assert!(!ok(at + VALID_SECS + 1));
+        assert!(ok(at - 86400), "this device's clock is behind");
     }
 
     #[test]

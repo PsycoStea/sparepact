@@ -98,6 +98,9 @@ pub fn hand_to_helper(dir: &Path) -> bool {
         return false;
     }
     let Some(r) = load(dir) else { return false };
+    if !request_allowed(dir, &r, crate::daemon::now_secs()) {
+        return false;
+    }
     if let Err(e) = write_request(dir, &r) {
         warn!("couldn't hand the removal to Sparepact's uninstaller: {e:#}");
         return false;
@@ -107,6 +110,19 @@ pub fn hand_to_helper(dir: &Path) -> bool {
         return true;
     }
     std::process::exit(uninstall::EXIT_REMOVED)
+}
+
+/// Whether the helper would still take `r` ([`uninstall::still_valid`]).
+/// If not, exiting for it would only stop the agent for nothing: it stays,
+/// and the app says how to uninstall. An earlier request goes, or the app
+/// would go on saying that Sparepact is removing itself.
+fn request_allowed(dir: &Path, r: &RemovalInstruction, now: i64) -> bool {
+    if uninstall::still_valid(r.removed_at, now) {
+        return true;
+    }
+    warn!("this device was removed too long ago for Sparepact to uninstall itself: uninstall it by hand");
+    let _ = std::fs::remove_file(dir.join(uninstall::REQUEST_FILE));
+    false
 }
 
 fn write_request(dir: &Path, r: &RemovalInstruction) -> Result<()> {
@@ -225,7 +241,12 @@ mod tests {
         let r = coord.sign_removal(&me, removal_kind::ACCOUNT_DELETED, 9);
         write_request(d.path(), &r).unwrap();
         let bytes = std::fs::read(d.path().join(uninstall::REQUEST_FILE)).unwrap();
-        assert_eq!(uninstall::check_request(&bytes, &me, &coord.device_id()).unwrap(), r);
+        assert_eq!(uninstall::check_request(&bytes, &me, &coord.device_id(), 9).unwrap(), r);
+        // Too old for the helper: not handed over, and no request is left.
+        assert!(request_allowed(d.path(), &r, 9 + uninstall::VALID_SECS));
+        assert!(d.path().join(uninstall::REQUEST_FILE).exists());
+        assert!(!request_allowed(d.path(), &r, 10 + uninstall::VALID_SECS));
+        assert!(!d.path().join(uninstall::REQUEST_FILE).exists());
         // Without a helper (the variable unset in tests) nothing is handed over.
         assert!(!hand_to_helper(d.path()));
     }

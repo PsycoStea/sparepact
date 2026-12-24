@@ -1,7 +1,9 @@
 # The Sparepact agent for NAS boxes and servers (docs/research/mac-pkg-and-docker.md).
 # Built by scripts/build-docker.sh from the release's zig builds: no RUN
 # step, so the arm64 image builds on x86 without emulation.
-FROM gcr.io/distroless/cc-debian12:nonroot
+# Pinned by the digest of the multi-arch index (2026-12-24); to move it, look
+# up the tag's Docker-Content-Digest again.
+FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f
 ARG TARGETARCH
 ARG VERSION
 LABEL org.opencontainers.image.title="Sparepact agent" \

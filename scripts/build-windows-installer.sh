@@ -9,7 +9,7 @@
 # dir>: sparepact-desktop.exe and WebView2Loader.dll, from
 # scripts/build-desktop.sh <version> windows) into
 # <out dir>/Sparepact-<version>-setup.exe, whose path it prints. Needs
-# makensis (Debian package nsis). WV2_CLIENT=<GUID> (lab only) builds an
+# makensis 3.11 or later (Debian package nsis). WV2_CLIENT=<GUID> (lab only) builds an
 # installer that finds no WebView2.
 set -euo pipefail
 
@@ -18,10 +18,14 @@ version="$1" agent="$2" app="$3" out="$4"
 [[ -f "$agent" ]] || { echo "no agent at $agent" >&2; exit 1; }
 [[ -f "$app/sparepact-desktop.exe" && -f "$app/WebView2Loader.dll" ]] || { echo "no sparepact-desktop.exe + WebView2Loader.dll in $app" >&2; exit 1; }
 command -v makensis >/dev/null || { echo "makensis not found: sudo apt install nsis" >&2; exit 1; }
+# NSIS before 3.11 makes its temp folders so that another user can get into
+# them (CVE-2023-37378, CVE-2025-43715), and the installer runs elevated.
+nsis="$(makensis -VERSION | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -1)"
+[[ -n "$nsis" && "$(printf '%s\n' 3.11 "$nsis" | sort -V | head -1)" == 3.11 ]] || { echo "makensis is '${nsis:-unknown}': the installer needs NSIS 3.11 or later" >&2; exit 1; }
 
 repo="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$repo"
-cargo zigbuild --release --target x86_64-pc-windows-gnu -p sparepact-service >&2
+cargo zigbuild --release --locked --target x86_64-pc-windows-gnu -p sparepact-service >&2
 service="$repo/target/x86_64-pc-windows-gnu/release/sparepact-service.exe"
 
 mkdir -p "$out"

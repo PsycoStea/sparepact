@@ -51,10 +51,20 @@ pub const VERSION: &str = match option_env!("SPAREPACT_BUILD_VERSION") {
 /// signed up to 0.2.18 and is no longer trusted (release B). The same keys
 /// are in `packaging/keys/` for anyone to check against, with
 /// `release-1.pub` kept for checking the older releases.
-pub const RELEASE_KEYS: &[&str] = &[
+const PRODUCTION_KEYS: &[&str] = &[
     "RWTDkWOHSKNwT+mt73SUqSWbFMnLc8Worf3mK3vc8c71j7TpWT+vIAem",
     "RWR/YyeVM2bqw7x8NF3W6Q+YL6kvX/+gRYqG6Yd6rBYjH02TbPoYCopV",
 ];
+
+/// The keys this build trusts: [`PRODUCTION_KEYS`], or in a lab build
+/// (`release.sh --lab` sets `SPAREPACT_LAB_RELEASE_KEY` while it compiles)
+/// that one key alone. So a lab build never needs the real key's signature,
+/// and no real agent takes a lab build. release.sh refuses to make a real
+/// release while the variable is set.
+pub const RELEASE_KEYS: &[&str] = match option_env!("SPAREPACT_LAB_RELEASE_KEY") {
+    Some(k) if !k.is_empty() => &[k],
+    _ => PRODUCTION_KEYS,
+};
 
 /// Starts of a new version without a good check-in before it's undone.
 const MAX_STARTS: u32 = 3;

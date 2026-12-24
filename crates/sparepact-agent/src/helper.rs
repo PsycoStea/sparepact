@@ -118,7 +118,7 @@ pub fn verify(t: &Target, key: &str) -> Result<RemovalInstruction> {
     let config = read_owned(&t.state.join("config.json"), t.uid)?;
     let request = read_owned(&t.state.join(uninstall::REQUEST_FILE), t.uid)?;
     let device = uninstall::device_id_in(&config).map_err(anyhow::Error::msg)?;
-    uninstall::check_request(&request, &device, key).map_err(anyhow::Error::msg)
+    uninstall::check_request(&request, &device, key, crate::daemon::now_secs()).map_err(anyhow::Error::msg)
 }
 
 /// Runs this (root-owned) program as the user to delete what they own.
@@ -334,12 +334,12 @@ mod tests {
         // The user plants their own key and an instruction signed with it.
         let planted = DeviceKey::generate();
         std::fs::write(t.state.join("config.json"), format!(r#"{{"device_id":"{dev}","coordinator_key":"{}"}}"#, planted.device_id())).unwrap();
-        let r = planted.sign_removal(&dev, removal_kind::ACCOUNT_DELETED, 1);
+        let r = planted.sign_removal(&dev, removal_kind::ACCOUNT_DELETED, crate::daemon::now_secs());
         std::fs::write(t.state.join(uninstall::REQUEST_FILE), serde_json::to_vec(&r).unwrap()).unwrap();
         let real = DeviceKey::generate();
         assert!(verify(&t, &real.device_id()).is_err(), "the trusted key, not the config's");
         // The control: the coordinator's own instruction passes.
-        let good = real.sign_removal(&dev, removal_kind::REMOVED, 1);
+        let good = real.sign_removal(&dev, removal_kind::REMOVED, crate::daemon::now_secs());
         std::fs::write(t.state.join(uninstall::REQUEST_FILE), serde_json::to_vec(&good).unwrap()).unwrap();
         assert_eq!(verify(&t, &real.device_id()).unwrap(), good);
         // A request swapped for a symlink to a genuine one elsewhere: refused.

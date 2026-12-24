@@ -4,8 +4,6 @@
 use std::{
     ffi::OsString,
     net::{SocketAddr, TcpStream},
-    path::Path,
-    process::Command,
     ptr::null_mut,
     time::{Duration, Instant},
 };
@@ -25,10 +23,7 @@ use windows_sys::Win32::{
 };
 
 use super::{Handle, Params, Result, SERVICE_NAME, default_state_dir, exists, flag, launch, last_error, token_user_sid};
-use crate::logic::{OldTask, app_port, command_line, donates, newer, parse_task_action, version_in};
-
-/// The hand install's task (the Windows PC, docs/research/windows-installer.md).
-const OLD_TASK: &str = "Sparepact donor";
+use crate::logic::{app_port, command_line, donates, newer, version_in};
 
 pub fn run(cmd: &str, args: &[String]) -> i32 {
     let r = match cmd {
@@ -172,84 +167,14 @@ fn keep_agent(agent: &str, version: &str) -> Result<i32> {
     })
 }
 
-/// The hand install's task, if there is one.
-fn old_task() -> Option<OldTask> {
-    let script = format!(
-        "$t = Get-ScheduledTask -TaskName '{OLD_TASK}' -ErrorAction SilentlyContinue; if ($t) {{ $t.Actions | % {{ $_.Execute + ' ' + $_.Arguments }} }}"
-    );
-    let out = Command::new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", &script]).output().ok()?;
-    String::from_utf8_lossy(&out.stdout).lines().find_map(parse_task_action)
-}
-
-/// Stops a hand install for good: its task first (so nothing starts the agent
-/// again), then its agent and update watcher, then its firewall rule. Its
-/// files stay where they are.
-fn take_over(old: &OldTask) {
-    let quiet = |prog: &str, args: &[&str]| {
-        let _ = Command::new(prog).args(args).output();
-    };
-    quiet("schtasks.exe", &["/Change", "/TN", OLD_TASK, "/DISABLE"]);
-    quiet("schtasks.exe", &["/End", "/TN", OLD_TASK]);
-    let bin = old.exe.parent().map(|p| p.display().to_string()).unwrap_or_default().replace('\'', "''");
-    quiet(
-        "powershell.exe",
-        &[
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            &format!(
-                "Get-Process 'sparepact-agent*' -ErrorAction SilentlyContinue | ? {{ $_.Path -and $_.Path.StartsWith('{bin}\\', 'OrdinalIgnoreCase') }} | Stop-Process -Force"
-            ),
-        ],
-    );
-    quiet("schtasks.exe", &["/Delete", "/TN", OLD_TASK, "/F"]);
-    quiet(
-        "netsh.exe",
-        &["advfirewall", "firewall", "delete", "rule", "name=all", &format!("program={}", old.exe.display())],
-    );
-}
-
-/// Gives the user back their state folder: the hand install's agent ran
-/// elevated, so what it wrote can belong to Administrators, which is
-/// deny-only for the agent now.
-fn fix_state(dir: &Path, sid: &str) -> Result<()> {
-    if !dir.exists() {
-        return Ok(());
-    }
-    let d = dir.display().to_string();
-    for args in [vec![d.as_str(), "/setowner", &format!("*{sid}"), "/T", "/C", "/Q"], vec![
-        d.as_str(),
-        "/grant",
-        &format!("*{sid}:(OI)(CI)F"),
-        "/T",
-        "/C",
-        "/Q",
-    ]] {
-        let out = Command::new("icacls.exe").args(&args).output().map_err(|e| format!("icacls: {e}"))?;
-        if !out.status.success() {
-            return Err(format!("icacls {}: {}", args.join(" "), String::from_utf8_lossy(&out.stdout).trim()));
-        }
-    }
-    Ok(())
-}
-
 /// Registers (or updates) and starts the service.
 fn install(agent: &str, sid: &str, state: Option<&str>) -> Result<()> {
-    let old = old_task();
-    if let Some(o) = &old {
-        println!("taking over the task \"{OLD_TASK}\" ({})", o.exe.display());
-        take_over(o);
-    }
     // A reinstall keeps the folder the service used.
     let state_path = state
         .map(str::to_string)
-        .or_else(|| old.as_ref().and_then(|o| o.state.clone()))
         .or_else(|| Params::load().ok().map(|p| p.state_path))
         .unwrap_or_default();
     let params = Params { user_sid: sid.to_string(), agent_path: agent.to_string(), state_path };
-    if old.is_some() {
-        fix_state(&params.state_dir(), sid)?;
-    }
     // A page file left from an earlier run would end wait-page early.
     let _ = std::fs::remove_file(params.state_dir().join("app.json"));
 

@@ -52,7 +52,8 @@ pub fn main() -> i32 {
             }
         },
         "check-user" | "stop" | "keep-agent" | "install" | "wait-page" | "is-donor" | "uninstall" => setup::run(cmd, rest),
-        // Run as the user by the service during a removal (removed.rs).
+        // Run as the user by the service during a removal (removed.rs), and
+        // by the uninstaller.
         "remove-own-files" => {
             let paths: Vec<String> = rest.chunks(2).filter(|c| c.len() == 2 && c[0] == "--path").map(|c| c[1].clone()).collect();
             removed::remove_own_files(&paths).unwrap_or_else(|e| {
@@ -272,17 +273,18 @@ pub fn process_user_sid() -> Result<String> {
     }
 }
 
-/// The service's own log, `C:\ProgramData\Sparepact\service.log`, kept to
-/// 1 MB with one old file.
+/// The service's own log, `service.log` beside this program, kept to 1 MB
+/// with one old file. In Program Files only administrators can write, so
+/// nobody else can lead SYSTEM's writes elsewhere (until 0.2.49 it was in
+/// `C:\ProgramData\Sparepact`, a folder any user could make first).
 pub struct Log {
     path: PathBuf,
 }
 
 impl Log {
     pub fn service() -> Log {
-        let dir = PathBuf::from(std::env::var_os("ProgramData").unwrap_or_else(|| r"C:\ProgramData".into())).join("Sparepact");
-        let _ = fs::create_dir_all(&dir);
-        Log { path: dir.join("service.log") }
+        let exe = std::env::current_exe().unwrap_or_default();
+        Log { path: exe.with_file_name("service.log") }
     }
 
     pub fn say(&self, msg: &str) {

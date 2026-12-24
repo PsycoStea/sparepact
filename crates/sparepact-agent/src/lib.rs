@@ -35,6 +35,8 @@ pub mod state;
 pub mod transfers;
 pub mod uninstall;
 pub mod update;
+#[cfg(windows)]
+mod winacl;
 
 use anyhow::{Result, anyhow, bail};
 use iroh::{

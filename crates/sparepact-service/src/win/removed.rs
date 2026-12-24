@@ -9,18 +9,21 @@
 //! 2. deletes what the user owns (the agent's folder, the window's data, the
 //!    shortcut, and for a deleted account the state folder) **as the user**,
 //!    by running this program's `remove-own-files` with the user's token;
-//! 3. starts the uninstaller detached with `/S /HELPER`. It stops and deletes
+//! 3. starts the uninstaller detached with `/S /HELPER`, in place
+//!    (so `uninstall.exe` itself stays behind, in a folder only
+//!    administrators can write; a reinstall replaces it). It stops and deletes
 //!    this service, so the service never waits for it.
 
 use std::{
     os::windows::{fs::OpenOptionsExt, process::CommandExt},
     path::{Path, PathBuf},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use sparepact_protocol::uninstall::{REQUEST_FILE, check_request, device_id_in, trusted_key};
 
 use super::{Log, Params, Result, account_of, launch, reg_get_in};
-use crate::logic::{UNINSTALL_ARGS, command_line, own_paths};
+use crate::logic::{command_line, own_paths, uninstall_args};
 
 /// What the installer records for the uninstaller (sparepact.nsi `OWN`).
 const OWN_KEY: &str = r"Software\Sparepact";
@@ -60,7 +63,8 @@ pub fn handle(log: &Log, p: &Params) -> Result<()> {
     let config = read_plain(&state.join("config.json"))?;
     let request = read_plain(&state.join(REQUEST_FILE))?;
     let device = device_id_in(&config)?;
-    let r = check_request(&request, &device, &key)?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    let r = check_request(&request, &device, &key, now)?;
     log.say(&format!("this device was removed by Sparepact ({}): uninstalling", r.kind));
 
     let paths = own_paths(&r.kind, &own("AgentDir")?, &own("AppDataDir")?, &own("Shortcut")?, &own("StartupShortcut")?, &state.to_string_lossy());
@@ -82,7 +86,8 @@ pub fn handle(log: &Log, p: &Params) -> Result<()> {
     let dir = std::env::current_exe().map_err(|e| e.to_string())?.parent().map(Path::to_path_buf).unwrap_or_default();
     let uninstaller = dir.join("uninstall.exe");
     std::process::Command::new(&uninstaller)
-        .args(UNINSTALL_ARGS)
+        .raw_arg(uninstall_args(&dir.to_string_lossy()))
+        .current_dir(&dir)
         .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
         .spawn()
         .map_err(|e| format!("starting {}: {e}", uninstaller.display()))?;
@@ -90,9 +95,12 @@ pub fn handle(log: &Log, p: &Params) -> Result<()> {
     Ok(())
 }
 
-/// `remove-own-files --path P...`: run as the user by [`handle`]. Refuses to
-/// run as SYSTEM. `remove_dir_all` removes a junction or link, never what it
-/// points at.
+/// `remove-own-files --path P...`: run as the user by [`handle`], and by the
+/// uninstaller (elevated, but NSIS's own `RMDir /r` follows junctions).
+/// Refuses to run as SYSTEM. `remove_dir_all` removes a junction or link,
+/// never what it points at. A folder still in use is tried again for a while:
+/// WebView2's helper processes let go of the profile a moment after the
+/// window is gone.
 pub fn remove_own_files(paths: &[String]) -> Result<i32> {
     let sid = super::process_user_sid()?;
     if sid == "S-1-5-18" {
@@ -106,7 +114,7 @@ pub fn remove_own_files(paths: &[String]) -> Result<i32> {
             // goes, never what it points at. A directory link needs
             // RemoveDirectory, a file link DeleteFile.
             Ok(m) if m.file_type().is_symlink() => std::fs::remove_dir(path).or_else(|_| std::fs::remove_file(path)),
-            Ok(m) if m.is_dir() => std::fs::remove_dir_all(path),
+            Ok(m) if m.is_dir() => remove_folder(path),
             Ok(_) => std::fs::remove_file(path),
         };
         match r {
@@ -115,4 +123,15 @@ pub fn remove_own_files(paths: &[String]) -> Result<i32> {
         }
     }
     Ok(0)
+}
+
+fn remove_folder(path: &Path) -> std::io::Result<()> {
+    let until = Instant::now() + Duration::from_secs(15);
+    loop {
+        match std::fs::remove_dir_all(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(_) if Instant::now() < until => std::thread::sleep(Duration::from_millis(500)),
+            r => return r,
+        }
+    }
 }

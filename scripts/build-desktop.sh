@@ -40,8 +40,19 @@ fi
 # rootless podman on the build machine: the systemd cgroup manager fails there, and
 # image RUN steps need chroot isolation.
 pod() { podman --cgroup-manager=cgroupfs "$@"; }
+# Tagged with a hash of the Containerfiles, so a change to one (a new base
+# image) is built rather than the old image used again. Images from other
+# Containerfiles go first: the disk can't hold two sets.
+tag="$(cat "$repo"/packaging/desktop/Containerfile.linux "$repo"/packaging/desktop/Containerfile.windows | sha256sum | cut -c1-12)"
+linux_image="localhost/sparepact-desktop-build:deb12-$tag"
+windows_image="localhost/sparepact-desktop-build:win-$tag"
 image() {
-  pod image exists "$1" || pod build --isolation=chroot -t "$1" -f "$repo/packaging/desktop/$2" "$repo/packaging/desktop" >&2
+  pod image exists "$1" && return
+  local old
+  for old in $(pod images --format '{{.Repository}}:{{.Tag}}' | grep '^localhost/sparepact-desktop-build:' | grep -v -- "-$tag\$" | sort -r); do
+    pod image rm "$old" >&2 || true
+  done
+  pod build --isolation=chroot --build-arg BASE="$linux_image" -t "$1" -f "$repo/packaging/desktop/$2" "$repo/packaging/desktop" >&2
 }
 # Runs $3... in image $1 at the crate, with target dir $2 and the host's Rust.
 in_box() {
@@ -57,17 +68,17 @@ in_box() {
 
 mkdir -p "$out"
 out="$(cd "$out" && pwd)"
-image localhost/sparepact-desktop-build:deb12 Containerfile.linux
+image "$linux_image" Containerfile.linux
 if [[ $os == linux ]]; then
-  in_box localhost/sparepact-desktop-build:deb12 target-linux cargo build --release --locked >&2
-  said="$(in_box localhost/sparepact-desktop-build:deb12 target-linux target-linux/release/sparepact-desktop --version)"
+  in_box "$linux_image" target-linux cargo build --release --locked >&2
+  said="$(in_box "$linux_image" target-linux target-linux/release/sparepact-desktop --version)"
   [[ "$said" == "sparepact-desktop $version" ]] || { echo "the Linux app says '$said', not $version" >&2; exit 1; }
   cp "$crate/target-linux/release/sparepact-desktop" "$out/"
   [[ -n "${SPAREPACT_KEEP_DESKTOP_TARGET:-}" ]] || rm -rf "$crate/target-linux"
   echo "$out/sparepact-desktop"
 else
-  image localhost/sparepact-desktop-build:win Containerfile.windows
-  in_box localhost/sparepact-desktop-build:win target-win cargo build --release --locked --target x86_64-pc-windows-gnu >&2
+  image "$windows_image" Containerfile.windows
+  in_box "$windows_image" target-win cargo build --release --locked --target x86_64-pc-windows-gnu >&2
   rel="$crate/target-win/x86_64-pc-windows-gnu/release"
   cp "$rel/sparepact-desktop.exe" "$rel/WebView2Loader.dll" "$out/"
   [[ -n "${SPAREPACT_KEEP_DESKTOP_TARGET:-}" ]] || rm -rf "$crate/target-win"

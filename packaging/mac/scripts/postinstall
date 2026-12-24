@@ -38,8 +38,9 @@ logs="$home/Library/Logs/Sparepact"
 # state folder, then stop it.
 state=""
 if [ -f "$plist" ]; then
+  # Read as the user: the file is theirs, and could be a link to anything.
   i=0 prev=""
-  while arg=$(/usr/libexec/PlistBuddy -c "Print :ProgramArguments:$i" "$plist" 2>/dev/null); do
+  while arg=$(as_user /usr/libexec/PlistBuddy -c "Print :ProgramArguments:$i" "$plist" 2>/dev/null); do
     [ "$prev" = "--state" ] && state="$arg"
     prev="$arg" i=$((i + 1))
   done
