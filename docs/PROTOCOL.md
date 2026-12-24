@@ -1,6 +1,6 @@
 # Sparepact Coordinator Protocol (v0)
 
-> Status: **v0**, alpha, as served on 2026-12-16 (with the security-audit fixes). This is the published spec referred to in DESIGN.md §8: the coordinator's code is separate, but anything that speaks this protocol can talk to it. The [`sparepact-protocol`](../crates/sparepact-protocol) crate is normative for every request and response body: its types list the fields, and this document names only the ones that change behaviour.
+> Status: **v0**, alpha, as served on 2026-12-24 (with the security-audit fixes). This is the published spec referred to in DESIGN.md §8: the coordinator's code is separate, but anything that speaks this protocol can talk to it. The [`sparepact-protocol`](../crates/sparepact-protocol) crate is normative for every request and response body: its types list the fields, and this document names only the ones that change behaviour.
 
 The coordinator only handles **metadata**: accounts, devices, where pieces are, and snapshot pointers. File data never passes through it. Pieces travel device-to-device over iroh (see "Piece protocol").
 
@@ -21,6 +21,9 @@ The coordinator only handles **metadata**: accounts, devices, where pieces are, 
 - **Client address:** the coordinator works out each request's public address, which placement and the per-address limits use. It is returned to the device as `CheckinResponse.observed_ip`.
   - A request from a trusted reverse proxy: `X-Real-IP` is the address that reached the proxy. If that address is in a Cloudflare range, the client is Cloudflare's `CF-Connecting-IP`.
   - Any other request is its own TCP address, whatever headers it sends.
+  - The address is unknown (never the proxy's own) when the proxy sends no `X-Real-IP`, or when `X-Real-IP` is a local address but the request also has a `CF-Connecting-IP`.
+  - If `X-Real-IP` is in a Cloudflare range but `CF-Connecting-IP` is missing or a local address, the client is the Cloudflare address.
+- **Names:** a device's name and platform can't contain control or text-direction characters (400). A `client_version` that isn't plain letters, digits, `.`, `-`, `+` and `_` is stored as empty; the check-in still counts.
 
 ## Authentication: signed requests, no passwords
 
@@ -162,20 +165,20 @@ sparepact-v0-fetch-range-ticket
 
 | Method & path | Signed by | Body → response | Purpose |
 |---|---|---|---|
-| `GET /v0/health` | none | → `Health` | Liveness, the coordinator's key, and `recovery_until` while recovery mode is on |
+| `GET /v0/health` | none | → `Health` | Liveness, the coordinator's key, and `recovery_until` while recovery mode is on. **503** with `status` "database unavailable" when its database doesn't answer within 3 s |
 | `POST /v0/accounts` | the new account's first device | `CreateAccountRequest` → 201 `AccountCreated` | New account, with its recovery code and invite (see "Signing up"). **Alpha:** the email is stored but not verified |
-| `POST /v0/link-codes` | an existing device | → `LinkCode` | Approve one new device: a 6-digit code, valid 10 minutes. 403 from a device that is being removed |
-| `POST /v0/devices/link` | the new device | `LinkDeviceRequest` → 201 `AccountCreated` | Join the account using the code. 403 for a wrong or used code, a code whose device has since been removed or is being removed, or when a backup device would go over the account's backup-device limit |
+| `POST /v0/link-codes` | an existing device | → `LinkCode` | Approve one new device: a 6-digit code, valid 10 minutes. 403 from a device that is being removed or was brought in by one (see "Account security"), and from a moved-in device |
+| `POST /v0/devices/link` | the new device | `LinkDeviceRequest` → 201 `AccountCreated` | Join the account using the code. 403 for a wrong or used code, a code whose device has since been removed, is being removed or was brought in by one being removed, or when a backup device would go over the account's backup-device limit |
 | `GET /v0/devices` | any account device | → `DeviceList` | List the account's devices |
 | `DELETE /v0/devices/{device_id}` | any account device | → 204, or 202 `PendingChange` | Remove a device ("leave now": its pieces are lost and repaired). Removing itself or a donate-only device is immediate; removing **another backup device** waits 24 h (see "Account security") |
 | `GET /v0/account` | any account device | → `AccountStatus` | Whether a recovery code is set, pending changes, standing |
 | `POST /v0/recovery-code` | a backup device; a donate-only device only when the account has no backup device | `SetRecoveryCode` → `RecoveryCodeSet` | Set the recovery code: the first at once, a replacement after 24 h |
 | `POST /v0/recover` | the new device (an unregistered key) | `RecoverRequest` → 201 `Recovered` | Every device lost: join with the recovery code |
 | `DELETE /v0/account` | backup device | → 202 `PendingChange` | Delete the account after 7 days |
-| `DELETE /v0/pending/{id}` | any account device except the one being removed | → 204 | Cancel a pending change |
+| `DELETE /v0/pending/{id}` | any account device except the one being removed | → 204 | Cancel a pending change. 403 also for a device brought in by the one being removed, for a moved-in device, and for a change an admin started |
 | `POST /v0/devices/{device_id}/leave` | the device itself; any account device for a donate-only device | → `LeaveStatus` | **Leave properly:** stop getting pieces and move the ones held to other donors first. Another backup device gets 403: remove it with `DELETE /v0/devices/{id}`, which waits 24 h |
 | `GET /v0/devices/{device_id}/leave` | any account device | → `LeaveStatus` | How far a leave has got |
-| `DELETE /v0/devices/{device_id}/leave` | any account device | → `LeaveStatus` | Cancel a leave; the device carries on as a donor |
+| `DELETE /v0/devices/{device_id}/leave` | any account device | → `LeaveStatus` | Cancel a leave; the device carries on as a donor. 403 while an admin's deletion of the account is pending |
 | `POST /v0/checkin` | any device | `CheckinRequest` → `CheckinResponse` | Every few minutes (see "Check-in") |
 | `POST /v0/wait` | any device | → 200 `WaitReply` or 204 | Held open until an admin changes something for the device, else empty after the hold time (see "Instant push") |
 | `POST /v0/challenges/{id}` | the challenged device | `ChallengeAnswer` → `ChallengeResult` | Answer a storage check from `CheckinResponse.challenges` |
@@ -188,6 +191,7 @@ sparepact-v0-fetch-range-ticket
 | `POST /v0/pins` | owner device | `PinRequest` → `PinResponse` | Keep blocks from being deleted for a while (see "Pins and snapshot swaps") |
 | `POST /v0/blocks/{block_id}/repair-placement` | the device holding the repair job | `RepairPlacementRequest` → `Placement` | **Repair:** targets for the regenerated pieces only |
 | `POST /v0/blocks/{block_id}/repair` | the device holding the repair job | `RepairCommitRequest` → 204 | **Repair:** record where the regenerated pieces went |
+| `POST /v0/repairs/{job_id}/failed` | the device holding the repair job | `RepairFailedRequest` → 204 | **Repair** (agents from 0.2.49): give a job back before its lease runs out, and say why (see "Giving a job back") |
 | `POST /v0/moves/{id}` | the device holding the move job | `MoveCommitRequest` → 204 | **Moves:** a piece is now on its new holder |
 | `POST /v0/recovery/claim` | backup device | `ClaimRequest` → `ClaimResponse` | Replay commits the coordinator's restored database lacks (see "Recovery mode") |
 | `POST /v0/snapshots` | owner device | `SnapshotRecord` → 201 | Record a snapshot pointer |
@@ -213,7 +217,7 @@ Notable fields beyond the basics (the crate has the full lists):
 
 Every device checks in every `next_checkin_secs` (300 s). Placement only uses donors seen in the last two intervals.
 
-- **The request** reports the device's free and offered space, how to dial it (`dial`), pieces deleted since `delete_pieces` asked (`deleted`), its agent version, whether it does repair duty (`peer_repair`), its bandwidth `limits` right now, measured piece `transfers` (at most 200 reports; more are ignored) and what it knows of its internet connection (`net`).
+- **The request** reports the device's free and offered space, how to dial it (`dial`), pieces deleted since `delete_pieces` asked (`deleted`), its agent version, whether it does repair duty (`peer_repair`), its bandwidth `limits` right now, measured piece `transfers` (at most 200 reports; more are ignored, and so is a report of more bytes than its transfers could carry: 1 GiB + 1 MiB each) and what it knows of its internet connection (`net`).
 - **Bounds on the request.** None refuses the check-in, so a device never looks offline for them:
   - at most **5,000** `deleted` acknowledgements are applied; the rest stay queued, are listed again and acknowledged again;
   - `dial` keeps at most **64** `ip:port` addresses (each a valid socket address of at most 64 characters) and a relay URL only if it is `http(s)://` and at most **256** bytes; the rest is dropped;
@@ -253,6 +257,7 @@ Between check-ins a device keeps one signed `POST /v0/wait` open, so an admin's 
    - `piece_len` must be from 1 byte to 1 GiB and the same as the placement was made for (400 otherwise).
    - When credit is enforced, the allowance is checked again, one commit per account at a time, so blocks placed together can't all commit past it: 403 "over your allowance…" (a repack block keeps its margin).
    - 409 for a deleted block's ID.
+   - 400 if reconcile told one of the donors to delete that same piece in the last 7 days (see "Recent delete orders").
    - **`footer_digest`** (from 0.2.50; required once that is the minimum version) is what the 16 footers have in common: BLAKE3, in hex, of `sparepact-v0-footer-digest\n`, the magic, the format version, suite, data shards, parity shards and reserved byte (one byte each), then stripe length, block ID, nonce prefix, sealed length and payload length as the footer has them.
    - **201 `{"ownership": {committed_at, signature}}`:** the coordinator's signed word that this account committed this block. The agent keeps it in its journal, for a recovery claim (see "Recovery mode"). It is signed with the coordinator's key over the lines below, one per piece in index order at the end; `-` stands for a missing digest.
 
@@ -273,6 +278,7 @@ sparepact-v0-ownership
 
 - **`fetcher`** is the iroh endpoint ID that will connect to the holders (64 hex characters, else 400). It need not be the device ID: a command-line restore may use a one-off endpoint.
 - **`footer_digest`**, if the block has one: the agent refuses a piece whose footer doesn't match it, on arrival. Without it (blocks stored by older agents) nothing but agreement between the pieces shows that a holder changed the fields all footers share.
+- **Agreement** (agents from 0.2.49): the agent rebuilds only from 10 pieces whose footers agree on the shared fields. A piece outside the largest agreeing group doesn't count towards the 10, and a spare is fetched for it.
 - **Without `fetcher`** the reply has no tickets and nothing is charged. Agents use this to learn a block's piece length.
 - **Ranged fetch:** `&range=<start>-<end>` asks for payload bytes `[start, end)` of every piece, with `start < end ≤ piece_len − 105` (400 otherwise, and 400 without `fetcher`). Each piece then carries a `range_ticket` instead of a `fetch_ticket`, and `BlockLocation.range` echoes the range.
 - **Download cap:** a request with `fetcher` from the block's own account is charged to its download cap. A range is charged its share; one fetcher is charged for one block at most once per ticket lifetime. It's not charged while the device holds an open repair job for the block, and a peer repairing someone else's block is never charged. Over the cap the answer is **403** "download cap reached…", saying when file data can be downloaded again. Folder listings (`tree` blocks) still come from their own allowance, so backups and prune carry on. Fields in `Standing`:
@@ -313,9 +319,11 @@ Each result has a **class** (`ChallengeResult.class`), which is what counts (doc
 | **durability** | The device says it doesn't hold the piece, or the proof doesn't verify; or a re-check is late again, or is reported unavailable or missing again ("…, twice") | The piece is lost (repair starts) and a **burst** of extra checks follows (`CheckinResponse.challenges` may hold several) |
 | **void** | The block was deleted, or the piece stopped being the device's to prove for another reason (e.g. moved or repaired elsewhere) | None |
 
-**Reporting a piece away doesn't void its check.** Reconcile settles every open check on a piece it marks unavailable or missing at once, on the coordinator's clock, as above. Answering such a check afterwards gets **409** "challenge already answered or expired". A drive that was unplugged and comes back, and stays back, costs no star: the pieces whose checks it missed are re-checked once and pass. A drive that is offline again at that re-check gets durability for the piece (lost and repaired, with a burst on the rest).
+**Reporting a piece away doesn't void its check.** Reconcile settles every open check on a piece it marks unavailable or missing at once, on the coordinator's clock, as above. Answering such a check afterwards gets **409** "challenge already answered or expired". A drive that was unplugged and comes back, and stays back, costs no star: the pieces whose checks it missed are re-checked once and pass. A drive that is offline again at that re-check gets durability for the piece (lost and repaired, with a burst on the rest). If a plain page (no `offline_since`) leaves out a piece whose regular check is open, the piece is a self-reported loss and a burst starts.
 
-**A burst** is judged when its checks are done. While pieces it hasn't checked yet are only unavailable, it waits for them (or for the offline grace) instead of being judged early. A burst check dodged by unavailability counts as checked and owes its re-check; a dodged re-check counts as missing. If the device leaves or is removed first, every unchecked one counts as missing; so does an unanswered burst check.
+**Which piece is checked.** A random one the device holds, but pieces listed again after being unavailable and not proven since come first, in random order (see "The offline grace").
+
+**A burst** is judged when its checks are done. While pieces it hasn't checked yet are only unavailable, it waits for them (or for the offline grace) instead of being judged early. A burst check settled as availability is not a check done: its re-check belongs to the same burst and counts there, and is durability if it is late or unavailable again. If the piece is lost before the re-check (reported missing, or away past the grace), it counts as missing in the burst, once. If the device leaves or is removed first, every unchecked one counts as missing; so does an unanswered burst check.
 - **Minor** (few missing): no strike.
 - **Strike:** more than minor.
 - **Removal:** half or more missing, or a strike while one is active. The device loses its donor role: a donate-only device is removed; a device that also backs up keeps backing up but never donates again.
@@ -332,7 +340,7 @@ Each result has a **class** (`ChallengeResult.class`), which is what counts (doc
 - **Credit** (docs/research/credit.md):
   - `used_bytes` is the download size of the account's backups (piece length × 10 per block);
   - `allowance_bytes` = credited donated space ÷ the ratio + any admin bonus (`bonus_bytes`);
-  - `credited_bytes` is, for each donating device: what it holds for others, plus its free space up to as much again (at least 1 GB) and never more than it still offers; × its uptime (nothing below the floor), × its 14-day ramp. Free space is self-reported, while held pieces are the coordinator's own storage-checked record, so space nobody has used yet earns little.
+  - `credited_bytes` is, for each donating device: what it holds for others, plus its free space up to as much again (at least 1 GB) and never more than it still offers; × its uptime (nothing below the floor), × its 14-day ramp. Across the account, free space counts only up to what all its donating devices hold together (at least 1 GB, once for the account, not per device); the devices with the best uptime × ramp use that up first. Free space is self-reported, while held pieces are the coordinator's own storage-checked record, so space nobody has used yet earns little.
 - **Placement over the allowance:** `POST /v0/placements` for a new block that doesn't fit is refused (403, "over your allowance…"), and so is its commit if the account no longer has room by then (see "Storing a block"). Repairs, moves, restores and deletions never are. This is the setting `credit_enforce`, on by default; an admin can turn it off.
 - **Over the allowance:** `over_since` and `grace_ends` are set; after the grace the agent prunes old versions and deleted files (never a folder's latest backup).
 - **Download cap** fields: see "Restoring a block".
@@ -349,8 +357,8 @@ A donor tells the coordinator what it **actually** holds, so that lost pieces an
 
 | Coordinator expects it here | Device lists it | Result |
 |---|---|---|
-| yes | yes | nothing. A piece only marked unavailable counts again, and so does one lost for a reason a listing can undo: the device was away, its drive was offline, it reported the piece missing, or it wasn't seen at recovery. A piece lost to a failed check, a penalty or the device's removal stays lost: listing it proves nothing. If it was lost because the device was away, a `returned` event is recorded |
-| yes, not yet lost | no | **lost** (self-reported: no strike under the penalty policy). With `offline_since` set, **unavailable** from that time instead, and lost after the offline grace |
+| yes | yes | nothing. A piece only marked unavailable counts again (but isn't proven by it, see "The offline grace"), and so does one lost for a reason a listing can undo: the device was away, its drive was offline, it reported the piece missing, or it wasn't seen at recovery. A piece lost to a failed check, a penalty or the device's removal stays lost: listing it proves nothing. If it was lost because the device was away, a `returned` event is recorded |
+| yes, not yet lost | no | **lost** (self-reported: no strike under the penalty policy). With `offline_since` set, **unavailable** from that time instead, and lost after the offline grace (see "The offline grace") |
 | yes, already lost | no | stays lost for repair; no self-reported loss |
 | no: the block exists but this piece now belongs to another device | yes, old, and no open placement for it | in `delete` (already rebuilt or moved elsewhere) |
 | no | yes, but its upload is still open (a placement for it exists) or it's younger than the orphan window | left alone (`kept`): its block's commit may still be on its way |
@@ -360,6 +368,16 @@ The device deletes what's in `delete` and frees the space, except (from 0.2.50) 
 
 - **Only an active donor's listing changes piece state.** A device that doesn't donate, or whose donor role was removed, gets only the `delete` advice; nothing it lists or leaves out marks a piece found, lost or unavailable.
 - **Open storage checks** on a piece it leaves out or reports offline are settled first (see "Storage checks").
+
+**The offline grace** (24 h by default, counted only while the coordinator runs) decides when an unavailable piece is lost, as `drive offline`.
+- It runs from when the piece was first unavailable **since it was last proven**. Listing the piece again makes it count again but doesn't restart the grace. If a page hides it again after the grace has run out, it is lost at once.
+- A piece is proven by a passed storage check. It also counts as proven after staying listed for an hour (12 check-ins' worth of coordinator uptime) with no check open or owed on it. Its next unavailability then gets a fresh grace, so a drive that is unplugged every night costs nothing.
+- A `drive offline` loss counts as a self-reported loss once until the piece is proven again, however often it is listed and hidden in between.
+
+**Recent delete orders.** For 7 days after reconcile puts a piece in `delete`, the coordinator won't record that device as its holder again: an old receipt could otherwise stand in for a copy that is gone.
+- Placement, repair and moves don't choose the device for that piece. For a new block, a device with an order for any of its pieces is left out altogether.
+- A commit that names it anyway is refused: 400 for a new block, 409 for a repair (ask for a new placement). A move is refused (409) if the order came after the move job was issued; the job closes and a new one follows.
+- In a small network this can leave too few donors for a piece for up to 7 days (503).
 
 **A device back from being away:** after the offline grace its pieces were marked lost. Check-in doesn't count them again; it sets `reconcile`. The reconcile counts the listed ones again and leaves the rest lost for repair, without a self-reported loss.
 
@@ -377,6 +395,11 @@ The device:
 4. uploads them with the piece protocol, as for a new block, collecting receipts;
 5. commits with `POST /v0/blocks/{id}/repair`. The coordinator checks each receipt and that each piece's hash equals the one recorded at the first commit, then moves those pieces to their new holders and drops any delete order a new holder still had for its piece.
 
+**Giving a job back** (agents from 0.2.49): `POST /v0/repairs/{job_id}/failed` closes the job at once, so another device can take it without waiting for the lease. 404 if it isn't this device's job, 409 if it is closed or its lease ran out.
+- `cause` is `block` (the pieces themselves don't make a valid block), `donors` (too few holders served a good piece), `local` (this device's own trouble) or `other`.
+- `devices` names the holders whose pieces were refused, at most 16. It is only shown to the operator and never held against them: a block forged by its owner would name every honest holder.
+- What it means for peer repair is under "Peer repair".
+
 If the lease runs out first, the job is offered again, possibly to another device. A device that still holds an old copy of a repaired piece gets it in `delete_pieces` at its next check-in; reconcile is the backstop.
 
 ### Moves
@@ -387,7 +410,7 @@ A `MoveJob` (`CheckinResponse.moves`) asks the device holding a piece to copy it
 
 Moves come for two reasons:
 - **Leaving properly** (below).
-- **Spreading:** a device that isn't leaving gets moves for pieces that break the per-device or per-connection limit (see "Placement"), such as blocks stored when there was no room elsewhere. A piece over the device limit moves now, within the home if need be; a piece over the connection limit moves only to another connection.
+- **Spreading:** a device that isn't leaving gets moves for pieces that break the per-device, per-connection or per-account limit (see "Placement"), such as blocks stored when there was no room elsewhere. A piece over the device limit moves now, within the home if need be; a piece over the connection limit moves only to another connection, and one over the account limit only to another account. The owner's own account has no account limit.
 
 ### Leaving properly
 
@@ -411,8 +434,11 @@ If the device goes away partway (offline past the grace), its remaining pieces a
   - Any of those devices except the one being removed can cancel: `DELETE /v0/pending/{id}`.
   - A device that is removed, or leaves, takes its own requests with it.
   - The device being removed can't make link codes (403), and codes it made before stop working, so it can't add a device to cancel its own removal. A removed device's unused codes stop working too.
+  - The same goes for devices it **brought in**: linked with its code, or with a code of a device it linked, and so on. What counts is when the device being removed made the first link of that chain: at most 14 days before the removal was requested, or since. They can't cancel the removal or add devices, and their unused codes are deleted. Devices linked before 2026-12-23 have no such record and aren't held back.
+  - A change an admin started can only be cancelled by an admin (403).
+- **Moved-in devices:** a device an admin moved into an account stores other people's pieces there and nothing more. It gets 403 when it makes a link code, cancels a change, removes another device or makes it leave, sets the recovery code, or lists the account's blocks or snapshots, and 404 when it asks for one of its blocks. It can still remove itself or leave. Moving it back to the account it first came from lifts this. The move cancels open changes about the device or requested by it, and deletes its unused link codes.
 - **Deleting an account:**
-  - During the 7 days the account works normally, and its donating devices leave properly. A backup device stays even once empty. A cancel stops the leaves.
+  - During the 7 days the account works normally, and its donating devices leave properly. A backup device stays even once empty. A cancel stops the leaves. If an admin started the deletion, neither it nor any device's leave can be cancelled by the account (403).
   - Then its blocks are deleted (holders are told at check-in), along with its snapshots and recovery code. Its devices are removed, and other people's pieces still on them are repaired.
   - Email, device names and addresses are cleared.
 - **Suspended account:** the operator can suspend an account. Its backups, restores (including listing and fetching its own blocks and snapshots) and account changes then answer 403 with the reason: link codes, device removal, the recovery code, account deletion, cancelling pending changes, leaving and cancelling a leave, recovery claims. Its devices keep checking in, answering storage checks and storing other people's pieces.
@@ -459,8 +485,10 @@ When a block is due for repair and **none of its owner's backup devices has been
   - a device gets a peer job only when it has no open job;
   - the repairer may `GET` only the block of an open job it holds, and is never charged for it;
   - placement never puts the rebuilt pieces on the repairer;
-  - three failed jobs in a row pause it for 24 h.
+  - three failed jobs in a row pause it for 24 h. A job fails when its lease runs out, when a rebuilt piece doesn't match its recorded hash, or when it is given back for `local` or `other`. Giving one back for `block` or `donors` isn't a failure for the first 3 in 24 h; after that it is;
+  - a device that gave a block back isn't offered it again as a peer job until the block's live pieces change.
   - The work is recorded for future credit.
+- **Quarantine:** when devices of 3 different accounts have given a block back for `block` since its live pieces last changed, peer repair stops for that block. Its owner's devices still get jobs for it. It ends when the block's live pieces change (a repair, a move, a loss or a return) or an admin lifts it. Leases that ran out don't count towards it.
 - **Handover:** there is never more than one open job per block, so an owner coming back takes over at the next job.
 
 ## Placement (DESIGN.md §4)
@@ -482,7 +510,7 @@ Placement, repair placement and moves pick from donors that:
 - at most 2 on devices in probation (their first 14 days);
 - among the donors these allow, a weighted random choice by free space × uptime × measured speed. Free space is self-reported, so it counts only from 1 GB up to 2 TB: a device claiming more gets no more pieces than a large honest drive. The speed weight comes from the owner's own transfers to that donor, against the owner's median; it is 1 without data and between 0.5 and 2 otherwise.
 
-**Dev profile:** pieces may go on the owner's own devices, and only a per-device cap, an optional per-connection cap and an optional per-account cap (other accounts only) apply. When the donors can't meet the connection cap, placement goes ahead without it, and spreading moves fix it once there is room. The live alpha runs the dev profile with at most 6 pieces of a block per device and 6 per connection, and no per-account cap yet (it has too few donating accounts for one).
+**Dev profile:** pieces may go on the owner's own devices, and only a per-device cap, an optional per-connection cap and a per-account cap (other accounts only) apply. When the donors can't meet the connection cap, placement goes ahead without it, and spreading moves fix it once there is room. The per-account cap is 6 unless set lower (`SPAREPACT_MAX_PIECES_PER_ACCOUNT`, 1 to 6): with 7 of 16 pieces, one account could destroy another's block. The coordinator refuses to start with 7 or more; `off` removes the cap, for a lab with one owner. The live alpha runs the dev profile with at most 6 pieces of a block per device, per connection and per other account.
 
 ## Piece protocol (device to device, over iroh)
 
@@ -503,6 +531,16 @@ A header or reply is at most **64 KiB** of JSON, and a piece at most **1 GiB**. 
 
 - **STORE:** the donor streams the piece to a temporary file and checks it completely before keeping it and signing a receipt: footer intact, block ID and index as announced, payload hash equal to `piece_hash`, exact length. Storing a piece it already holds intact signs for it again, and (from 0.2.50) makes its file time now.
 - **FETCH / FETCH_RANGE:** the fetcher checks what it gets against the hash recorded at commit (for a range, the footer against the coordinator's record). An unknown op is answered with an error.
+
+**Donor rules for STORE** (from 0.2.49):
+- **Stripe length:** a piece whose footer says anything but 64 KiB (65,536 bytes) is refused. Fetchers refuse such pieces too.
+- **Already held:** if the donor holds exactly this piece, it stops the stream and still replies with a receipt, so an owner must read the reply after a stopped send. If it holds a different, intact piece at the same block ID and index, it refuses. A damaged copy is replaced once the new one is complete.
+- **One upload per piece at a time:** a second one from the same device replaces the first; one from another device is refused while the first runs.
+- **Speed:** an upload is dropped when nothing arrives for 5 minutes, or when it averages under 128 bytes per second after 5 minutes of waiting for data.
+
+**Donor limits on connections** (from 0.2.49; an agent's defaults, not something the coordinator checks):
+- a request's op and header must arrive within 30 s of the stream opening;
+- at most 32 connections per device and 1,024 in all. When all are taken, the oldest connection that has not yet made a request with a valid ticket is closed to make room; if every one has, the new connection is refused.
 
 **Piece file:** `payload || footer`. The 105-byte footer holds, in order:
 
