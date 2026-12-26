@@ -1,59 +1,58 @@
 # Sparepact
 
-**Your files are encrypted on your own device, split into pieces, and stored on other people's always-on devices, and you pay for that by lending the network twice the space you use.**
+Free backup, because we share. You lend some disk space you aren't using, and your files are backed up on other members' computers. They are encrypted on your own device first, and only you have the key.
 
-A decentralised, **storage-only** backup network. No file sharing, no tokens, no ads.
+This is the source of the app and the background service. The website is [sparepact.co.za](https://sparepact.co.za).
 
-> Status: **early development, working end to end on the LAN**: a folder backed up through the coordinator to a donor over iroh and restored byte-identical, including with 6 of 16 pieces missing from every block.
+## Status
+
+Early development, version 0.2.50 plus unreleased changes. **Sparepact isn't open yet:** sign-up is by invite only, there is a [waiting list](https://sparepact.co.za), and this repository has no installers. The code is here so that anyone can check how the encryption works.
+
+Don't rely on it as your only copy of anything.
+
+## What happens to a file
+
+1. **Compressed** with zstd.
+2. **Encrypted** on your device with XChaCha20-Poly1305, in 64 KiB segments. Each block of up to 64 MiB has its own key, derived with BLAKE3 from a random 256-bit master key and the block's random ID.
+3. **Split** with Reed-Solomon coding into 16 pieces (10 data, 6 parity). Any 10 of the 16 rebuild the block.
+4. **Sent** to other members' devices over QUIC ([iroh](https://github.com/n0-computer/iroh)). Each piece carries a BLAKE3 hash, so a damaged one is noticed and ignored.
+
+The master key is made on your device. It is never sent to the server. You get a copy in your recovery kit. If you lose all your devices and the kit, nobody can open your backup.
+
+Lost pieces can be rebuilt from any 10 others without the key.
 
 ## Code
 
 | Path | What it is |
 |---|---|
-| [crates/sparepact-core/](crates/sparepact-core/) | **Block pipeline library**: zstd → XChaCha20-Poly1305 (STREAM) → Reed-Solomon 10+6 → 16 pieces with self-verifying footers, and back. Streams end to end (~20 MB peak RAM for 64 MB blocks) |
-| [crates/sparepact-backup/](crates/sparepact-backup/) | **Folder snapshots**: an encrypted Merkle tree of folder nodes (unchanged folders reused), packing many files into shared blocks, incremental runs, deduplication, 14-day retention/prune, batched verified restore. 200k files back up in ~21 MB RAM |
-| [crates/sparepact-protocol/](crates/sparepact-protocol/) | **Coordinator protocol**: request/response types, signed requests (ed25519, timestamp + nonce), donor piece receipts. The published spec; prose in [docs/PROTOCOL.md](docs/PROTOCOL.md) |
-| [crates/sparepact-agent/](crates/sparepact-agent/) | **Background service + network backup**: `sparepact-agent init/join/link-code/run/backup/restore/ls/snapshots/prune/status`. Donors hold pieces over iroh and sign receipts; backups and restores go through the coordinator and donors |
-| [crates/sparepact-cli/](crates/sparepact-cli/) | `sparepact` developer CLI: `backup`, `snapshots`, `ls`, `restore`, `prune`, plus single-file `split`, `join`, `bench` |
-| [admin/sparepact-coordinator](https://coordinator.example) | **Coordinator** (separate repo): accounts, devices, placement, piece records, snapshot pointers. v0 running on coordinator.example:8080 (alpha, dev placement) |
-| [spike/](spike/) | Throwaway prototypes that proved networking, erasure coding and storage checks |
+| [crates/sparepact-core](crates/sparepact-core/) | Compression, encryption and splitting. Start with `src/suite.rs`, `src/keys.rs` and `src/encode.rs` |
+| [crates/sparepact-backup](crates/sparepact-backup/) | Folder snapshots, deduplication, pruning and restore |
+| [crates/sparepact-protocol](crates/sparepact-protocol/) | What the agent and the coordinator say to each other; described in [docs/PROTOCOL.md](docs/PROTOCOL.md) |
+| [crates/sparepact-agent](crates/sparepact-agent/) | The background service and its local web app |
+| [crates/sparepact-desktop](crates/sparepact-desktop/) | The desktop window and tray icon (Tauri). Built separately |
+| [crates/sparepact-service](crates/sparepact-service/) | The Windows service |
+| [crates/sparepact-cli](crates/sparepact-cli/) | A developer tool that backs up to a local folder, without the network |
+
+## Build and try it
 
 ```sh
-cargo test --release --workspace           # 37 tests, including all 8008 piece-loss patterns
-cargo build --release
+cargo build --release --locked
+cargo test --release --locked --workspace
 
-# Back up a folder into a local repository (stands in for the network)
+# Back up a folder into a local repository, without the network
 ./target/release/sparepact backup ~/Documents --repo repo --key dev.key
-./target/release/sparepact snapshots --repo repo
-./target/release/sparepact ls latest --repo repo --key dev.key
-./target/release/sparepact restore latest --repo repo --key dev.key --to restored [--path some/folder]
-./target/release/sparepact prune --repo repo --key dev.key
-
-# Over the network (coordinator on the LAN)
-A=./target/release/sparepact-agent
-$A --state donor init --coordinator https://coordinator.example --email donor@example.com --donate-gb 50 --no-backup
-$A --state donor run                     # always-on donor
-$A --state me init --coordinator https://coordinator.example --email me@example.com   # prints where master.key is
-$A --state me backup ~/Documents
-$A --state me restore latest --to restored
-
-# Single file, block pipeline only
-./target/release/sparepact bench <file>    # split, delete 6 pieces per block, rebuild, verify
-./target/release/sparepact split <file> --out pieces --key dev.key
-./target/release/sparepact join pieces --out restored.bin --key dev.key
+./target/release/sparepact restore latest --repo repo --key dev.key --to restored
 ```
 
-## Documents
+## What isn't here
 
-| Doc | What it covers |
-|---|---|
-| [docs/DESIGN.md](docs/DESIGN.md) | Full network design: components, accounts, data path, placement, health, economics, abuse/legal, resilience, roadmap |
-| [docs/RESPONSIBLE-USE.md](docs/RESPONSIBLE-USE.md) | "A tool, not a weapon": our public position on misuse and legal orders |
-| [spike/iroh-transfer/](spike/iroh-transfer/) | Prototype: encrypted store/restore between devices over iroh 1.2 |
-| [spike/erasure/](spike/erasure/) | Prototype: compress, encrypt, split into 10-of-16 pieces, rebuild; tests + benchmarks |
-| [spike/storage-check/](spike/storage-check/) | Prototype: Merkle-proof storage checks against the piece hash; cost + cheat-detection numbers |
-| [docs/archive/](docs/archive/) | Original 2023 brainstorm notes (historical, superseded) |
+- **The coordinator**, the server that keeps track of accounts, devices and pieces. It is closed source. The agent's side of the protocol is in [docs/PROTOCOL.md](docs/PROTOCOL.md).
+- **The internal design notes.** This is a filtered copy of a private repository. Dates and commit titles are the original ones, but files that aren't published were removed from every commit, and so were details about my own network and some commit descriptions. Because of that, older commits may not build. Some comments and commits point to `docs/DESIGN.md`, `docs/research/`, roadmap items or a security audit's finding numbers (such as `R2-F1`), which aren't published.
+
+## Security
+
+See [SECURITY.md](SECURITY.md). For how the network can be misused and what is done about it, see [docs/RESPONSIBLE-USE.md](docs/RESPONSIBLE-USE.md).
 
 ## Licence
 
-The app and background service are **AGPL-3.0** (see [LICENSE](LICENSE)). The coordinator is closed source, with a published protocol spec and a sunset pledge (see DESIGN.md §8).
+[AGPL-3.0-only](LICENSE). The bundled fonts are under the SIL Open Font License (see `crates/sparepact-agent/assets/fonts/`).

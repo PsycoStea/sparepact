@@ -63,4 +63,4 @@ Using the network to store illegal material, attempting to get around the sharin
 
 Because a network built on trust has to start with honesty. We believe private backup is something everyone deserves, and we'd rather explain our choices openly than hope nobody asks.
 
-Questions or concerns: *(contact to be added)*
+Questions or concerns: hello@sparepact.co.za
