@@ -1,16 +1,33 @@
-# Sparepact
+<p align="center"><a href="https://sparepact.co.za"><img src=".github/assets/banner.png" alt="Sparepact. Free backup, because we share." width="100%"></a></p>
 
-Free backup, because we share. You lend some disk space you aren't using, and your files are backed up on other members' computers. They are encrypted on your own device first, and only you have the key.
+<p align="center">
+<a href="https://sparepact.co.za"><img src="https://img.shields.io/badge/waiting_list-open-ff9b3d?style=flat-square&labelColor=15171c" alt="Waiting list: open"></a>
+<img src="https://img.shields.io/badge/version-0.2.50-ff9b3d?style=flat-square&labelColor=15171c" alt="Version 0.2.50">
+<img src="https://img.shields.io/badge/runs_on-Windows_%7C_Mac_%7C_Linux-ff9b3d?style=flat-square&labelColor=15171c" alt="Runs on Windows, Mac and Linux">
+<a href="LICENSE"><img src="https://img.shields.io/badge/licence-AGPL--3.0-ff9b3d?style=flat-square&labelColor=15171c" alt="Licence: AGPL-3.0"></a>
+</p>
 
-This is the source of the app and the background service. The website is [sparepact.co.za](https://sparepact.co.za).
+<p align="center">
+<a href="https://sparepact.co.za"><b>Website</b></a> &nbsp;·&nbsp;
+<a href="https://sparepact.co.za/information"><b>How it works</b></a> &nbsp;·&nbsp;
+<a href="https://sparepact.co.za/security"><b>Security</b></a> &nbsp;·&nbsp;
+<a href="docs/PROTOCOL.md"><b>Protocol</b></a> &nbsp;·&nbsp;
+<a href="mailto:hello@sparepact.co.za"><b>Contact</b></a>
+</p>
 
-## Status
+You lend some disk space you aren't using, and your files are backed up on other members' computers. They are encrypted on your own device first, and only you have the key.
 
-Early development, version 0.2.50 plus unreleased changes. **Sparepact isn't open yet:** sign-up is by invite only, there is a [waiting list](https://sparepact.co.za), and this repository has no installers. The code is here so that anyone can check how the encryption works.
+This is the source of the app and the background service.
 
-Don't rely on it as your only copy of anything.
+> [!NOTE]
+> **Sparepact isn't open yet.** Sign-up is by invite only, there is a [waiting list](https://sparepact.co.za), and this repository has no installers. The code is here so that anyone can check how the encryption works. It is early development: version 0.2.50 plus unreleased changes. Don't rely on it as your only copy of anything.
 
 ## What happens to a file
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/pieces-dark.png">
+  <img src=".github/assets/pieces-light.png" alt="A file is encrypted on your computer, then split into 16 pieces kept by members. If 6 pieces are gone, the other 10 are enough to get the file back." width="100%">
+</picture>
 
 1. **Compressed** with zstd.
 2. **Encrypted** on your device with XChaCha20-Poly1305, in 64 KiB segments. Each block of up to 64 MiB has its own key, derived with BLAKE3 from a random 256-bit master key and the block's random ID.
