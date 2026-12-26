@@ -50,6 +50,8 @@ Lost pieces can be rebuilt from any 10 others without the key.
 | [crates/sparepact-service](crates/sparepact-service/) | The Windows service |
 | [crates/sparepact-cli](crates/sparepact-cli/) | A developer tool that backs up to a local folder, without the network |
 
+Many comments in the code point to `DESIGN.md` or to a file in `docs/research/`. Those are private design notes and aren't published, so you won't find them here.
+
 ## Build and try it
 
 ```sh
@@ -64,7 +66,7 @@ cargo test --release --locked --workspace
 ## What isn't here
 
 - **The coordinator**, the server that keeps track of accounts, devices and pieces. It is closed source. The agent's side of the protocol is in [docs/PROTOCOL.md](docs/PROTOCOL.md).
-- **The internal design notes.** This is a filtered copy of a private repository. Dates and commit titles are the original ones, but files that aren't published were removed from every commit, and so were details about my own network and some commit descriptions. Because of that, older commits may not build. Some comments and commits point to `docs/DESIGN.md`, `docs/research/`, roadmap items or a security audit's finding numbers (such as `R2-F1`), which aren't published.
+- **The internal design notes.** This is a filtered copy of a private repository. Dates and commit titles are the original ones, but files that aren't published were removed from every commit, and so were details about my own network and some commit descriptions. Because of that, older commits may not build. Some comments and commits also mention roadmap items, a release script or a security audit's finding numbers (such as `R2-F1`), which aren't published either.
 
 ## Security
 

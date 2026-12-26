@@ -1,0 +1,98 @@
+# Tests on Linux, Windows and macOS, and a check for dependencies with known
+# security problems. It runs code from pull requests, so it gets a read-only
+# token and no secrets, and must never use pull_request_target.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    # Mondays, 04:23 UTC: the dependency check only.
+    - cron: "23 4 * * 1"
+
+permissions:
+  contents: read
+
+# A new push cancels the run before it. The weekly run has a group of its own.
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Don't set RUSTFLAGS here: it would replace the flags in .cargo/config.toml.
+
+jobs:
+  test:
+    name: Tests (${{ matrix.os }})
+    if: github.event_name != 'schedule'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # Some tests check a signature over a file in the repository, so Git on
+      # Windows must not change its line endings.
+      - name: Keep line endings as they are
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install stable Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustc --version
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Pull requests read the cache but don't fill it.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # The usual temporary folder has a shortened name (RUNNER~1) in its
+      # path, and some tests compare paths.
+      - name: Use a temporary folder with a full path
+        if: runner.os == 'Windows'
+        run: |
+          echo "TMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          echo "TEMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+
+      # The whole workspace. crates/sparepact-desktop (Tauri) isn't part of it
+      # and isn't tested here yet: it needs WebKit headers on Linux.
+      # Tests marked #[ignore] stay out: they measure speed, write the test
+      # files or wait for a browser. The agent's tests need the internet
+      # (iroh's relays).
+      - name: Test
+        run: |
+          # macOS allows 256 open files by default, too few for the backup
+          # tests running side by side.
+          if [ "$RUNNER_OS" = macOS ]; then ulimit -n 4096; fi
+          cargo test --release --locked --workspace --no-fail-fast
+
+  advisories:
+    name: Known vulnerabilities
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install cargo-audit
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          cargo +stable install cargo-audit --version 0.23.0 --locked
+
+      # Fails on a known vulnerability in Cargo.lock. Notices such as
+      # "unmaintained" or "unsound" are printed but don't fail it, as long as
+      # there is no --deny here.
+      - name: Check Cargo.lock against the RustSec database
+        run: cargo audit

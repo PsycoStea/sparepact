@@ -1,6 +1,6 @@
 # Sparepact: A Tool, Not a Weapon
 
-> Draft v0.1 (2026-09-28; updated 2026-11-02 to say what the alpha does today). This is our public position on how the network can be misused and what we do about it. It will be reviewed by a lawyer before public beta.
+> Draft v0.1 (2026-09-28; updated 2026-12-26 to say what the alpha does today). This is our public position on how the network can be misused and what we do about it. It will be reviewed by a lawyer before public beta.
 
 ## What this network is
 
@@ -12,8 +12,9 @@ We made choices that make this network **bad for spreading anything**, including
 
 - **No sharing.** There are no share links, no public folders, and no way to browse what's stored. You can only download your own files.
 - **Download limits.** Each account can download up to 1.5× what it stores in any 30 days (at least 5 GB). That's enough to restore everything, with room for retries. Repairing your backups doesn't count, and your backups keep running when you reach the limit. It isn't enough to hand out an account's login as a distribution channel.
+  - *For now this limit, and the one on how much you can back up for what you share, are switched off: only our own test devices are on the network. Both go on before anyone is invited.*
 - **Device limits.** Each account has a small number of devices that back up (3 to 5, depending on its standing), and a new device has to be approved from one you already have. Removing a device and adding a new one doesn't reset anything: penalties, uptime and how long you've been donating belong to the account.
-- **Accountable accounts.** During the alpha, sign-up is by invite only. Email addresses aren't verified yet; that comes before the public beta.
+- **Accountable accounts.** During the alpha, sign-up is by invite only. You can confirm your email address with a six-digit code we send you. That is optional for now. Before we open to the public, new backups will need a confirmed address.
 
 ## We can't see your files, and that cuts both ways
 
@@ -29,8 +30,8 @@ We act on **valid legal orders**. When we receive one:
 
 | We can hand over | We can't hand over | We can do |
 |---|---|---|
-| The account's email address | The contents of any file, because they're encrypted and we never have the key | Suspend the account (the tool for this comes before the public beta) |
-| | | Delete all of the account's stored data from the network (likewise) |
+| The account's email address | The contents of any file, because they're encrypted and we never have the key | Suspend the account |
+| | | Delete all of the account's stored data from the network |
 | The account's list of devices | | |
 | How much the account stored and how many devices it had, one figure a day. It's deleted with the account, and copies in our database backups are normally gone within 35 days. | | |
 | The IP address each of the account's devices last connected from. We keep only the latest one per device, removed devices included; it's deleted with the account, and copies in our database backups are normally gone within 35 days. Our servers don't log users' addresses (Cloudflare, which carries the traffic, handles them under its own policy). | | |

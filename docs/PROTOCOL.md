@@ -1,6 +1,6 @@
 # Sparepact Coordinator Protocol (v0)
 
-> Status: **v0**, alpha, as served on 2026-12-24 (with the security-audit fixes). This is the published spec referred to in DESIGN.md §8: the coordinator's code is separate, but anything that speaks this protocol can talk to it. The [`sparepact-protocol`](../crates/sparepact-protocol) crate is normative for every request and response body: its types list the fields, and this document names only the ones that change behaviour.
+> Status: **v0**, alpha, as served on 2026-12-26 (with the security-audit fixes). This is the published spec referred to in DESIGN.md §8: the coordinator's code is separate, but anything that speaks this protocol can talk to it. The [`sparepact-protocol`](../crates/sparepact-protocol) crate is normative for every request and response body: its types list the fields, and this document names only the ones that change behaviour. `DESIGN.md` and the files in `docs/research/` that it mentions are private design notes, which aren't published.
 
 The coordinator only handles **metadata**: accounts, devices, where pieces are, and snapshot pointers. File data never passes through it. Pieces travel device-to-device over iroh (see "Piece protocol").
 
@@ -166,7 +166,7 @@ sparepact-v0-fetch-range-ticket
 | Method & path | Signed by | Body → response | Purpose |
 |---|---|---|---|
 | `GET /v0/health` | none | → `Health` | Liveness, the coordinator's key, and `recovery_until` while recovery mode is on. **503** with `status` "database unavailable" when its database doesn't answer within 3 s |
-| `POST /v0/accounts` | the new account's first device | `CreateAccountRequest` → 201 `AccountCreated` | New account, with its recovery code and invite (see "Signing up"). **Alpha:** the email is stored but not verified |
+| `POST /v0/accounts` | the new account's first device | `CreateAccountRequest` → 201 `AccountCreated` | New account, with its recovery code and invite (see "Signing up"). The email address is stored and can then be confirmed with a code (see "Email address") |
 | `POST /v0/link-codes` | an existing device | → `LinkCode` | Approve one new device: a 6-digit code, valid 10 minutes. 403 from a device that is being removed or was brought in by one (see "Account security"), and from a moved-in device |
 | `POST /v0/devices/link` | the new device | `LinkDeviceRequest` → 201 `AccountCreated` | Join the account using the code. 403 for a wrong or used code, a code whose device has since been removed, is being removed or was brought in by one being removed, or when a backup device would go over the account's backup-device limit |
 | `GET /v0/devices` | any account device | → `DeviceList` | List the account's devices |
@@ -352,7 +352,7 @@ All thresholds and timings are coordinator settings.
 
 Only while the coordinator has a mail host; otherwise the three calls answer 503 and `GET /v0/account` has no `email`.
 
-- **`email`** in `GET /v0/account`: `hint` ("m...@example.com", never the whole address), `confirmed`, and `required` (new blocks are refused with 403 "confirm your email address first…" until it is confirmed; restores and repairs never are).
+- **`email`** in `GET /v0/account`: `hint` ("m...@example.com", never the whole address), `confirmed`, and `required` (new blocks are refused with 403 "confirm your email address first…" until it is confirmed; restores and repairs never are). `required` is a coordinator setting, off for now.
 - **`POST /v0/email/code`** emails a new six-digit code and answers `hint` and `expires_at`. It works for 30 minutes and 5 tries, and any older code stops working. At most one a minute and 5 a day per account, whatever address they go to (429). 409 once the address is confirmed.
 - **`POST /v0/email/confirm`** (`code`): 204; 403 for a wrong, expired or used-up code. Every try counts.
 - **`POST /v0/email`** (`email`) corrects an address that isn't confirmed yet, from a backup device if the account has one. A confirmed address is changed only by the operator (403): warnings about the account go there, so a stolen device mustn't redirect them.
@@ -582,4 +582,4 @@ Agents check once a day, and sooner while they are older than `min_agent_version
 
 ## Not in v0 (planned)
 
-Email verification, and a tool to delete an account's data on a legal order. (Suspending an account exists: see "Account security".)
+Requiring a confirmed email address for new backups, before sign-up opens to the public. The coordinator can already do it, but the setting is off for now (see `required` under "Email address").
