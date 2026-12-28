@@ -119,7 +119,10 @@ fn main() -> Result<()> {
             let key = load_or_create_key(&key)?;
             let repo = Repo::open(repo)?;
             let t = Instant::now();
-            let (r, h, s) = backup(&repo, &key, &folder, &BackupOptions::default(), now())?;
+            // Prune keeps everything of a folder whose snapshots don't say
+            // which computer made them.
+            let opts = BackupOptions { device: Some("cli".into()), ..Default::default() };
+            let (r, h, s) = backup(&repo, &key, &folder, &opts, now())?;
             let secs = t.elapsed().as_secs_f64();
             for w in &s.warnings {
                 println!("warning: {w}");

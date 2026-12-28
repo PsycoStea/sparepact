@@ -176,6 +176,9 @@ pub struct AccountStatus {
     /// ones that can't send email: there is nothing to ask the user then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub email: Option<EmailStatus>,
+    /// As in [`CheckinResponse::shortfalls`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shortfalls: Vec<Shortfall>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -387,6 +390,24 @@ pub struct CheckinRequest {
     /// The device's connection to the internet (older agents: none).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub net: Option<NetInfo>,
+    /// The space set on this device's drives, whether or not they are
+    /// plugged in (docs/research/storage-rules.md, "Sharing less than the
+    /// backup needs"). Agents before [`SHORTFALL_FROM`] send none: any drop
+    /// in what they offer then counts as a fault. The first report only sets
+    /// the baseline, so never send one that isn't measured. Odd numbers are
+    /// cut down to size, never a reason to refuse the check-in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share: Option<ShareReport>,
+    /// This device has the master key and can carry out a [`TrimOrder`].
+    #[serde(default)]
+    pub trim_ready: bool,
+    /// Why this device can't delete anything for an open [`Shortfall`] yet,
+    /// one entry per case. Every `trim_ready` device reports it, not only the
+    /// one asked for a plan: each device keeps its own notice period. The
+    /// coordinator reads at most [`MAX_TRIM_WAITS`] and skips entries it
+    /// can't use.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trim_waits: Vec<TrimWait>,
 }
 
 /// `POST /v0/wait` (docs/research/instant-push.md): the coordinator holds the
@@ -458,6 +479,16 @@ pub struct CheckinResponse {
     /// coordinators send none).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<DeviceRoles>,
+    /// Open cases of this account sharing less than its backup needs. Empty
+    /// from older coordinators and while the rule is off. While it is only
+    /// tried out, each says so ([`Shortfall::practice`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shortfalls: Vec<Shortfall>,
+    /// Snapshots this device has to delete, approved by a person: its own
+    /// part of the plan only. Listed until the device reports it done or the
+    /// order is void.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trim: Option<TrimOrder>,
 }
 
 /// An admin's speed cap on one device.
@@ -1247,6 +1278,516 @@ pub struct RemovedBody {
     pub removal: RemovalInstruction,
 }
 
+/// The first agent version that reports its [`ShareReport`] and can plan and
+/// carry out a [`TrimOrder`].
+pub const SHORTFALL_FROM: &str = "0.2.51";
+
+/// Most snapshot IDs in one [`TrimPlan`] (old versions and folders together)
+/// or one [`TrimOrder`].
+pub const MAX_TRIM_SNAPSHOTS: usize = 10_000;
+/// Most folders in one [`TrimPlan`]. Keeps the largest plan under the 1 MiB
+/// the coordinator reads of a request.
+pub const MAX_TRIM_FOLDERS: usize = 2_000;
+/// Most folder tags in one [`KeepLast`].
+pub const MAX_KEEP_TAGS: usize = 200;
+/// Most [`TrimWait`]s the coordinator reads per check-in.
+pub const MAX_TRIM_WAITS: usize = 20;
+
+/// How far over [`Shortfall::keep_bytes`] still counts as fitting: 80 MiB or
+/// 1%, whichever is more. One rule for both sides: if the agent stopped
+/// deleting where the coordinator still sees too much, the case would never
+/// close.
+pub fn trim_slack(keep_bytes: u64) -> u64 {
+    (80 << 20).max(keep_bytes / 100)
+}
+
+/// The space a device has set aside for the network, in
+/// [`CheckinRequest::share`]. `offered_bytes` alone can't tell an unplugged
+/// drive from a smaller share.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ShareReport {
+    /// Space set on all drives together.
+    pub set_bytes: u64,
+    /// Of that, on drives that are offline now.
+    pub away_bytes: u64,
+    /// Running total, only ever growing: space given up by removing or
+    /// lowering a drive while it was offline.
+    pub lost_bytes: u64,
+    /// Every drive of its own, so that one that is lost and another that is
+    /// added don't cancel each other out. Read it with
+    /// [`listed`](Self::listed). Empty from agents up to 0.2.50, and when
+    /// there are more than [`MAX_SHARE_DRIVES`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub drives: Vec<ShareDrive>,
+}
+
+/// The most drives a [`ShareReport`] lists. With more, it lists none.
+pub const MAX_SHARE_DRIVES: usize = 64;
+
+/// One drive (storage location) of a device.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ShareDrive {
+    /// 16 hex characters that stay the same for as long as the device shares
+    /// this drive, also at another path. Made from a random ID, never from a
+    /// path or a name.
+    pub id: String,
+    /// Space set on it.
+    pub set_bytes: u64,
+    /// It is offline now.
+    pub away: bool,
+}
+
+/// Why a [`ShareReport`]'s list of drives can't be used.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ShareError {
+    #[error("no drives listed")]
+    NoList,
+    #[error("{0} drives listed, at most {MAX_SHARE_DRIVES} are allowed")]
+    TooMany(usize),
+    #[error("a drive's ID isn't 16 hex characters")]
+    BadId,
+    #[error("a drive is listed twice")]
+    Twice,
+    #[error("the drives don't add up to the totals")]
+    Totals,
+}
+
+impl ShareReport {
+    /// Whether the list of drives can be used: not empty, not too long, good
+    /// IDs, none twice, and the totals are its sums. The agent checks what it
+    /// sends, the coordinator what it gets.
+    pub fn check_drives(&self) -> Result<(), ShareError> {
+        match self.drives.len() {
+            0 => return Err(ShareError::NoList),
+            n if n > MAX_SHARE_DRIVES => return Err(ShareError::TooMany(n)),
+            _ => {}
+        }
+        if !self.drives.iter().all(|d| is_hex_id(&d.id, 8)) {
+            return Err(ShareError::BadId);
+        }
+        let mut ids = std::collections::HashSet::new();
+        if !self.drives.iter().all(|d| ids.insert(&d.id)) {
+            return Err(ShareError::Twice);
+        }
+        let sum = |away_only: bool| {
+            self.drives.iter().filter(|d| d.away || !away_only).try_fold(0u64, |n, d| n.checked_add(d.set_bytes))
+        };
+        if sum(false) != Some(self.set_bytes) || sum(true) != Some(self.away_bytes) {
+            return Err(ShareError::Totals);
+        }
+        Ok(())
+    }
+
+    /// The drives, if the list can be used. `None`: as from an agent that
+    /// sends no list.
+    pub fn listed(&self) -> Option<&[ShareDrive]> {
+        self.check_drives().ok().map(|()| self.drives.as_slice())
+    }
+}
+
+/// [`Shortfall::cause`] and [`Shortfall::state`] values. Strings, not enums,
+/// so agents shrug off ones added later.
+pub mod shortfall {
+    /// Cause: someone on the account chose to share less.
+    pub const CHOICE: &str = "choice";
+    /// Cause: a drive or computer is missing or broken.
+    pub const FAULT: &str = "fault";
+
+    /// State: the time to share more again is still running.
+    pub const OPEN: &str = "open";
+    /// The time is up: waiting for a plan, or for a person to approve it.
+    pub const DUE: &str = "due";
+    /// The time is up and no computer that backs up is connected.
+    pub const NO_KEY: &str = "no_key";
+    /// A plan was approved; devices get their part as a
+    /// [`TrimOrder`](crate::TrimOrder).
+    pub const APPROVED: &str = "approved";
+    /// An order was started; the space comes back over the next days.
+    pub const SETTLING: &str = "settling";
+    /// Nothing happens until the user or Sparepact sorts something out
+    /// ([`Shortfall::waiting_for`](crate::Shortfall::waiting_for)).
+    pub const HOLD: &str = "hold";
+}
+
+/// [`SharePreview::mode`] values.
+pub mod shortfall_mode {
+    pub const OFF: &str = "off";
+    /// The rule is only tried out: no emails, orders or deletions.
+    pub const PRACTICE: &str = "practice";
+    pub const ON: &str = "on";
+}
+
+/// Why a deletion waits or was refused: [`Shortfall::waiting_for`],
+/// [`TrimWait::why`] and [`TrimDone::refused`]. Codes, so each side words
+/// them itself; one it doesn't know gets a general text. Only lowercase
+/// letters, digits and `_`, at most 40 ([`is_trim_code`]).
+pub mod trim_why {
+    /// A device hasn't known about the case for long enough, by its own
+    /// clock.
+    pub const NOTICE: &str = "notice";
+    /// A computer that backs up has to work out a (new) plan. Also right
+    /// after [`KeepLast`](crate::KeepLast) voided the one before.
+    pub const PLAN: &str = "plan";
+    /// A person at Sparepact has to approve the plan.
+    pub const APPROVAL: &str = "approval";
+    /// The account's email address isn't confirmed.
+    pub const EMAIL: &str = "email";
+    /// A warning email came back or couldn't be delivered.
+    pub const UNDELIVERED: &str = "undelivered";
+    /// Computers that back up are connected, but none can carry out an order
+    /// (an older agent, or no key).
+    pub const NOT_READY: &str = "not_ready";
+    /// Part of the plan belongs to a device that is away.
+    pub const DEVICE_AWAY: &str = "device_away";
+    /// A device refused its order.
+    pub const REFUSED: &str = "refused";
+    /// The order was carried out and the backup still doesn't fit.
+    pub const STILL_OVER: &str = "still_over";
+
+    /// Recovery mode is on, or ended only recently.
+    pub const RECOVERY: &str = "recovery";
+    /// The coordinator doesn't know this device's newest backup: its
+    /// database looks restored from an old copy.
+    pub const RESTORED: &str = "restored";
+    /// Credit isn't enforced ([`Standing::credit_enforced`](crate::Standing::credit_enforced)).
+    pub const NOT_ENFORCED: &str = "not_enforced";
+    /// The case says this device chose to share less, and it knows of no
+    /// such change.
+    pub const NOT_LOWERED: &str = "not_lowered";
+    /// Another order was carried out here in the last day.
+    pub const RECENT_ORDER: &str = "recent_order";
+    /// A backup, restore or app job is running.
+    pub const BUSY: &str = "busy";
+    /// A snapshot can't be read, so nothing can be worked out.
+    pub const UNREADABLE: &str = "unreadable";
+    /// The plan would be longer than the limits allow.
+    pub const TOO_LONG: &str = "too_long";
+
+    /// The order isn't for this device, isn't signed by its coordinator, or
+    /// isn't well formed.
+    pub const BAD_ORDER: &str = "bad_order";
+    /// The order ran out before it was started.
+    pub const EXPIRED: &str = "expired";
+    /// This device already finished the order.
+    pub const FINISHED: &str = "finished";
+    /// It lists a snapshot this device didn't plan or may not delete.
+    pub const NOT_PLANNED: &str = "not_planned";
+    /// A folder that would go has a newer backup than the plan knew.
+    pub const NEWER_BACKUP: &str = "newer_backup";
+    /// It would delete more than is needed.
+    pub const TOO_MUCH: &str = "too_much";
+}
+
+/// An account shares less space than its backup needs, and what doesn't fit
+/// will be deleted unless that changes. In every check-in response and
+/// `GET /v0/account`. An agent notes when it first saw a case: its own
+/// notice period counts from there.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Shortfall {
+    /// 8 random bytes, hex.
+    pub id: String,
+    /// [`shortfall::CHOICE`] or [`shortfall::FAULT`]. A choice can become a
+    /// fault (a stolen computer), with a longer time.
+    pub cause: String,
+    /// See [`shortfall`].
+    pub state: String,
+    pub since: i64,
+    /// Nothing is deleted before this, and often later: a person approves
+    /// each deletion.
+    pub not_before: i64,
+    pub used_bytes: u64,
+    /// What the account keeps in any case. 0: the whole backup would go.
+    pub keep_bytes: u64,
+    /// The rule is only being tried out: nothing will be deleted. The agent
+    /// plans and reports as it would, so Sparepact sees what would happen,
+    /// but tells the user nothing. Switching the rule on starts new cases.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub practice: bool,
+    /// The device that shares less or is missing, if it is one device (it
+    /// may be removed by now). A device named here for a choice it knows
+    /// nothing about refuses to delete anything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caused_by: Option<String>,
+    /// The device receiving this may say "It wasn't me"
+    /// (`POST /v0/shortfalls/{id}/dispute`, answered with the [`Shortfall`]
+    /// as it is then).
+    #[serde(default)]
+    pub can_dispute: bool,
+    /// The device receiving this should send a [`TrimPlan`] now, if it has
+    /// nothing to report in [`CheckinRequest::trim_waits`].
+    #[serde(default)]
+    pub plan_wanted: bool,
+    /// Folder tags ([`SnapshotRecord::source_tag`]) the member wants kept
+    /// longest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keep_last: Vec<String>,
+    /// When `keep_last` was last set. That voided any plan, approval or order
+    /// not started yet, and a plan must name this value
+    /// ([`TrimPlan::kept_at`]). It grows with every choice, even two in one
+    /// second.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_at: Option<i64>,
+    /// What the case waits for, see [`trim_why`]. None: only for its time,
+    /// or for a started deletion to take effect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_for: Option<String>,
+    /// When that wait ends, if it is known ([`trim_why::NOTICE`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_until: Option<i64>,
+}
+
+/// Why a device can't plan or delete yet, in [`CheckinRequest::trim_waits`].
+/// It lets Sparepact see "the computer hasn't known long enough" instead of
+/// a plan that never comes.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TrimWait {
+    pub shortfall_id: String,
+    /// See [`trim_why`].
+    pub why: String,
+    /// When it ends, if the device knows ([`trim_why::NOTICE`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<i64>,
+}
+
+/// One folder that goes entirely, in a [`TrimPlan`].
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PlannedFolder {
+    /// The device that has to delete it. None: the one sending the plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+    /// Every snapshot of the folder that isn't in [`TrimPlan::versions`],
+    /// oldest first: the last one is its newest.
+    pub snapshots: Vec<String>,
+}
+
+/// `POST /v0/shortfalls/{id}/plan`: exactly what would be deleted to make
+/// the backup fit. 204, or 409 if no plan is wanted now or `kept_at` isn't
+/// the case's. Nothing is deleted until a person approves this plan.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TrimPlan {
+    pub used_bytes: u64,
+    /// What stays, worked out from the blocks the other snapshots need.
+    pub after_bytes: u64,
+    /// Old versions, deleted first. The device sending the plan deletes all
+    /// of them, those of other devices' folders too, as its daily cleanup
+    /// does.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub versions: Vec<String>,
+    /// Whole folders, in the order they go.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folders: Vec<PlannedFolder>,
+    /// How many folders the backup has in all.
+    pub folders_total: u32,
+    /// [`Shortfall::kept_at`] as it was when the device started planning.
+    /// Planning takes a while: without it, a plan made before the member
+    /// chose what to keep could arrive after the choice and pass for a new
+    /// one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_at: Option<i64>,
+}
+
+/// The coordinator's order to delete snapshots, after a person approved the
+/// plan. Checked with [`auth::verify_trim`]; the signature covers every other
+/// field. The agent then still makes its own checks, and asks with
+/// [`TrimStart`] just before it deletes anything.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TrimOrder {
+    /// 16 random bytes, hex.
+    pub id: String,
+    pub shortfall_id: String,
+    pub account_id: String,
+    /// The device that has to carry it out.
+    pub device_id: String,
+    /// [`shortfall::CHOICE`] or [`shortfall::FAULT`].
+    pub cause: String,
+    pub keep_bytes: u64,
+    /// Exactly these, nothing else.
+    pub snapshots: Vec<String>,
+    /// For each folder that goes entirely, its newest snapshot in the plan
+    /// (also in `snapshots`). The other snapshots are old versions of folders
+    /// that stay. A device that didn't make the plan learns from this which
+    /// folders to stop backing up, and that a newer backup of one voids the
+    /// order.
+    pub whole_folders: Vec<String>,
+    pub issued_at: i64,
+    /// Not started by then: void. A device that has started may finish later.
+    pub expires_at: i64,
+    pub signature: String,
+}
+
+/// `POST /v0/shortfalls/{id}/start`: may this order be carried out now? 200
+/// with the [`TrimOrder`] once the coordinator has checked everything again,
+/// 409 when it is void. Asked again within a day after a start (the agent was
+/// interrupted), it answers with the same order.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TrimStart {
+    pub order_id: String,
+}
+
+/// `POST /v0/shortfalls/{id}/done`: the order was carried out or refused. 204.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TrimDone {
+    pub order_id: String,
+    /// Snapshots deleted.
+    pub deleted: u32,
+    /// Why the device refused, see [`trim_why`]; none: carried out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
+}
+
+/// `POST /v0/shortfalls/{id}/keep`: the folders to keep longest (none: no
+/// preference any more). 204. It voids any plan, approval or order that
+/// hasn't been started, and asks for a new plan.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct KeepLast {
+    pub tags: Vec<String>,
+}
+
+/// `POST /v0/share-preview`: would the backup still fit if this device
+/// shared this much? Asked before the user confirms a change.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SharePreviewRequest {
+    pub device_id: String,
+    /// The space set on all its drives after the change. None: the device
+    /// goes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_bytes: Option<u64>,
+    /// Of the space given up, how much is on drives that are offline now
+    /// (what [`ShareReport::lost_bytes`] would grow by): that part counts as
+    /// a fault, so it gets the longer time.
+    #[serde(default)]
+    pub lost_bytes: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SharePreview {
+    pub used_bytes: u64,
+    /// The most the account can keep now, and after the change.
+    pub keep_now_bytes: u64,
+    pub keep_after_bytes: u64,
+    /// See [`shortfall_mode`].
+    pub mode: String,
+    /// How the change would count: [`shortfall::CHOICE`] or
+    /// [`shortfall::FAULT`].
+    pub cause: String,
+    /// Days to share more again before anything is deleted.
+    pub days: u32,
+}
+
+/// What is wrong with one of the bodies above (their `check`).
+#[derive(Clone, Debug, thiserror::Error, PartialEq, Eq)]
+pub enum TrimError {
+    #[error("more than {0} {1}")]
+    TooMany(usize, &'static str),
+    #[error("{0} is not valid")]
+    Invalid(&'static str),
+    #[error("{0} is listed twice")]
+    Twice(String),
+    #[error("nothing to delete")]
+    Empty,
+}
+
+/// The one check of a list of snapshot IDs or folder tags, for both sides:
+/// at most `max`, each 1 to 64 hex digits (what the coordinator accepts in a
+/// [`SnapshotRecord`]), and none twice. `what` names them in the error.
+pub fn check_trim_ids<'a>(
+    ids: impl IntoIterator<Item = &'a String>,
+    max: usize,
+    what: &'static str,
+) -> Result<(), TrimError> {
+    let mut seen = std::collections::HashSet::new();
+    for id in ids {
+        if seen.len() == max {
+            return Err(TrimError::TooMany(max, what));
+        }
+        if id.is_empty() || id.len() > 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(TrimError::Invalid(what));
+        }
+        if !seen.insert(id) {
+            return Err(TrimError::Twice(id.clone()));
+        }
+    }
+    Ok(())
+}
+
+/// Whether `s` is shaped like a [`trim_why`] code (known or not).
+pub fn is_trim_code(s: &str) -> bool {
+    (1..=40).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+fn valid(ok: bool, what: &'static str) -> Result<(), TrimError> {
+    if ok { Ok(()) } else { Err(TrimError::Invalid(what)) }
+}
+
+impl TrimPlan {
+    /// Well formed and within the limits. Whether the snapshots are the
+    /// account's is for the coordinator to check.
+    pub fn check(&self) -> Result<(), TrimError> {
+        if self.folders.len() > MAX_TRIM_FOLDERS {
+            return Err(TrimError::TooMany(MAX_TRIM_FOLDERS, "folders"));
+        }
+        valid(self.folders.len() <= self.folders_total as usize, "folders_total")?;
+        for f in &self.folders {
+            valid(!f.snapshots.is_empty(), "a folder without snapshots")?;
+            valid(f.device_id.as_deref().is_none_or(|d| is_hex_id(d, 32)), "device_id")?;
+        }
+        let ids = self.versions.iter().chain(self.folders.iter().flat_map(|f| &f.snapshots));
+        check_trim_ids(ids, MAX_TRIM_SNAPSHOTS, "snapshot IDs")?;
+        if self.versions.is_empty() && self.folders.is_empty() { Err(TrimError::Empty) } else { Ok(()) }
+    }
+}
+
+impl TrimOrder {
+    /// Well formed and within the limits. Part of [`auth::verify_trim`].
+    pub fn check(&self) -> Result<(), TrimError> {
+        valid(is_hex_id(&self.id, 16), "id")?;
+        valid(is_hex_id(&self.shortfall_id, 8), "shortfall_id")?;
+        valid(is_hex_id(&self.account_id, 16), "account_id")?;
+        valid(is_hex_id(&self.device_id, 32), "device_id")?;
+        valid(matches!(self.cause.as_str(), shortfall::CHOICE | shortfall::FAULT), "cause")?;
+        if self.snapshots.is_empty() {
+            return Err(TrimError::Empty);
+        }
+        check_trim_ids(&self.snapshots, MAX_TRIM_SNAPSHOTS, "snapshot IDs")?;
+        check_trim_ids(&self.whole_folders, MAX_TRIM_FOLDERS, "folders")?;
+        let listed: std::collections::HashSet<_> = self.snapshots.iter().collect();
+        valid(self.whole_folders.iter().all(|s| listed.contains(s)), "whole_folders")
+    }
+}
+
+impl TrimWait {
+    /// For skipping an entry, not for refusing the check-in it came with.
+    pub fn check(&self) -> Result<(), TrimError> {
+        valid(is_hex_id(&self.shortfall_id, 8), "shortfall_id")?;
+        valid(is_trim_code(&self.why), "why")
+    }
+}
+
+impl TrimStart {
+    pub fn check(&self) -> Result<(), TrimError> {
+        valid(is_hex_id(&self.order_id, 16), "order_id")
+    }
+}
+
+impl SharePreviewRequest {
+    pub fn check(&self) -> Result<(), TrimError> {
+        valid(is_hex_id(&self.device_id, 32), "device_id")
+    }
+}
+
+impl TrimDone {
+    pub fn check(&self) -> Result<(), TrimError> {
+        valid(is_hex_id(&self.order_id, 16), "order_id")?;
+        valid(self.refused.as_deref().is_none_or(is_trim_code), "refused")
+    }
+}
+
+impl KeepLast {
+    pub fn check(&self) -> Result<(), TrimError> {
+        check_trim_ids(&self.tags, MAX_KEEP_TAGS, "folder tags")
+    }
+}
+
 /// True for lowercase hex of exactly `bytes` bytes.
 pub fn is_hex_id(s: &str, bytes: usize) -> bool {
     s.len() == bytes * 2 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
@@ -1454,5 +1995,367 @@ mod tests {
         assert!(st.get("up_kbps").is_some());
         let none = serde_json::to_string(&r).unwrap();
         assert!(!none.contains("speed_cap") && !none.contains("\"device\""), "{none}");
+    }
+
+    fn shortfall_case() -> Shortfall {
+        Shortfall {
+            id: "5a".repeat(8),
+            cause: shortfall::CHOICE.into(),
+            state: shortfall::DUE.into(),
+            since: 1,
+            not_before: 2,
+            used_bytes: 500,
+            keep_bytes: 300,
+            practice: true,
+            caused_by: Some("d0".repeat(32)),
+            can_dispute: true,
+            plan_wanted: true,
+            keep_last: vec!["aa".repeat(16)],
+            kept_at: Some(7),
+            waiting_for: Some(trim_why::NOTICE.into()),
+            waiting_until: Some(9),
+        }
+    }
+
+    fn trim_order() -> TrimOrder {
+        TrimOrder {
+            id: "0d".repeat(16),
+            shortfall_id: "5a".repeat(8),
+            account_id: "ac".repeat(16),
+            device_id: "d0".repeat(32),
+            cause: shortfall::FAULT.into(),
+            keep_bytes: 300,
+            snapshots: vec!["01".into(), "02".into()],
+            whole_folders: vec!["02".into()],
+            issued_at: 10,
+            expires_at: 20,
+            signature: "5e".repeat(64),
+        }
+    }
+
+    fn trim_plan() -> TrimPlan {
+        TrimPlan {
+            used_bytes: 500,
+            after_bytes: 290,
+            versions: vec!["01".into(), "02".into()],
+            folders: vec![
+                PlannedFolder { device_id: None, snapshots: vec!["03".into()] },
+                PlannedFolder { device_id: Some("d0".repeat(32)), snapshots: vec!["04".into(), "05".into()] },
+            ],
+            folders_total: 8,
+            kept_at: Some(7),
+        }
+    }
+
+    fn share_report() -> ShareReport {
+        let drive = |id: &str, set_bytes, away| ShareDrive { id: id.repeat(8), set_bytes, away };
+        ShareReport { set_bytes: 10, away_bytes: 7, lost_bytes: 1, drives: vec![drive("0a", 3, false), drive("0b", 5, true), drive("0c", 2, true)] }
+    }
+
+    /// The list of drives came later than the totals: a report without one
+    /// reads as before, and one with it reads into the older type. A list
+    /// that isn't sound counts as none, and the totals stay.
+    #[test]
+    fn a_list_of_drives_is_optional_and_checked() {
+        #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+        struct Before {
+            set_bytes: u64,
+            away_bytes: u64,
+            lost_bytes: u64,
+        }
+        let old = r#"{"set_bytes":10,"away_bytes":7,"lost_bytes":1}"#;
+        let now: ShareReport = serde_json::from_str(old).unwrap();
+        assert_eq!((now.check_drives(), now.listed()), (Err(ShareError::NoList), None));
+        assert_eq!(serde_json::to_string(&now).unwrap(), old);
+        let full = share_report();
+        let json = serde_json::to_string(&full).unwrap();
+        assert!(json.contains(r#""drives":[{"id":"0a0a0a0a0a0a0a0a","set_bytes":3,"away":false}"#), "{json}");
+        assert_eq!(serde_json::from_str::<Before>(&json).unwrap(), serde_json::from_str::<Before>(old).unwrap());
+        assert_eq!(full.listed().unwrap().len(), 3);
+
+        let with = |f: fn(&mut ShareReport)| {
+            let mut r = share_report();
+            f(&mut r);
+            assert_eq!(r.listed().is_some(), r.check_drives().is_ok());
+            r.check_drives()
+        };
+        assert_eq!(with(|r| r.set_bytes += 1), Err(ShareError::Totals));
+        assert_eq!(with(|r| r.away_bytes -= 1), Err(ShareError::Totals));
+        assert_eq!(with(|r| r.drives[0].away = true), Err(ShareError::Totals));
+        assert_eq!(with(|r| r.drives[1].set_bytes = u64::MAX), Err(ShareError::Totals), "more than fits");
+        assert_eq!(with(|r| r.drives[1].id = "0a".repeat(8)), Err(ShareError::Twice));
+        for id in ["", "0A0A0A0A0A0A0A0A", "0a0a", "/mnt/usb12345678", "0a0a0a0a0a0a0a0a0a"] {
+            let mut r = share_report();
+            r.drives[2].id = id.into();
+            assert_eq!(r.check_drives(), Err(ShareError::BadId), "{id}");
+        }
+        let many = |n: usize| {
+            let drives = (0..n).map(|i| ShareDrive { id: format!("{i:016x}"), set_bytes: 2, away: i == 0 }).collect();
+            ShareReport { set_bytes: 2 * n as u64, away_bytes: 2, lost_bytes: 0, drives }.check_drives()
+        };
+        assert_eq!((many(MAX_SHARE_DRIVES), many(MAX_SHARE_DRIVES + 1)), (Ok(()), Err(ShareError::TooMany(65))));
+    }
+
+    #[test]
+    fn shortfall_types_round_trip() {
+        fn same<T: Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug>(v: T) {
+            let back: T = serde_json::from_str(&serde_json::to_string(&v).unwrap()).unwrap();
+            assert_eq!(back, v);
+        }
+        same(shortfall_case());
+        same(Shortfall::default());
+        same(trim_order());
+        same(trim_plan());
+        same(ShareReport { set_bytes: 3, away_bytes: 2, lost_bytes: 1, drives: vec![] });
+        same(share_report());
+        same(TrimWait { shortfall_id: "5a".repeat(8), why: trim_why::NOTICE.into(), until: Some(5) });
+        same(TrimStart { order_id: "0d".repeat(16) });
+        same(TrimDone { order_id: "0d".repeat(16), deleted: 3, refused: None });
+        same(TrimDone { order_id: "0d".repeat(16), deleted: 0, refused: Some(trim_why::TOO_MUCH.into()) });
+        same(KeepLast { tags: vec!["aa".repeat(16)] });
+        same(SharePreviewRequest { device_id: "d0".repeat(32), set_bytes: Some(0), lost_bytes: 4 });
+        same(SharePreviewRequest { device_id: "d0".repeat(32), set_bytes: None, lost_bytes: 0 });
+        same(SharePreview {
+            used_bytes: 1,
+            keep_now_bytes: 2,
+            keep_after_bytes: 3,
+            mode: shortfall_mode::ON.into(),
+            cause: shortfall::CHOICE.into(),
+            days: 3,
+        });
+    }
+
+    /// The three bodies that gained fields, as 0.2.49 and 0.2.50 have them
+    /// (the same in both; the types inside didn't change).
+    mod before_shortfall {
+        use super::super::*;
+
+        #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+        pub struct CheckinRequest {
+            pub offered_bytes: u64,
+            pub free_bytes: u64,
+            pub dial: DialInfo,
+            pub deleted: Vec<PieceAddr>,
+            pub client_version: String,
+            #[serde(default)]
+            pub peer_repair: bool,
+            #[serde(default)]
+            pub limits: Option<LimitsNow>,
+            #[serde(default, skip_serializing_if = "Vec::is_empty")]
+            pub transfers: Vec<TransferReport>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub net: Option<NetInfo>,
+        }
+
+        #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+        pub struct CheckinResponse {
+            pub server_time: i64,
+            pub observed_ip: String,
+            pub delete_pieces: Vec<PieceAddr>,
+            pub next_checkin_secs: u32,
+            #[serde(default)]
+            pub challenges: Vec<Challenge>,
+            #[serde(default)]
+            pub repairs: Vec<RepairJob>,
+            #[serde(default)]
+            pub reconcile: bool,
+            #[serde(default)]
+            pub moves: Vec<MoveJob>,
+            #[serde(default)]
+            pub pending: Vec<PendingChange>,
+            #[serde(default)]
+            pub standing: Option<Standing>,
+            #[serde(default)]
+            pub min_agent_version: Option<String>,
+            #[serde(default)]
+            pub relays: Vec<String>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub relay_token: Option<String>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub speed_cap: Option<SpeedCap>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub device: Option<DeviceRoles>,
+        }
+
+        #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+        pub struct AccountStatus {
+            pub account_id: String,
+            pub has_recovery_code: bool,
+            pub pending: Vec<PendingChange>,
+            #[serde(default)]
+            pub standing: Option<Standing>,
+        }
+    }
+
+    /// What 0.2.49 and 0.2.50 send reads as "no report, can't carry out
+    /// orders", and what this version sends reads into their types with
+    /// nothing else changed. The same for the coordinator's replies.
+    #[test]
+    fn shortfall_fields_are_optional_both_ways() {
+        // As sent by 0.2.49 and 0.2.50.
+        let old = r#"{"offered_bytes":1000,"free_bytes":400,"dial":{"relay_url":null,"direct_addrs":["10.0.0.1:4433"]},
+            "deleted":[{"block_id":"ab","index":3}],"client_version":"0.2.50","peer_repair":true,
+            "limits":{"up_kbps":null,"down_kbps":800},"net":{"udp":true,"mapping_varies":false,"global_v4":null,
+            "portmapped":null,"public_ip":false,"captive_portal":null}}"#;
+        let was: before_shortfall::CheckinRequest = serde_json::from_str(old).unwrap();
+        let now: CheckinRequest = serde_json::from_str(old).unwrap();
+        assert_eq!((&now.share, now.trim_ready, now.trim_waits.len()), (&None, false, 0));
+        let json = serde_json::to_string(&now).unwrap();
+        assert!(!json.contains("\"share\"") && !json.contains("trim_waits"), "{json}");
+        let full = CheckinRequest {
+            share: Some(share_report()),
+            trim_ready: true,
+            trim_waits: vec![TrimWait { shortfall_id: "5a".repeat(8), why: trim_why::NOTICE.into(), until: None }],
+            ..now
+        };
+        let json = serde_json::to_string(&full).unwrap();
+        assert_eq!(serde_json::from_str::<before_shortfall::CheckinRequest>(&json).unwrap(), was);
+        assert_eq!(serde_json::from_str::<CheckinRequest>(&json).unwrap(), full);
+
+        let old = r#"{"server_time":1,"observed_ip":"10.0.0.1","delete_pieces":[],"next_checkin_secs":300,"challenges":[],
+            "repairs":[],"reconcile":true,"moves":[],"pending":[],"standing":null,"min_agent_version":"0.2.31","relays":["r"]}"#;
+        let was: before_shortfall::CheckinResponse = serde_json::from_str(old).unwrap();
+        let now: CheckinResponse = serde_json::from_str(old).unwrap();
+        assert!(now.shortfalls.is_empty() && now.trim.is_none());
+        let json = serde_json::to_string(&now).unwrap();
+        assert!(!json.contains("shortfalls") && !json.contains("trim"), "{json}");
+        let full = CheckinResponse { shortfalls: vec![shortfall_case()], trim: Some(trim_order()), ..now };
+        let json = serde_json::to_string(&full).unwrap();
+        assert_eq!(serde_json::from_str::<before_shortfall::CheckinResponse>(&json).unwrap(), was);
+        assert_eq!(serde_json::from_str::<CheckinResponse>(&json).unwrap(), full);
+
+        let old = r#"{"account_id":"ac","has_recovery_code":true,"pending":[],"standing":null,
+            "email":{"hint":"m...@example.com","confirmed":true,"required":false}}"#;
+        let was: before_shortfall::AccountStatus = serde_json::from_str(old).unwrap();
+        let now: AccountStatus = serde_json::from_str(old).unwrap();
+        assert!(now.shortfalls.is_empty() && !serde_json::to_string(&now).unwrap().contains("shortfalls"));
+        let full = AccountStatus { shortfalls: vec![shortfall_case()], ..now };
+        let json = serde_json::to_string(&full).unwrap();
+        assert_eq!(serde_json::from_str::<before_shortfall::AccountStatus>(&json).unwrap(), was);
+        assert_eq!(serde_json::from_str::<AccountStatus>(&json).unwrap(), full);
+    }
+
+    #[test]
+    fn trim_slack_is_80_mib_or_one_percent() {
+        assert_eq!(trim_slack(0), 80 << 20);
+        assert_eq!(trim_slack(8000 << 20), 80 << 20);
+        assert_eq!(trim_slack(16_000 << 20), 160 << 20);
+    }
+
+    /// `n` different IDs, `len` digits long.
+    fn ids(n: usize, len: usize) -> Vec<String> {
+        (0..n).map(|i| format!("{i:0len$x}")).collect()
+    }
+
+    #[test]
+    fn trim_ids_are_hex_different_and_not_too_many() {
+        let check = |v: &[String], max| check_trim_ids(v, max, "IDs");
+        assert_eq!(check(&[], 0), Ok(()));
+        assert_eq!(check(&ids(5, 64), 5), Ok(()));
+        assert_eq!(check(&ids(6, 64), 5), Err(TrimError::TooMany(5, "IDs")));
+        assert_eq!(check(&["a".into(), "AB12".into()], 5), Ok(()), "any length to 64, either case, as snapshots are taken");
+        for bad in ["", "xy", "a b", "a\n", "é", &"a".repeat(65)] {
+            assert_eq!(check(&["01".into(), bad.to_string()], 5), Err(TrimError::Invalid("IDs")), "{bad:?}");
+        }
+        assert_eq!(check(&["01".into(), "02".into(), "01".into()], 5), Err(TrimError::Twice("01".into())));
+    }
+
+    #[test]
+    fn trim_plans_are_checked() {
+        assert_eq!(trim_plan().check(), Ok(()));
+        let with = |f: &dyn Fn(&mut TrimPlan)| {
+            let mut p = trim_plan();
+            f(&mut p);
+            p.check()
+        };
+        assert_eq!(with(&|p| p.folders.clear()), Ok(()), "old versions alone");
+        assert_eq!(with(&|p| p.versions.clear()), Ok(()), "folders alone");
+        assert_eq!(with(&|p| (p.versions, p.folders) = Default::default()), Err(TrimError::Empty));
+        assert_eq!(with(&|p| p.folders[1].snapshots.push("01".into())), Err(TrimError::Twice("01".into())), "across lists");
+        assert_eq!(with(&|p| p.versions[0] = "zz".into()), Err(TrimError::Invalid("snapshot IDs")));
+        assert_eq!(with(&|p| p.folders[1].snapshots[0] = "zz".into()), Err(TrimError::Invalid("snapshot IDs")));
+        assert!(with(&|p| p.folders[0].snapshots.clear()).is_err());
+        assert_eq!(with(&|p| p.folders[1].device_id = Some("d0".into())), Err(TrimError::Invalid("device_id")));
+        assert_eq!(with(&|p| p.folders_total = 1), Err(TrimError::Invalid("folders_total")));
+        // The limit is on old versions and folders together.
+        let long = |n: usize| {
+            with(&|p| {
+                p.versions = ids(n, 64);
+                p.folders = vec![PlannedFolder { device_id: None, snapshots: vec!["f".repeat(64)] }];
+            })
+        };
+        assert_eq!(long(MAX_TRIM_SNAPSHOTS - 1), Ok(()));
+        assert_eq!(long(MAX_TRIM_SNAPSHOTS), Err(TrimError::TooMany(MAX_TRIM_SNAPSHOTS, "snapshot IDs")));
+    }
+
+    /// The largest plan that passes still fits in a request (1 MiB).
+    #[test]
+    fn the_largest_trim_plan_fits_in_a_request() {
+        let folders = |n: usize| -> Vec<PlannedFolder> {
+            ids(MAX_TRIM_SNAPSHOTS, 64)
+                .chunks(MAX_TRIM_SNAPSHOTS / n)
+                .map(|c| PlannedFolder { device_id: Some("d0".repeat(32)), snapshots: c.to_vec() })
+                .collect()
+        };
+        let plan = |folders| TrimPlan {
+            used_bytes: u64::MAX,
+            after_bytes: u64::MAX,
+            versions: vec![],
+            folders,
+            folders_total: u32::MAX,
+            kept_at: Some(i64::MIN),
+        };
+        let p = plan(folders(MAX_TRIM_FOLDERS));
+        assert_eq!((p.folders.len(), p.check()), (MAX_TRIM_FOLDERS, Ok(())));
+        let len = serde_json::to_vec(&p).unwrap().len();
+        assert!(len < 1024 * 1024, "{len}");
+        let more = plan(folders(2 * MAX_TRIM_FOLDERS));
+        assert_eq!(more.check(), Err(TrimError::TooMany(MAX_TRIM_FOLDERS, "folders")));
+    }
+
+    #[test]
+    fn trim_orders_and_answers_are_checked() {
+        assert_eq!(trim_order().check(), Ok(()));
+        let with = |f: &dyn Fn(&mut TrimOrder)| {
+            let mut o = trim_order();
+            f(&mut o);
+            o.check()
+        };
+        assert_eq!(with(&|o| o.whole_folders.clear()), Ok(()), "old versions only");
+        assert_eq!(with(&|o| o.id.push('0')), Err(TrimError::Invalid("id")));
+        assert_eq!(with(&|o| o.shortfall_id.clear()), Err(TrimError::Invalid("shortfall_id")));
+        assert_eq!(with(&|o| o.account_id = "me".into()), Err(TrimError::Invalid("account_id")));
+        assert_eq!(with(&|o| o.device_id = "me".into()), Err(TrimError::Invalid("device_id")));
+        assert_eq!(with(&|o| o.cause = "whim".into()), Err(TrimError::Invalid("cause")));
+        assert_eq!(with(&|o| o.snapshots.clear()), Err(TrimError::Empty));
+        assert_eq!(with(&|o| o.snapshots[0] = "02".into()), Err(TrimError::Twice("02".into())));
+        assert_eq!(with(&|o| o.whole_folders[0] = "03".into()), Err(TrimError::Invalid("whole_folders")), "not in the list");
+        assert_eq!(
+            with(&|o| o.snapshots.extend(ids(MAX_TRIM_SNAPSHOTS, 64))),
+            Err(TrimError::TooMany(MAX_TRIM_SNAPSHOTS, "snapshot IDs"))
+        );
+
+        let done = |refused: Option<&str>| TrimDone { order_id: "0d".repeat(16), deleted: 0, refused: refused.map(Into::into) }.check();
+        assert_eq!(done(None), Ok(()));
+        assert_eq!(done(Some(trim_why::NEWER_BACKUP)), Ok(()));
+        for bad in ["", "/home/me/secret", "Some words", &"a".repeat(41)] {
+            assert_eq!(done(Some(bad)), Err(TrimError::Invalid("refused")), "{bad:?}");
+        }
+        assert!(TrimDone { order_id: "x".into(), deleted: 0, refused: None }.check().is_err());
+
+        let wait = |id: &str, why: &str| TrimWait { shortfall_id: id.into(), why: why.into(), until: None }.check();
+        assert_eq!(wait(&"5a".repeat(8), trim_why::NOTICE), Ok(()));
+        assert_eq!(wait("5a", trim_why::NOTICE), Err(TrimError::Invalid("shortfall_id")));
+        assert_eq!(wait(&"5a".repeat(8), "<b>"), Err(TrimError::Invalid("why")));
+        assert_eq!(TrimStart { order_id: "0d".repeat(16) }.check(), Ok(()));
+        assert_eq!(TrimStart { order_id: "../x".into() }.check(), Err(TrimError::Invalid("order_id")));
+        let preview = |id: &str| SharePreviewRequest { device_id: id.into(), set_bytes: None, lost_bytes: 0 }.check();
+        assert_eq!(preview(&"d0".repeat(32)), Ok(()));
+        assert_eq!(preview("d0"), Err(TrimError::Invalid("device_id")));
+
+        assert_eq!(KeepLast::default().check(), Ok(()), "none: no preference");
+        assert_eq!(KeepLast { tags: ids(MAX_KEEP_TAGS, 32) }.check(), Ok(()));
+        assert_eq!(KeepLast { tags: ids(MAX_KEEP_TAGS + 1, 32) }.check(), Err(TrimError::TooMany(MAX_KEEP_TAGS, "folder tags")));
+        assert_eq!(KeepLast { tags: vec!["my folder".into()] }.check(), Err(TrimError::Invalid("folder tags")));
     }
 }

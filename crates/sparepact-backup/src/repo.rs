@@ -19,7 +19,7 @@ use sparepact_core::MasterKey;
 
 use crate::{
     store::{BlockStore, LocalStore},
-    tree::{NodeRef, SnapshotHeader, TREE_FORMAT, TreeReader},
+    tree::{NodeRef, SnapshotHeader, TREE_FORMAT, TreeReader, header_proof},
 };
 
 const SOURCE_TAG_CONTEXT: &str = "sparepact 2026-10-04 source tag v1";
@@ -47,6 +47,19 @@ impl std::fmt::Display for SnapshotGone {
 }
 
 impl std::error::Error for SnapshotGone {}
+
+/// [`Repo::load_header`]: the snapshot isn't one this account's computers
+/// made, or was changed since.
+#[derive(Debug)]
+pub struct NotGenuine(pub String);
+
+impl std::fmt::Display for NotGenuine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "backup {} is not genuine: none of your computers made it like this", self.0)
+    }
+}
+
+impl std::error::Error for NotGenuine {}
 
 /// Where the list of snapshot refs lives: a folder of JSON files locally, the
 /// coordinator on the network.
@@ -173,16 +186,11 @@ impl<S: BlockStore, I: SnapshotIndex> Repo<S, I> {
     }
 
     /// As [`Self::load_header`], through a reader whose cache a walk shares:
-    /// headers sit in the same tree blocks as the nodes.
+    /// headers sit in the same tree blocks as the nodes. One whose proof is
+    /// wrong is refused ([`NotGenuine`]); one without a proof
+    /// ([`SnapshotHeader::proof`]) is the caller's to judge.
     pub fn header_from(reader: &mut TreeReader, r: &SnapshotRef) -> Result<SnapshotHeader> {
-        let h: SnapshotHeader = reader.read(&r.header)?;
-        if h.format != TREE_FORMAT {
-            bail!("unsupported snapshot format {}", h.format);
-        }
-        if h.id != r.id {
-            bail!("snapshot header {} doesn't belong to snapshot {}", h.id, r.id);
-        }
-        Ok(h)
+        read_header(reader, r)
     }
 
     pub(crate) fn save_ref(&self, r: &SnapshotRef) -> Result<()> {
@@ -196,6 +204,27 @@ impl<S: BlockStore, I: SnapshotIndex> Repo<S, I> {
     pub(crate) fn swap_header(&self, r: &SnapshotRef, header: &NodeRef) -> Result<()> {
         self.index.swap(r, header)
     }
+}
+
+/// The one way a snapshot's header is read: see [`Repo::header_from`].
+pub(crate) fn read_header(reader: &mut TreeReader, r: &SnapshotRef) -> Result<SnapshotHeader> {
+    let raw: serde_json::Value = reader.read(&r.header)?;
+    let given = raw.get("proof").and_then(|p| p.as_str()).map(|p| p == header_proof(reader.key(), &raw));
+    let h: SnapshotHeader = serde_json::from_value(raw).context("not a snapshot header")?;
+    if h.format != TREE_FORMAT {
+        bail!("unsupported snapshot format {}", h.format);
+    }
+    if h.id != r.id {
+        bail!("snapshot header {} doesn't belong to snapshot {}", h.id, r.id);
+    }
+    // Prune and the restore pages go by the listed time and folder: a
+    // real header under a false one is no better.
+    if let Some(right) = given
+        && !(right && h.created == r.created && source_tag(reader.key(), &h.source) == r.source_tag)
+    {
+        return Err(NotGenuine(r.id.clone()).into());
+    }
+    Ok(h)
 }
 
 /// Keyed hash of the source folder: lets the next run find its parent

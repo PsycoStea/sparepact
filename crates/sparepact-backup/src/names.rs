@@ -46,6 +46,12 @@ pub struct Rules {
     pub drops_trailing_dots: bool,
 }
 
+/// Whether two names (or paths) differ at most in case and Unicode form.
+pub fn same_folded(a: &str, b: &str) -> bool {
+    let r = Rules { windows: false, fold_case: true, fold_unicode: true, drops_trailing_dots: false };
+    r.key(a) == r.key(b)
+}
+
 impl Rules {
     /// This OS's rules, and what the folder at `dir` (which must exist)
     /// treats as one name.

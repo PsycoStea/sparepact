@@ -54,11 +54,16 @@ fn now() -> i64 {
 /// Adds an event now. Best effort: a list that can't be written must never
 /// fail a backup.
 pub fn note(dir: &Path, kind: &str, text: &str) {
-    append(dir, &Event { at: now(), kind: kind.into(), text: text.into() });
+    let _ = must_note(dir, kind, text);
 }
 
-fn append(dir: &Path, e: &Event) {
-    let Ok(mut line) = serde_json::to_string(e) else { return };
+/// [`note`], for what the user must be able to read before it is done.
+pub fn must_note(dir: &Path, kind: &str, text: &str) -> std::io::Result<()> {
+    append(dir, &Event { at: now(), kind: kind.into(), text: text.into() })
+}
+
+fn append(dir: &Path, e: &Event) -> std::io::Result<()> {
+    let mut line = serde_json::to_string(e)?;
     line.push('\n');
     let _guard = LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let p = path(dir);
@@ -68,6 +73,7 @@ fn append(dir: &Path, e: &Event) {
     if wrote.is_ok() && std::fs::metadata(&p).is_ok_and(|m| m.len() > TRIM_AT) {
         trim(&p);
     }
+    wrote
 }
 
 /// Keeps the newest [`KEEP`] lines (a temporary file, then a rename).
@@ -97,7 +103,7 @@ pub fn recent(dir: &Path, n: usize, seed: impl FnOnce() -> Vec<(i64, String)>) -
         let mut first = seed();
         first.sort_by_key(|(at, _)| *at);
         for (at, text) in first {
-            append(dir, &Event { at, kind: BACKUP.into(), text });
+            let _ = append(dir, &Event { at, kind: BACKUP.into(), text });
         }
     }
     let mut all = read(&p);
@@ -121,7 +127,7 @@ mod tests {
     fn newest_first_and_capped() {
         let d = tmp();
         for i in 0..5 {
-            append(&d, &Event { at: 100 + i, kind: BACKUP.into(), text: format!("e{i}") });
+            let _ = append(&d, &Event { at: 100 + i, kind: BACKUP.into(), text: format!("e{i}") });
         }
         let r = recent(&d, 3, Vec::new);
         assert_eq!(r.iter().map(|e| e.text.as_str()).collect::<Vec<_>>(), ["e4", "e3", "e2"]);
@@ -133,7 +139,7 @@ mod tests {
         let d = tmp();
         let text = "x".repeat(80);
         for i in 0..2000 {
-            append(&d, &Event { at: i, kind: BACKUP.into(), text: format!("{i} {text}") });
+            let _ = append(&d, &Event { at: i, kind: BACKUP.into(), text: format!("{i} {text}") });
         }
         let size = std::fs::metadata(path(&d)).unwrap().len();
         assert!(size <= TRIM_AT + 200, "kept growing: {size}");
@@ -147,7 +153,7 @@ mod tests {
     #[test]
     fn a_cut_line_is_skipped_not_fatal() {
         let d = tmp();
-        append(&d, &Event { at: 1, kind: BACKUP.into(), text: "ok".into() });
+        let _ = append(&d, &Event { at: 1, kind: BACKUP.into(), text: "ok".into() });
         let mut f = std::fs::OpenOptions::new().append(true).open(path(&d)).unwrap();
         f.write_all(b"{\"at\":2,\"kind\":\"bac").unwrap();
         let r = recent(&d, 10, Vec::new);

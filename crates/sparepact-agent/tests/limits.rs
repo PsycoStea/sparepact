@@ -50,7 +50,7 @@ async fn transfers_keep_to_the_limits_and_own_restores_dont() {
     // A donor without a coordinator key: no tickets needed.
     let key = DeviceKey::generate();
     let donor_ep = device_endpoint(&key, vec![PIECE_ALPN.to_vec()]).await.unwrap();
-    let loc = LocationConfig { path: t.path().join("pieces"), bytes: 100_000_000 };
+    let loc = LocationConfig::new(t.path().join("pieces"), 100_000_000);
     let store = Arc::new(PieceStore::open(vec![loc], key).unwrap());
     let (accept_ep, s) = (donor_ep.clone(), store.clone());
     tokio::spawn(async move {

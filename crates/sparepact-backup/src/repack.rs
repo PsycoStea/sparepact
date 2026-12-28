@@ -42,8 +42,8 @@ const SPAN_GAP: u64 = 4 << 20;
 /// of their nodes, spread over the tree blocks of every run. A run walks them
 /// several times, so a folder of many small one-per-snapshot blocks is kept
 /// whole, within the memory 16 full 4 MB blocks would take.
-const TREE_CACHE_BLOCKS: usize = 1024;
-const TREE_CACHE_BYTES: usize = 64 << 20;
+pub(crate) const TREE_CACHE_BLOCKS: usize = 1024;
+pub(crate) const TREE_CACHE_BYTES: usize = 64 << 20;
 
 #[derive(Clone, Debug)]
 pub struct RepackOptions {
@@ -476,7 +476,9 @@ pub fn repack<S: BlockStore, I: SnapshotIndex>(
     let mut swaps: Vec<(SnapshotRef, NodeRef)> = Vec::new();
     for (r, h) in headers.iter().filter(|(r, _)| affected.contains(&r.source_tag)) {
         let root = rewrite(&mut reader, &mut tree, &mut memo, &moved_to, &h.root)?;
-        let header = tree.write(&SnapshotHeader { root, ..h.clone() })?;
+        // One without a proof stays without: nobody has shown it is real.
+        let new = SnapshotHeader { root, ..h.clone() };
+        let header = tree.write(&if h.proof.is_some() { new.proven(key)? } else { new })?;
         swaps.push((r.clone(), header));
     }
     tree.flush()?;

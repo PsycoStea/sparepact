@@ -16,6 +16,8 @@ mod pages;
 pub use door::{Session, proof, serve, url};
 use door::{Sessions, Tokens, eq};
 pub(crate) use pages::size_text;
+#[cfg(test)]
+pub(crate) use pages::local_when as pages_when;
 
 use std::{
     collections::HashMap,
@@ -66,6 +68,8 @@ pub struct RestoreJob {
     /// The folder that was backed up, and when.
     pub source: String,
     pub created: i64,
+    /// It has no proof, and the user restores it anyway.
+    pub unproven: bool,
     /// Once finished: what was restored, and of those files how many were
     /// already there with the backup's content (left as they were).
     pub files: u64,
@@ -107,6 +111,8 @@ pub struct AppCtx {
     pub asking: Mutex<Option<Asking>>,
     /// Set while a restore writes files (after its choices), for its live card.
     pub restoring: Mutex<Option<RestoreLive>>,
+    /// The running restore waits for a connection.
+    pub waiting: Arc<std::sync::atomic::AtomicBool>,
     /// The account's standing from the service's last check-in (the stars
     /// badge on every page); `None` until the first one.
     pub standing: SharedStanding,
@@ -165,6 +171,7 @@ pub async fn start(dir: PathBuf, ctl: ServiceCtl, standing: SharedStanding) -> R
         endpoint: tokio::sync::OnceCell::new(),
         asking: Mutex::new(None),
         restoring: Mutex::new(None),
+        waiting: Arc::default(),
         standing,
         kit: Mutex::new(None),
         sizes: Arc::default(),
@@ -195,6 +202,7 @@ pub fn test_router_ctx(dir: PathBuf, ctl: ServiceCtl, port: u16) -> Result<(Rout
         endpoint: tokio::sync::OnceCell::new(),
         asking: Mutex::new(None),
         restoring: Mutex::new(None),
+        waiting: Arc::default(),
         standing: SharedStanding::default(),
         kit: Mutex::new(None),
         sizes: Arc::default(),
@@ -246,6 +254,9 @@ fn router(ctx: Ctx) -> Router {
         .route("/delete-account/cancel", post(pages::delete_account_cancel))
         .route("/log", get(pages::log))
         .route("/pending/cancel", post(pages::pending_cancel))
+        .route("/keep", get(pages::keep_page).post(pages::keep_save))
+        .route("/not-me", post(pages::not_me))
+        .route("/folders/resume", post(pages::folder_resume))
         .route("/email/code", post(pages::email_code))
         .route("/email/confirm", post(pages::email_confirm))
         .route("/email/change", post(pages::email_change))

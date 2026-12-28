@@ -36,7 +36,7 @@ use sparepact_agent::{
     recovery::{Kit, describe},
     state::State,
 };
-use sparepact_backup::{Kind, Repo, TreeReader, ask, prune, restore_choosing, scan, walk};
+use sparepact_backup::{Kind, Repo, TreeReader, ask, restore_choosing, scan, walk};
 use sparepact_core::MasterKey;
 use sparepact_protocol::{
     AccountStatus, DeviceList, DeviceRegistration, LeaveStatus, LinkCode, PendingChange,
@@ -140,6 +140,9 @@ enum Cmd {
         to: PathBuf,
         #[arg(long)]
         path: Option<String>,
+        /// Restore it even if it can't be confirmed (made by an older version).
+        #[arg(long)]
+        yes: bool,
     },
     /// Manage where donated space lives (one or more drives). Stop the
     /// Sparepact service first and start it again afterwards (the app's
@@ -161,6 +164,9 @@ enum Cmd {
         /// Start the leave and return straight away.
         #[arg(long)]
         no_wait: bool,
+        /// Go ahead, even if your backup won't fit any more.
+        #[arg(long)]
+        yes: bool,
     },
     /// Bandwidth limits: show them, or set them. One upload and one
     /// download limit for all of Sparepact's traffic on this device, plus up
@@ -209,7 +215,18 @@ enum Cmd {
     },
     /// Remove a device from this account (ID or its first characters, see
     /// `status`). Removing another backup device takes effect after 24 h.
-    RemoveDevice { device: String },
+    RemoveDevice {
+        device: String,
+        /// Go ahead, even if your backup won't fit any more.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Your backup doesn't fit the space you share: what happens and when,
+    /// and what to keep.
+    Shortfall {
+        #[command(subcommand)]
+        cmd: Option<ShortfallCmd>,
+    },
     /// Cancel a pending account change (its ID is shown by `status`).
     Cancel { id: String },
     /// The account's email address: whether it's confirmed. `--send` emails a
@@ -303,7 +320,19 @@ enum SnapshotsCmd {
 }
 
 #[derive(Subcommand)]
+enum ShortfallCmd {
+    /// Delete these folders' backups last (replaces an earlier choice; none:
+    /// no preference). Paths as they were backed up on this computer.
+    Keep { folders: Vec<PathBuf> },
+    /// "It wasn't me": gives your account more time, once.
+    NotMe,
+}
+
+#[derive(Subcommand)]
 enum FolderCmd {
+    /// Back a folder up again whose backup was deleted because it no longer
+    /// fit the space you share.
+    Resume { path: PathBuf },
     /// Back this folder up automatically. Junk (OS files, caches, temp
     /// files, build output) is left out unless --no-builtin-skips.
     Add {
@@ -374,7 +403,8 @@ enum RuleCmd {
 enum LocationCmd {
     /// Show each location: size, used, reservation, status.
     List,
-    /// Donate space in another folder (e.g. on another drive).
+    /// Donate space in another folder (e.g. on another drive). Don't copy a
+    /// shared drive to a new one: remove it, then add the new one.
     Add {
         path: PathBuf,
         #[arg(long)]
@@ -385,9 +415,25 @@ enum LocationCmd {
         path: PathBuf,
         #[arg(long)]
         gb: f64,
+        /// Go ahead, even if your backup won't fit any more.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// "This is the right drive": use the folder there, though its Sparepact
+    /// marker is missing or another computer's.
+    Accept {
+        path: PathBuf,
+        /// Go ahead, after the warning.
+        #[arg(long)]
+        yes: bool,
     },
     /// Move a location's pieces to the others, then stop using it.
-    Remove { path: PathBuf },
+    Remove {
+        path: PathBuf,
+        /// Go ahead, even if your backup won't fit any more.
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(clap::Args)]
@@ -498,7 +544,7 @@ async fn real_main() -> Result<()> {
     match cli.cmd {
         Cmd::Init { coordinator, email, invite, device } => {
             let r = setup::create(&dir, &coordinator, &email, invite, &device.new_device()).await.map_err(show_unsure_kit)?;
-            println!("account {} created; this device is {}", &r.account_id[..8], &r.device_id[..8]);
+            println!("account {} created; this device is {}", sparepact_agent::short(&r.account_id), sparepact_agent::short(&r.device_id));
             println!("state: {}", dir.display());
             if let Some(kit) = &r.kit {
                 print_kit(kit);
@@ -524,16 +570,16 @@ async fn real_main() -> Result<()> {
                 (None, f) => Kit::decode(&read_kit(f.as_deref())?)?.master,
             };
             let r = setup::join(&dir, &coordinator, &code, master, &dev).await?;
-            println!("joined account {}; this device is {}", &r.account_id[..8], &r.device_id[..8]);
+            println!("joined account {}; this device is {}", sparepact_agent::short(&r.account_id), sparepact_agent::short(&r.device_id));
         }
         Cmd::Status => {
             let state = State::load(&dir)?;
             let c = &state.config;
             println!(
                 "device {} \"{}\" on account {} via {}",
-                &c.device_id[..8],
+                sparepact_agent::short(&c.device_id),
                 c.name,
-                &c.account_id[..8],
+                sparepact_agent::short(&c.account_id),
                 c.coordinator
             );
             println!(
@@ -547,7 +593,7 @@ async fn real_main() -> Result<()> {
             for d in &list.devices {
                 println!(
                     "  {} {:<20} {:<8} {:<7} backup={} donate={} uptime={}% last_seen={}{}",
-                    &d.device_id[..8],
+                    sparepact_agent::short(&d.device_id),
                     d.name,
                     d.platform,
                     d.client_version.as_deref().map_or("v?".to_string(), |v| format!("v{v}")),
@@ -589,6 +635,10 @@ async fn real_main() -> Result<()> {
                         let wait = if e.required && c.can_backup { " (new backups wait until it is)" } else { "" };
                         println!("! email address {} isn't confirmed{wait}: run `sparepact-agent email --send`", e.hint);
                     }
+                    let cases = sparepact_agent::shortfall::shown(&acct.shortfalls);
+                    for (title, _) in sparepact_agent::shortfall::describe_all(&cases, now(), &|t| t.to_string()) {
+                        println!("! {title}: see `sparepact-agent shortfall`");
+                    }
                     for p in &acct.pending {
                         println!("! pending: {}", describe(p, &c.device_id, now()));
                     }
@@ -628,14 +678,10 @@ async fn real_main() -> Result<()> {
             let folders: Vec<FolderConfig> = match folder {
                 Some(p) => {
                     let p = p.canonicalize().with_context(|| format!("opening {}", p.display()))?;
-                    vec![state.config.folders.iter().find(|f| f.path == p).cloned().unwrap_or(FolderConfig {
-                        path: p,
-                        skip: Vec::new(),
-                        builtin_skips: true,
-                    })]
+                    vec![sparepact_agent::autobackup::find_folder(&state.config.folders, &p).map(|i| state.config.folders[i].clone()).unwrap_or(FolderConfig::new(p))]
                 }
                 None if state.config.folders.is_empty() => bail!("no folders yet: sparepact-agent folder add <folder>"),
-                None => state.config.folders.clone(),
+                None => autobackup::active(&state.config.folders),
             };
             let mut failed = 0;
             let waiting = |p: &Path| println!("{}: waiting for another backup or cleanup on this device to finish…", autobackup::shown_path(p));
@@ -723,6 +769,10 @@ async fn real_main() -> Result<()> {
                         state.config.backup_interval_secs.unwrap_or(autobackup::DEFAULT_INTERVAL_SECS) / 60);
                     println!("(back it up right now: sparepact-agent backup)");
                 }
+                FolderCmd::Resume { path } => {
+                    let path = autobackup::resume_folder(&mut state, &path)?;
+                    println!("{} is backed up again, within a minute", autobackup::shown_path(&path));
+                }
                 FolderCmd::Remove { path } => {
                     autobackup::remove_folder(&mut state, &path)?;
                     println!(
@@ -764,7 +814,14 @@ async fn real_main() -> Result<()> {
             let lines = tokio::task::spawn_blocking(move || -> Result<Vec<String>> {
                 let mut out = Vec::new();
                 for s in net.repo.snapshots()? {
-                    let h = net.repo.load_header(&key, &s).ok();
+                    let h = net.repo.load_header(&key, &s);
+                    let why = match &h {
+                        Err(e) if e.is::<sparepact_backup::NotGenuine>() => "  (NOT GENUINE: don't restore it)",
+                        Err(_) => "  (can't be read right now)",
+                        Ok(h) if h.proof.is_none() => "  (not confirmed: made by an older version)",
+                        Ok(_) => "",
+                    };
+                    let h = h.ok();
                     let from = match h.as_ref().map(|h| h.device.as_deref()) {
                         Some(Some(d)) if d == me => "  [this device]".to_string(),
                         Some(Some(d)) => format!("  [device {}]", d.get(..8).unwrap_or(d)),
@@ -775,8 +832,8 @@ async fn real_main() -> Result<()> {
                         "{}  {}  {}{from}{}",
                         s.id,
                         s.created,
-                        h.as_ref().map_or(format!("folder {}", &s.source_tag[..8]), |h| h.source.clone()),
-                        if h.as_ref().is_some_and(|h| h.partial) { "  (partial: an unfinished backup)" } else { "" }
+                        h.as_ref().map_or(format!("folder {}", sparepact_agent::short(&s.source_tag)), |h| h.source.clone()),
+                        if h.as_ref().is_some_and(|h| h.partial) { format!("  (partial: an unfinished backup){why}") } else { why.to_string() }
                     ));
                 }
                 Ok(out)
@@ -825,8 +882,7 @@ async fn real_main() -> Result<()> {
                 day(made.last().copied().unwrap_or(h.created))
             );
             if !yes {
-                println!("To go ahead: sparepact-agent snapshots delete-folder {snapshot} --yes");
-                return Ok(());
+                bail!("Nothing deleted. To go ahead: sparepact-agent snapshots delete-folder {snapshot} --yes");
             }
             let standing = match coordinator(&state)?.get::<AccountStatus>("/v0/account").await {
                 Ok(a) => a.standing,
@@ -871,18 +927,36 @@ async fn real_main() -> Result<()> {
             })
             .await??;
         }
-        Cmd::Restore { snapshot, to, path } => {
+        Cmd::Restore { snapshot, to, path, yes } => {
             let state = State::load(&dir)?;
+            let me = state.config.device_id.clone();
             let net = Net::open(&state, Lane::Free).await?;
             let key = state.master_key()?;
+            let (rt, coord) = (tokio::runtime::Handle::current(), std::sync::Arc::new(coordinator(&state)?));
             let (repo, result) = tokio::task::spawn_blocking(move || {
+                net.repo.store().be_patient(|waiting| {
+                    eprintln!("{}", if waiting { "waiting for a connection to the computers that hold this backup; it goes on by itself once they answer" } else { "going on" });
+                });
                 let r = (|| {
                     let h = net.repo.load_header(&key, &net.repo.find(&snapshot)?)?;
+                    // `latest` is the newest of all folders and computers.
+                    let made = chrono::DateTime::from_timestamp(h.created, 0).map_or(h.created.to_string(), |d| d.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string());
+                    let from = match h.device.as_deref() {
+                        Some(d) if d == me => "this device".to_string(),
+                        Some(d) => format!("device {}", sparepact_agent::short(d)),
+                        None => "a device that isn't recorded".to_string(),
+                    };
+                    println!("backup {} of {}, made {made} by {from}{}", h.id, ask::plain(&h.source), if h.partial { " (unfinished)" } else { "" });
+                    if h.proof.is_none() && !yes {
+                        bail!("this backup was made by an older version of Sparepact, so we can't confirm that one of your computers made it. It is most likely fine; to restore it, add --yes");
+                    }
+                    // Kept until the restore ends, whatever is deleted meanwhile.
+                    let held = sparepact_agent::pins::for_restore(&rt, coord, &net.repo, &key, &h, path.as_deref());
                     // Conflicts are found and answered before anything is written.
-                    let scan = scan(&net.repo, &key, &h, &to, path.as_deref())?;
+                    let scan = held.explain(scan(&net.repo, &key, &h, &to, path.as_deref()))?;
                     let keep = ask::on_terminal(&scan.conflicts);
                     let t = Instant::now();
-                    restore_choosing(&net.repo, &key, &h, &to, path.as_deref(), &scan, &keep).map(|s| (s, to, t.elapsed()))
+                    held.explain(restore_choosing(&net.repo, &key, &h, &to, path.as_deref(), &scan, &keep)).map(|s| (s, to, t.elapsed()))
                 })();
                 (net.repo, r)
             })
@@ -904,9 +978,10 @@ async fn real_main() -> Result<()> {
                 bail!("{} file(s) or folder(s) not restored or not verified", s.failed.len());
             }
         }
-        Cmd::Location { cmd } => location(&dir, cmd)?,
+        Cmd::Location { cmd } => location(&dir, cmd).await?,
+        Cmd::Shortfall { cmd } => shortfall_cmd(&dir, cmd).await?,
         Cmd::Limits { cmd } => limits_cmd(&dir, cmd)?,
-        Cmd::Leave { status, cancel, no_wait } => leave(&dir, status, cancel, no_wait).await?,
+        Cmd::Leave { status, cancel, no_wait, yes } => leave(&dir, status, cancel, no_wait, yes).await?,
         Cmd::RepairDuty { setting } => {
             let mut state = State::load(&dir)?;
             if !state.config.can_donate {
@@ -951,7 +1026,7 @@ async fn real_main() -> Result<()> {
             no_kit_argument(&kit)?;
             let kit = read_kit(kit_file.as_deref())?;
             let r = setup::recover(&dir, &coordinator, &kit, keep_devices, &device.new_device()).await.map_err(show_unsure_kit)?;
-            println!("recovered account {}; this device is {}", &r.account_id[..8], &r.device_id[..8]);
+            println!("recovered account {}; this device is {}", sparepact_agent::short(&r.account_id), sparepact_agent::short(&r.device_id));
             if r.removed > 0 {
                 println!("removed {} other device(s); their pieces will be rebuilt elsewhere", r.removed);
             }
@@ -960,7 +1035,7 @@ async fn real_main() -> Result<()> {
                 print_kit(kit);
             }
         }
-        Cmd::RemoveDevice { device } => {
+        Cmd::RemoveDevice { device, yes } => {
             let state = State::load(&dir)?;
             let coord = coordinator(&state)?;
             let list: DeviceList = coord.get("/v0/devices").await?;
@@ -976,11 +1051,14 @@ async fn real_main() -> Result<()> {
             {
                 bail!("{why}");
             }
+            if d.can_donate && !sure(&state, &coord, &d.device_id, None, 0, yes).await? {
+                return Ok(());
+            }
             let path = format!("/v0/devices/{}", d.device_id);
             match coord.send_maybe::<(), PendingChange>("DELETE", &path, None).await? {
-                None => println!("removed {} \"{}\"", &d.device_id[..8], d.name),
+                None => println!("removed {} \"{}\"", sparepact_agent::short(&d.device_id), d.name),
                 Some(p) => {
-                    println!("{} \"{}\" is a backup device: it will be removed in 24 h.", &d.device_id[..8], d.name);
+                    println!("{} \"{}\" is a backup device: it will be removed in 24 h.", sparepact_agent::short(&d.device_id), d.name);
                     println!("Your other devices see this and can cancel it: sparepact-agent cancel {}", p.id);
                 }
             }
@@ -1055,7 +1133,7 @@ async fn real_main() -> Result<()> {
             let waits = sparepact_agent::autobackup::repack_waits_for(&state).await;
             let (p, r) = tokio::task::spawn_blocking(move || {
                 let _lock = lock;
-                let p = prune(&net.repo, &key, keep_days * 86_400, now())?;
+                let p = autobackup::prune_remembering(&net.repo, &key, keep_days * 86_400, &state.dir)?;
                 let r = sparepact_agent::autobackup::run_repack(&net.repo, &key, &opts, waits);
                 anyhow::Ok((p, r))
             })
@@ -1119,15 +1197,85 @@ fn limits_cmd(dir: &Path, cmd: Option<LimitsCmd>) -> Result<()> {
     Ok(())
 }
 
-fn location(dir: &Path, cmd: LocationCmd) -> Result<()> {
+/// Before sharing less: says so if the backup won't fit any more, and goes
+/// ahead only with `--yes`.
+async fn sure(state: &State, coord: &Coordinator, device: &str, set: Option<u64>, lost: u64, yes: bool) -> Result<bool> {
+    let p = sparepact_agent::shortfall::preview(coord, device, set, lost).await;
+    let st = coord.get::<AccountStatus>("/v0/account").await.ok().and_then(|a| a.standing);
+    let Some((title, text)) = p.question(st.as_ref()) else { return Ok(true) };
+    println!("{title}");
+    println!("  {text}");
+    for (name, bytes, may) in p.folders(state) {
+        println!("  {name}  {}{}", sparepact_agent::standing::size(bytes), if may { "  (may be deleted)" } else { "" });
+    }
+    if p.folders(state).iter().any(|f| f.2) {
+        println!("  {}", sparepact_agent::shortfall::Preview::OTHERS_TOO);
+    }
+    if !yes {
+        // An error, so that a script doesn't take it for done.
+        bail!("Nothing changed. To go ahead, run it again with --yes");
+    }
+    Ok(true)
+}
+
+async fn shortfall_cmd(dir: &Path, cmd: Option<ShortfallCmd>) -> Result<()> {
+    use sparepact_agent::shortfall;
+    let state = State::load(dir)?;
+    let coord = coordinator(&state)?;
+    let cases = shortfall::shown(&coord.get::<AccountStatus>("/v0/account").await?.shortfalls);
+    let date = |t: i64| chrono::DateTime::from_timestamp(t, 0).map_or(t.to_string(), |d| d.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string());
+    if cases.is_empty() {
+        // Also from a server that doesn't know the rule: no more than this is
+        // known then.
+        println!("nothing is open: no backup is going to be deleted for sharing too little space");
+        return Ok(());
+    }
+    match cmd {
+        None => {
+            for (c, (title, text)) in cases.iter().zip(shortfall::describe_all(&cases, now(), &date)) {
+                println!("{title}\n  {text}");
+                if c.can_dispute {
+                    println!("  Didn't you change this? sparepact-agent shortfall not-me");
+                }
+            }
+        }
+        Some(ShortfallCmd::Keep { folders }) => {
+            let key = state.master_key()?;
+            let tag = |p: &PathBuf| {
+                let p = p.canonicalize().unwrap_or_else(|_| p.clone());
+                sparepact_backup::repo::source_tag(&key, &p.to_string_lossy())
+            };
+            let mut tags: Vec<String> = folders.iter().map(tag).collect();
+            tags.sort();
+            tags.dedup();
+            // A mistyped path must not look like a choice that was saved.
+            let known: sparepact_protocol::SnapshotList = coord.get("/v0/snapshots").await?;
+            for (p, t) in folders.iter().map(|p| (p, tag(p))) {
+                if !known.snapshots.iter().any(|s| s.source_tag == t) {
+                    bail!("{} has no backup", p.display());
+                }
+            }
+            if let Err(why) = shortfall::keep_everywhere(&coord, dir, &cases, &tags).await {
+                bail!("{why}");
+            }
+            println!("saved: {}", if tags.is_empty() { "no preference any more".to_string() } else { format!("{} folder(s) go last", tags.len()) });
+        }
+        Some(ShortfallCmd::NotMe) => {
+            let Some(c) = cases.iter().find(|c| c.can_dispute) else { bail!("this can't be said from here, or was said already") };
+            let first = shortfall::not_me(&coord, dir, c).await?;
+            println!("Thanks. {} Check your devices (sparepact-agent status) and remove any you don't recognise", shortfall::not_before(first, now(), &date));
+        }
+    }
+    Ok(())
+}
+
+async fn location(dir: &Path, cmd: LocationCmd) -> Result<()> {
     let mut state = State::load(dir)?;
     if !state.config.can_donate {
         bail!("this device was registered as backup-only, so it doesn't donate space");
     }
     // Make the default location explicit before changing anything.
-    if state.config.locations.is_empty() {
-        state.config.locations = state.donation_locations();
-    }
+    state.config.locations = state.donation_locations();
     let cfgs = state.config.locations.clone();
     match cmd {
         LocationCmd::List => {
@@ -1156,14 +1304,41 @@ fn location(dir: &Path, cmd: LocationCmd) -> Result<()> {
             return Ok(());
         }
         LocationCmd::Add { path, gb } => println!("{}", donate::change(&mut state, LocationChange::Add { path, gb })?),
-        LocationCmd::Set { path, gb } => println!("{}", donate::change(&mut state, LocationChange::Set { path, gb })?),
-        LocationCmd::Remove { path } => println!("{}", donate::change(&mut state, LocationChange::Remove { path })?),
+        LocationCmd::Set { path, gb, yes } => {
+            let c = LocationChange::Set { path, gb };
+            if !less(&state, &c, yes).await? {
+                return Ok(());
+            }
+            println!("{}", donate::change(&mut state, c)?)
+        }
+        LocationCmd::Accept { path, yes } => {
+            println!("{}", donate::ACCEPT_WARNING);
+            if !yes {
+                bail!("Nothing changed. To go ahead, run it again with --yes");
+            }
+            println!("{}", donate::change(&mut state, LocationChange::Accept { path })?)
+        }
+        LocationCmd::Remove { path, yes } => {
+            let c = LocationChange::Remove { path };
+            if !less(&state, &c, yes).await? {
+                return Ok(());
+            }
+            println!("{}", donate::change(&mut state, c)?)
+        }
     }
     println!("Start the Sparepact service again to apply.");
     Ok(())
 }
 
-async fn leave(dir: &Path, status: bool, cancel: bool, no_wait: bool) -> Result<()> {
+/// [`sure`], for a change to the drives.
+async fn less(state: &State, c: &LocationChange, yes: bool) -> Result<bool> {
+    match donate::shares_less(state, c) {
+        Some((set, lost)) => sure(state, &coordinator(state)?, &state.config.device_id, Some(set), lost, yes).await,
+        None => Ok(true),
+    }
+}
+
+async fn leave(dir: &Path, status: bool, cancel: bool, no_wait: bool, yes: bool) -> Result<()> {
     let state = State::load(dir)?;
     let coord = coordinator(&state)?;
     let id = state.config.device_id.as_str();
@@ -1180,6 +1355,9 @@ async fn leave(dir: &Path, status: bool, cancel: bool, no_wait: bool) -> Result<
             if let Some(note) = account_actions::leave_note(state.config.can_backup, others) {
                 println!("{note}");
             }
+        }
+        if state.config.can_donate && !sure(&state, &coord, id, None, 0, yes).await? {
+            return Ok(());
         }
         account_actions::leave_start(&coord, id).await?
     };

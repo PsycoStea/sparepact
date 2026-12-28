@@ -58,13 +58,13 @@ pub fn start(
                     let r = move_one(&ep, &coord, &store, &job).await;
                     match &r {
                         Ok(bytes) => info!(
-                            piece = format!("{}/{}", &job.block_id[..8], job.index),
-                            to = &job.target.device_id[..8],
+                            piece = format!("{}/{}", crate::short(&job.block_id), job.index),
+                            to = crate::short(&job.target.device_id),
                             bytes,
                             ms = t.elapsed().as_millis() as u64,
                             "piece moved"
                         ),
-                        Err(e) => warn!("moving piece {}/{}: {e:#}", &job.block_id[..8], job.index),
+                        Err(e) => warn!("moving piece {}/{}: {e:#}", crate::short(&job.block_id), job.index),
                     }
                     moving.lock().unwrap().remove(&job.id);
                     r
@@ -103,7 +103,7 @@ async fn move_one(ep: &Endpoint, coord: &Coordinator, store: &PieceStore, job: &
             tokio::time::sleep(Duration::from_secs(2)).await;
             ep.connect(addr, PIECE_ALPN)
                 .await
-                .map_err(|e| anyhow!("can't reach {}: {e:#}", &job.target.device_id[..8]))?
+                .map_err(|e| anyhow!("can't reach {}: {e:#}", crate::short(&job.target.device_id)))?
         }
     };
     crate::transfers::watch(&conn);

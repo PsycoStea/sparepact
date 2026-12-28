@@ -562,7 +562,10 @@ pub fn start(dir: PathBuf) {
     tokio::spawn(async move {
         loop {
             if let Ok(s) = State::load(&dir) {
-                *CAP.lock().unwrap() = crate::controls::Controls::load(&dir).cap_rate(chrono::Utc::now().timestamp());
+                // Not readable now: the cap stays as it was.
+                if let Ok(c) = crate::controls::Controls::read(&dir) {
+                    *CAP.lock().unwrap() = c.cap_rate(chrono::Utc::now().timestamp());
+                }
                 apply(&s.config.limits, s.config.can_donate);
             }
             tokio::time::sleep(Duration::from_secs(15)).await;

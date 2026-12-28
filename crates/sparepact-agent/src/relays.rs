@@ -221,11 +221,11 @@ pub async fn apply(ep: &Endpoint, dir: &Path, list: &[String], token: Option<&st
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Tests that touch the saved list and tracked endpoints take turns.
-    static GLOBALS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    pub(crate) static GLOBALS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     fn urls(m: &RelayMode) -> Vec<String> {
         let mut v: Vec<String> = m.relay_map().urls::<Vec<RelayUrl>>().iter().map(|u| u.to_string()).collect();

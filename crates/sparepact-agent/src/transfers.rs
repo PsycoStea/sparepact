@@ -272,6 +272,8 @@ mod tests {
     fn measured_transfers_add_up_and_wait_for_a_check_in() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("config.json"), "{}").unwrap();
+        // Other tests' transfers go into the same list.
+        let take = |dir: &Path| -> Vec<TransferReport> { take(dir).into_iter().filter(|r| r.device_id.len() == 2).collect() };
         record(&t("aa", Dir::Down, 1000, 10, false));
         record(&t("aa", Dir::Down, 3000, 30, false));
         record(&t("aa", Dir::Up, 500, 5, false));

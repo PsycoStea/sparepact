@@ -6,8 +6,8 @@
 use std::{cell::Cell, collections::HashSet, fs, path::Path, time::UNIX_EPOCH};
 
 use sparepact_backup::{
-    BackupOptions, BlockKind, BlockListing, BlockSink, BlockStore, DEFAULT_RETENTION_SECS, Kind, LocalIndex, Node,
-    PruneStats, Repo, SnapshotRef, TreeReader, backup, prune, referenced_blocks,
+    BackupOptions, BlockKind, BlockListing, BlockSink, BlockStore, DEFAULT_RETENTION_SECS, Kind, Known, LocalIndex, Node,
+    PruneStats, Repo, SnapshotIndex, SnapshotRef, TreeReader, backup, prune, prune_known, referenced_blocks,
     store::{BlockId, parse_block_id},
 };
 use sparepact_core::{DecodeReport, EncodeOptions, MasterKey};
@@ -267,9 +267,9 @@ fn an_unreadable_last_complete_header_keeps_it_and_its_blocks() {
     let p = p.unwrap();
     assert!(ids(&f.repo).contains(&f.complete.id), "C was removed");
     assert_eq!(thesis_left(&f), f.thesis_blocks.len(), "C's blocks were deleted");
-    assert_eq!(ids(&f.repo), before, "nothing of the folder is removed this run");
+    assert_eq!(ids(&f.repo), [before[0].clone(), before.last().unwrap().clone()], "C, which nobody can place now, and the newest");
     assert_eq!(stored(&f.repo), blocks, "no block is deleted this run");
-    assert_eq!((p.snapshots_removed, p.blocks_removed), (0, 0));
+    assert_eq!(p.blocks_removed, 0);
     assert_eq!((p.folders_unreadable, p.headers_unreadable), (1, 1));
 }
 
@@ -287,12 +287,12 @@ fn trimming_with_an_unreadable_last_complete_header_keeps_it_and_its_blocks() {
     assert!(ids(&f.repo).contains(&f.complete.id), "C was removed");
     assert_eq!(thesis_left(&f), f.thesis_blocks.len(), "C's blocks were deleted");
     assert!(stored(&f.repo).contains(&f.complete.header.block));
-    assert_eq!(ids(&f.repo), before);
+    assert_eq!(ids(&f.repo), [before[0].clone(), before.last().unwrap().clone()]);
     assert_eq!(p.folders_unreadable, 1);
 }
 
 #[test]
-fn an_unreadable_checkpoint_between_keeps_the_whole_folder() {
+fn an_unreadable_checkpoint_between_is_kept_and_so_is_the_complete_backup() {
     // [C, .., P unreadable, .., newest]: P might be the latest complete
     // backup for all prune can tell. Reading it as complete (map_or(true))
     // would keep P and remove C; reading it as partial removes P.
@@ -311,8 +311,8 @@ fn an_unreadable_checkpoint_between_keeps_the_whole_folder() {
     assert!(ids(&f.repo).contains(&lone.id), "the unreadable checkpoint was removed");
     let have = stored(&f.repo);
     assert!(needs.iter().all(|b| have.contains(b)), "the unreadable checkpoint's blocks were deleted");
-    assert_eq!(ids(&f.repo), before);
-    assert_eq!((p.snapshots_removed, p.blocks_removed, p.folders_unreadable), (0, 0, 1));
+    assert_eq!(ids(&f.repo), [before[0].clone(), lone.id.clone(), before.last().unwrap().clone()], "the checkpoints others replaced go");
+    assert_eq!((p.blocks_removed, p.folders_unreadable), (0, 1));
 }
 
 #[test]
@@ -327,31 +327,100 @@ fn a_checkpoint_reusing_the_unreadable_header_block_deletes_nothing() {
     let blocks = stored(&f.repo);
     let (p, _) = faulty_prune(&f, &f.complete.header.block, DEFAULT_RETENTION_SECS, t + 16 * DAY);
     report("BOUNDARY", &f, &p);
-    assert_eq!(ids(&f.repo), before);
+    assert!(ids(&f.repo).contains(&f.complete.id) && ids(&f.repo).contains(before.last().unwrap()));
     assert_eq!(stored(&f.repo), blocks);
     assert_eq!(p.unwrap().folders_unreadable, 1);
 }
 
 #[test]
-fn an_unreadable_header_older_than_a_newer_complete_backup_doesnt_hold_the_folder() {
-    // Only the headers down to the newest complete backup decide what is
-    // kept, so one that stays unreadable for good (all its pieces lost)
-    // stops holding its folder once a newer backup completes.
+fn an_unreadable_header_nobody_can_place_is_kept() {
+    // It doesn't say which computer made it, and it may be another one's
+    // only backup of this path (roadmap P16.8). The rest goes as usual; it
+    // goes itself once it reads again.
     let t = now0();
     let f = fixture(t, false);
     let (newest, h, _) = backup(&f.repo, &f.key, &f.src(), &opts(), t + 7200).unwrap();
     assert!(!h.partial);
     let snaps = f.repo.snapshots().unwrap();
     let lone = lone_checkpoint(&f, &snaps);
-    let n = snaps.len();
+    let needs = referenced_blocks(&f.repo, &f.key, &lone).unwrap();
     let (p, hits) = faulty_prune(&f, &lone.header.block, DEFAULT_RETENTION_SECS, t + 16 * DAY);
     report(&format!("FAULT-OLD ({} unreadable, newest complete {})", lone.id, newest.id), &f, &p);
     println!("  refused reads: {hits}");
     let p = p.unwrap();
-    assert_eq!(ids(&f.repo), vec![newest.id.clone()], "the folder pruned as usual");
-    assert_eq!(p.snapshots_removed, n - 1);
-    assert_eq!((p.folders_unreadable, p.headers_unreadable), (0, 0));
+    assert_eq!(ids(&f.repo), [lone.id.clone(), newest.id.clone()]);
+    let have = stored(&f.repo);
+    assert!(needs.iter().all(|b| have.contains(b)));
+    assert_eq!((p.blocks_removed, p.folders_unreadable, p.headers_unreadable), (0, 1, 1));
+    let p = prune(&f.repo, &f.key, DEFAULT_RETENTION_SECS, t + 16 * DAY).unwrap();
+    assert_eq!(ids(&f.repo), vec![newest.id.clone()], "readable again: pruned as usual");
+    assert!(p.blocks_removed > 0);
     assert_eq!(thesis_left(&f), f.thesis_blocks.len(), "the newest backup has thesis.bin too");
+}
+
+/// Prune with `bad` lost for good, and what earlier prunes read.
+fn prune_without(f: &Fx, bad: &str, at: i64, known: &mut Known) -> PruneStats {
+    let idx = LocalIndex::open(f.tmp.path().join("repo").join("snapshots")).unwrap();
+    let r = Repo::new(Unreachable { inner: f.repo.store(), bad: parse_block_id(bad).unwrap(), hits: Cell::new(0) }, idx);
+    prune_known(&r, &f.key, DEFAULT_RETENTION_SECS, at, known).unwrap()
+}
+
+/// A header that is lost for good, but was read before: it goes when its own
+/// computer has replaced it, and the cleanup of the account goes on. While
+/// it is the newest it stays, and since when the cleanup is held back is
+/// known.
+#[test]
+fn a_lost_header_that_was_read_before_doesnt_stop_the_cleanup_for_ever() {
+    let t = now0();
+    let f = fixture(t, false);
+    let mut known = Known::default();
+    prune_known(&f.repo, &f.key, DEFAULT_RETENTION_SECS, t + DAY, &mut known).unwrap();
+    // C is the last complete one: kept, whatever happens to its header.
+    let p = prune_without(&f, &f.complete.header.block, t + 20 * DAY, &mut known);
+    assert!(ids(&f.repo).contains(&f.complete.id) && thesis_left(&f) == f.thesis_blocks.len());
+    assert_eq!((p.blocks_removed, known.stuck_since), (0, Some(t + 20 * DAY)));
+    prune_without(&f, &f.complete.header.block, t + 25 * DAY, &mut known);
+    assert_eq!(known.stuck_since, Some(t + 20 * DAY), "since the first time");
+    // A new complete backup replaces it.
+    let idx = LocalIndex::open(f.tmp.path().join("repo").join("snapshots")).unwrap();
+    let lost = Repo::new(Unreachable { inner: f.repo.store(), bad: parse_block_id(&f.complete.header.block).unwrap(), hits: Cell::new(0) }, idx);
+    let (newest, _, _) = backup(&lost, &f.key, &f.src(), &opts(), t + 26 * DAY).unwrap();
+    let p = prune_without(&f, &f.complete.header.block, t + 41 * DAY, &mut known);
+    assert_eq!(ids(&f.repo), vec![newest.id.clone()]);
+    assert_eq!((p.headers_unreadable, known.stuck_since), (0, None));
+    assert!(p.blocks_removed > 0, "and the cleanup deletes stored data again");
+}
+
+/// The same loss, but it is another computer's: known, and never replaced by
+/// this one's. And a list that names another time for it isn't believed.
+#[test]
+fn a_lost_header_of_another_computer_is_never_replaced_by_this_ones() {
+    let t = now0();
+    let f = fixture(t, false);
+    let theirs = BackupOptions { device: Some("laptop".into()), ..opts() };
+    put(&f.src(), "laptop.txt", b"only the laptop has this");
+    let (other, _, _) = backup(&f.repo, &f.key, &f.src(), &theirs, t + 7200).unwrap();
+    let mut known = Known::default();
+    prune_known(&f.repo, &f.key, DEFAULT_RETENTION_SECS, t + DAY, &mut known).unwrap();
+    fs::remove_file(f.src().join("laptop.txt")).unwrap();
+    backup(&f.repo, &f.key, &f.src(), &opts(), t + 2 * DAY).unwrap();
+    for day in [20, 60, 400] {
+        let p = prune_without(&f, &other.header.block, t + day * DAY, &mut known);
+        assert!(ids(&f.repo).contains(&other.id), "day {day}");
+        assert_eq!(p.blocks_removed, 0);
+    }
+    // The newest complete one, listed as if it were older than the one it
+    // replaced: out of place, it would count as replaced itself.
+    let f = fixture(t, false);
+    let (newest, _, _) = backup(&f.repo, &f.key, &f.src(), &opts(), t + 7200).unwrap();
+    assert_ne!(newest.header.block, f.complete.header.block);
+    let mut known = Known::default();
+    prune_known(&f.repo, &f.key, 1000 * DAY, t + 2 * DAY, &mut known).unwrap();
+    f.repo.delete_snapshot(&newest).unwrap();
+    let moved = SnapshotRef { created: f.complete.created - 5, ..newest.clone() };
+    LocalIndex::open(f.tmp.path().join("repo").join("snapshots")).unwrap().save(&moved).unwrap();
+    prune_without(&f, &newest.header.block, t + 400 * DAY, &mut known);
+    assert!(ids(&f.repo).contains(&newest.id), "not listed as it was read: kept");
 }
 
 /// A second folder, Pictures: a complete backup at `t` with a.bin and
@@ -374,6 +443,44 @@ fn pictures(f: &Fx, t: i64) -> (SnapshotRef, SnapshotRef, Vec<String>) {
     (first, second, only_b)
 }
 
+/// The newest backup's header is lost for good, though earlier prunes read
+/// it: the older one that can still be read is the last usable one. It stays
+/// as long as no readable backup completes after it, whatever the retention.
+#[test]
+fn a_lost_newer_backup_never_replaces_one_that_can_be_read() {
+    for keep in [DEFAULT_RETENTION_SECS, 0] {
+        let t = now0();
+        let f = fixture(t, false);
+        let (first, second, only_b) = pictures(&f, t);
+        let mut known = Known::default();
+        prune_known(&f.repo, &f.key, 1000 * DAY, t + DAY, &mut known).unwrap();
+        let idx = || LocalIndex::open(f.tmp.path().join("repo").join("snapshots")).unwrap();
+        let bad = parse_block_id(&second.header.block).unwrap();
+        let lost = Repo::new(Unreachable { inner: f.repo.store(), bad, hits: Cell::new(0) }, idx());
+        for day in [20, 60, 400] {
+            prune_known(&lost, &f.key, keep, t + day * DAY, &mut known).unwrap();
+            let left = ids(&f.repo);
+            assert!(left.contains(&first.id) && left.contains(&second.id), "keep {keep}, day {day}");
+        }
+        // No plan either while it can't be read.
+        assert!(sparepact_backup::trim::Survey::read(&lost, &f.key).is_err());
+        let have = stored(&f.repo);
+        assert!(only_b.iter().all(|b| have.contains(b)));
+        let out = f.tmp.path().join("out");
+        let h = f.repo.load_header(&f.key, &first).unwrap();
+        let s = sparepact_backup::restore(&lost, &f.key, &h, &out, None).unwrap();
+        assert!(s.failed.is_empty() && out.join("b.bin").exists(), "it can still be restored");
+
+        // A new complete backup, readable: both go in their time.
+        let src = f.tmp.path().join("Pictures");
+        put(&src, "c.bin", b"new");
+        let (third, _, _) = backup(&lost, &f.key, &src, &opts(), t + 401 * DAY).unwrap();
+        prune_known(&lost, &f.key, keep, t + 500 * DAY, &mut known).unwrap();
+        let left = ids(&f.repo);
+        assert!(left.contains(&third.id) && !left.contains(&first.id) && !left.contains(&second.id), "keep {keep}: {left:?}");
+    }
+}
+
 #[test]
 fn another_folder_still_prunes_beside_an_unreadable_one_but_no_block_is_deleted() {
     let t = now0();
@@ -388,13 +495,12 @@ fn another_folder_still_prunes_beside_an_unreadable_one_but_no_block_is_deleted(
     assert!(only_b.iter().all(|b| have.contains(b)), "blocks were swept with a header unread");
     let left = ids(&f.repo);
     assert!(!left.contains(&old.id) && left.contains(&newer.id), "Pictures' replaced version is removed as usual");
-    assert_eq!((p.snapshots_removed, p.blocks_removed, p.folders_unreadable), (1, 0, 1));
+    assert_eq!((p.blocks_removed, p.folders_unreadable), (0, 1));
 }
 
 #[test]
 fn an_unreadable_kept_older_version_holds_back_the_block_sweep() {
-    // Pictures' first version is still within 30 days' retention, so it is
-    // kept, and the newer complete one means its header decides nothing.
+    // Pictures' first version is still within 30 days' retention.
     // Its blocks, past the 24 h grace, must not be swept while its tree
     // can't be read.
     let t = now0();
@@ -409,5 +515,5 @@ fn an_unreadable_kept_older_version_holds_back_the_block_sweep() {
     assert!(only_b.iter().all(|b| have.contains(b)), "the unread version's blocks were swept");
     let left = ids(&f.repo);
     assert!(left.contains(&old.id) && left.contains(&newer.id));
-    assert_eq!((p.blocks_removed, p.folders_unreadable, p.headers_unreadable), (0, 0, 1));
+    assert_eq!((p.blocks_removed, p.folders_unreadable, p.headers_unreadable), (0, 1, 1));
 }

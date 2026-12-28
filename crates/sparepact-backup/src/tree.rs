@@ -169,12 +169,75 @@ pub struct SnapshotHeader {
     /// part of the folder is in it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub partial: bool,
-    /// The device that wrote the snapshot. Repack only rewrites a folder
-    /// whose every snapshot this device wrote: two devices backing up the
-    /// same path share one folder history (research/repack.md). Absent
-    /// from older agents' snapshots.
+    /// The device that wrote the snapshot. Two devices backing up the same
+    /// path share a folder tag but not a history: prune and the restore
+    /// pages keep them apart by this, and repack only rewrites a folder whose
+    /// every snapshot this device wrote (research/repack.md). Absent from
+    /// older agents' snapshots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<String>,
+    /// Shows that a holder of the master key wrote this header
+    /// ([`header_proof`]). Everything on the network is encrypted with a key
+    /// from the same master key, a backed-up file's bytes too: without this,
+    /// a coordinator could point a snapshot at a file made to look like a
+    /// header (roadmap P16.2). Absent from older agents' snapshots, and lost
+    /// when one of them rewrites the header.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof: Option<String>,
+}
+
+const PROOF_CONTEXT: &str = "sparepact 2026-12-26 snapshot header proof v1";
+
+impl SnapshotHeader {
+    /// The header with its proof.
+    pub(crate) fn proven(mut self, key: &MasterKey) -> Result<Self> {
+        self.proof = None;
+        self.proof = Some(header_proof(key, &serde_json::to_value(&self)?));
+        Ok(self)
+    }
+}
+
+/// The proof of a header given as JSON: a keyed BLAKE3 over every field but
+/// `proof`, names sorted, without spaces. Taken from the JSON as stored, not
+/// from the fields this version knows, so a later version can add fields
+/// without older ones calling its backups false.
+pub(crate) fn header_proof(key: &MasterKey, header: &serde_json::Value) -> String {
+    fn write(v: &serde_json::Value, out: &mut String) {
+        match v {
+            serde_json::Value::Object(m) => {
+                let mut names: Vec<&String> = m.keys().collect();
+                names.sort();
+                out.push('{');
+                for (i, n) in names.into_iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&serde_json::Value::from(n.as_str()).to_string());
+                    out.push(':');
+                    write(&m[n], out);
+                }
+                out.push('}');
+            }
+            serde_json::Value::Array(a) => {
+                out.push('[');
+                for (i, x) in a.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    write(x, out);
+                }
+                out.push(']');
+            }
+            other => out.push_str(&other.to_string()),
+        }
+    }
+    let mut v = header.clone();
+    if let Some(m) = v.as_object_mut() {
+        m.remove("proof");
+    }
+    let mut text = String::new();
+    write(&v, &mut text);
+    blake3::keyed_hash(&blake3::derive_key(PROOF_CONTEXT, key.as_bytes()), text.as_bytes()).to_hex().to_string()
 }
 
 /// Appends nodes to tree blocks of roughly `cap` bytes.
@@ -269,6 +332,10 @@ impl<'s> TreeReader<'s> {
     pub fn set_cache(&mut self, blocks: usize) {
         self.cache_blocks = blocks.max(1);
         self.trim();
+    }
+
+    pub(crate) fn key(&self) -> &'s MasterKey {
+        self.key
     }
 
     pub fn read<T: DeserializeOwned>(&mut self, r: &NodeRef) -> Result<T> {

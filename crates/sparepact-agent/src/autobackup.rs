@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use sparepact_backup::{
     BackupOptions, BackupStats, PruneStats, RepackOptions, RepackStats, Repo, SnapshotHeader, SnapshotRef, backup,
     hold::{self, Pending, pending},
-    prune, repack,
+    prune::{Known, prune_known}, repack,
     repo::source_tag,
 };
 use tracing::{info, warn};
@@ -33,6 +33,7 @@ use crate::{
     limits::Lane,
     netstore::{CoordIndex, NetStats, NetworkStore},
     state::{Lock, State},
+    state_file::{self, Content},
 };
 
 /// Local cache of this account's tree blocks (folder lists).
@@ -57,7 +58,29 @@ pub struct FolderConfig {
     /// Leave out the built-in junk list (OS files, caches, temp, build output).
     #[serde(default = "yes")]
     pub builtin_skips: bool,
+    /// Since when it isn't backed up because its backup was deleted: it no
+    /// longer fitted the space the account shares ([`crate::trim`]). Only the
+    /// user lifts it ([`resume_folder`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_by_rule: Option<i64>,
 }
+
+impl FolderConfig {
+    pub fn new(path: PathBuf) -> Self {
+        Self { path, skip: Vec::new(), builtin_skips: true, paused_by_rule: None }
+    }
+}
+
+/// Why a folder paused by the rule isn't backed up.
+pub const PAUSED: &str = "this folder isn't backed up any more: its backup was deleted because it no longer fit the space you share";
+
+/// The folders to back up: not the ones paused by the rule.
+pub fn active(folders: &[FolderConfig]) -> Vec<FolderConfig> {
+    folders.iter().filter(|f| f.paused_by_rule.is_none()).cloned().collect()
+}
+
+/// The account's repository on the network.
+pub type NetRepo = Repo<NetworkStore, CoordIndex>;
 
 fn yes() -> bool {
     true
@@ -150,7 +173,7 @@ pub fn dedup_also(folders: &[FolderConfig], path: &Path) -> Vec<PathBuf> {
 }
 
 /// What happened to a folder's backups (in `backups.json`, by path).
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FolderStatus {
     pub last_ok: Option<i64>,
     pub last_try: Option<i64>,
@@ -197,16 +220,104 @@ impl Statuses {
         state.dir.join("backups.json")
     }
 
+    /// To look at only: when it can't be read, what this process knows.
     pub fn load(state: &State) -> Self {
-        fs::read(Self::path(state)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+        Self::read(state).unwrap_or_else(|_| {
+            let all = UNREADABLE.lock().unwrap_or_else(|p| p.into_inner());
+            all.get(&state.dir).and_then(|u| u.instead.clone()).unwrap_or_default()
+        })
+    }
+
+    /// For a change that is saved. Gone or damaged, it starts empty; an
+    /// error: it can't be read now, and mustn't be written over.
+    pub fn read(state: &State) -> Result<Self> {
+        Ok(match state_file::read(&Self::path(state))? {
+            Content::Good(s) => s,
+            Content::None | Content::Damaged => Self::default(),
+        })
     }
 
     pub fn save(&self, state: &State) -> Result<()> {
-        let tmp = state.dir.join("backups.json.tmp");
-        fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
-        fs::rename(tmp, Self::path(state))?;
-        Ok(())
+        Ok(state_file::replace(&Self::path(state), &serde_json::to_vec_pretty(self)?)?)
     }
+}
+
+/// `backups.json` can't be read, by state folder.
+static UNREADABLE: Mutex<BTreeMap<PathBuf, Unreadable>> = Mutex::new(BTreeMap::new());
+
+#[derive(Default)]
+struct Unreadable {
+    since: i64,
+    /// It can't be moved aside either: kept in memory instead.
+    instead: Option<Statuses>,
+}
+
+/// Then backups go on without it: a program that has a file for itself lets
+/// go of it sooner than that.
+const UNREADABLE_SECS: i64 = 3600;
+
+/// The statuses for a pass of the service. While they can't be read it is an
+/// error, but not for ever: backups that stop because of their own notes would
+/// be worse than notes that start again.
+fn statuses_for_pass(state: &State, t: i64) -> Result<Statuses> {
+    let read = Statuses::read(state);
+    let mut all = UNREADABLE.lock().unwrap_or_else(|p| p.into_inner());
+    let e = match read {
+        Ok(s) => {
+            let Some(Unreadable { since, instead: Some(i) }) = all.remove(&state.dir) else { return Ok(s) };
+            // Written at once: this pass may have nothing else to save.
+            if let Err(e) = i.save(state) {
+                warn!("{e:#}: tried again at the next pass");
+                all.insert(state.dir.clone(), Unreadable { since, instead: Some(i.clone()) });
+            }
+            return Ok(i);
+        }
+        Err(e) => e,
+    };
+    let u = all.entry(state.dir.clone()).or_insert(Unreadable { since: t, instead: None });
+    u.since = u.since.min(t);
+    if t - u.since < UNREADABLE_SECS {
+        return Err(e);
+    }
+    let first = u.instead.is_none();
+    let instead = u.instead.get_or_insert_default().clone();
+    let moved = fs::rename(Statuses::path(state), state.dir.join(format!("backups.json.unreadable-{t}"))).is_ok();
+    if moved {
+        all.remove(&state.dir);
+    }
+    drop(all);
+    if first || moved {
+        let then = if moved { "started a new one, and kept the old one beside it" } else { "backs up without noting it" };
+        warn!("{e:#}: going on without it");
+        crate::activity::note(&state.dir, crate::activity::WARN, &format!("Sparepact couldn't read its own file backups.json for an hour. It {then}"));
+    }
+    Ok(instead)
+}
+
+/// Saves the statuses of a pass, or keeps them in memory while the file can
+/// neither be read nor moved.
+fn save_pass(state: &State, s: &Statuses) -> Result<()> {
+    if let Some(u) = UNREADABLE.lock().unwrap_or_else(|p| p.into_inner()).get_mut(&state.dir)
+        && u.instead.is_some()
+    {
+        u.instead = Some(s.clone());
+        return Ok(());
+    }
+    s.save(state)
+}
+
+/// What the user should know while `backups.json` can't be read.
+pub fn trouble(state: &State) -> Option<String> {
+    Statuses::read(state).err()?;
+    Some(format!(
+        "Sparepact can't read its own file backups.json, so what it shows about your backups may be out of date. Automatic backups wait for it for up to an hour, then go on without it. If this stays, check that no other program uses {}, and that this computer's user may read it.",
+        Statuses::path(state).display()
+    ))
+}
+
+#[cfg(test)]
+pub(crate) fn unreadable_since(dir: &Path, t: i64) {
+    UNREADABLE.lock().unwrap().entry(dir.to_path_buf()).or_default().since = t;
 }
 
 pub fn now() -> i64 {
@@ -228,11 +339,54 @@ pub fn shown_path(p: &Path) -> String {
     }
 }
 
-/// Whether `given` (as typed, or copied from `status`) names the folder
-/// `stored`: the same path, or the same once Windows' prefix is dropped (a
-/// folder that's gone can't be canonicalized back to it).
-fn same_folder(stored: &Path, given: &Path) -> bool {
-    stored == given || shown_path(stored) == shown_path(given)
+/// The configured folder that `given` (as typed, or copied from `status`)
+/// names. The same path counts first, as given or as the disk has it, with or
+/// without Windows' prefix (a folder that's gone can't be canonicalized back
+/// to it). Then one that differs only in case or Unicode form, if it is the
+/// same folder: renamed like that, it is still found under its stored name on
+/// a disk that ignores the difference, and only there.
+pub fn find_folder(folders: &[FolderConfig], given: &Path) -> Option<usize> {
+    find_folder_on(folders, given, cfg!(any(windows, target_os = "macos")))
+}
+
+/// `ignores`: whether the disks of this system usually ignore case and Unicode
+/// form, for a folder that isn't there to look at.
+fn find_folder_on(folders: &[FolderConfig], given: &Path, ignores: bool) -> Option<usize> {
+    let real = given.canonicalize();
+    let same = |a: &Path, b: &Path| a == b || shown_path(a) == shown_path(b);
+    let exact = |p: &Path| folders.iter().position(|f| same(&f.path, p));
+    if let Some(i) = exact(given).or_else(|| exact(real.as_deref().ok()?)) {
+        return Some(i);
+    }
+    let folded = |f: &&FolderConfig| {
+        let names = [Some(given), real.as_deref().ok()];
+        names.into_iter().flatten().any(|p| sparepact_backup::names::same_folded(&shown_path(&f.path), &shown_path(p)))
+    };
+    let there = |f: &FolderConfig| match (&real, f.path.canonicalize()) {
+        (Ok(a), Ok(b)) => same(a, &b) || same_file(a, &b),
+        (Err(_), Err(_)) => ignores,
+        _ => false,
+    };
+    let mut found = folders.iter().enumerate().filter(|(_, f)| folded(f) && there(f));
+    match (found.next(), found.next()) {
+        (Some((i, _)), None) => Some(i),
+        _ => None,
+    }
+}
+
+/// One folder by two names.
+fn same_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let id = |p: &Path| fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
+        id(a).is_some() && id(a) == id(b)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (a, b);
+        false
+    }
 }
 
 /// The account's repository on the network, with its own endpoint (close it
@@ -404,6 +558,10 @@ pub async fn run_or_hold(
         Some(w) => lock_waiting(state, w).await?,
         None => state.lock("backup")?,
     };
+    // As it is now: an order may have paused the folder while this waited.
+    if State::load(&state.dir)?.config.folders.iter().any(|x| x.path == f.path && x.paused_by_rule.is_some()) {
+        bail!("{PAUSED}");
+    }
     let (started, timer) = (now(), Instant::now());
     let (repo, ep) = open_repo(state, Lane::Own).await?;
     let key = state.master_key()?;
@@ -483,14 +641,14 @@ pub async fn prune_now(
     let (repo, ep) = open_repo(state, Lane::Own).await?;
     let key = state.master_key()?;
     let waits = repack_waits_for(state).await;
-    let journal = Journal::new(&state.dir);
+    let dir = state.dir.clone();
     let mut opts = repack_options(state, &key);
     opts.headroom = standing.map(repack_headroom);
     // Owned for the blocking task: the folders as they are now.
     let st = State::load(&state.dir)?;
     let p = tokio::task::spawn_blocking(move || {
         let _lock = lock;
-        let (p, r) = prune_and_repack(&repo, &key, keep_days, &opts, waits, &journal)?;
+        let (p, r) = prune_and_repack(&repo, &key, keep_days, &opts, waits, &dir)?;
         let n = devices.and_then(|d| count_forgettable(&repo, &key, &st, &d).ok());
         Ok((p, r, n))
     })
@@ -501,15 +659,16 @@ pub async fn prune_now(
 
 /// Prune, then repack; the journal forgets what they removed. Holds no lock
 /// itself: the caller has the backup/prune lock.
-fn prune_and_repack(
+pub(crate) fn prune_and_repack(
     repo: &Repo<NetworkStore, CoordIndex>,
     key: &sparepact_core::MasterKey,
     keep_days: i64,
     opts: &RepackOptions,
     waits: Result<Option<String>>,
-    journal: &Journal,
+    dir: &Path,
 ) -> Result<(PruneStats, Result<RepackStats>)> {
-    let p = prune(repo, key, keep_days * 86_400, now())?;
+    let journal = Journal::new(dir);
+    let p = prune_remembering(repo, key, keep_days * 86_400, dir)?;
     let r = run_repack(repo, key, opts, waits);
     if let Err(e) = journal.compact() {
         warn!("couldn't compact the commit journal: {e:#}");
@@ -517,19 +676,49 @@ fn prune_and_repack(
     Ok((p, r))
 }
 
+/// What earlier cleanups read of the account's backups.
+const KNOWN_FILE: &str = "known-backups.json";
+
+/// [`prune`], remembering what it reads for when it can't be read any more.
+pub fn prune_remembering(repo: &NetRepo, key: &sparepact_core::MasterKey, keep_secs: i64, dir: &Path) -> Result<PruneStats> {
+    // Only ever lets more go that is replaced for certain: damaged or gone,
+    // it starts empty. Not readable now, this run goes without, and leaves
+    // the file as it is.
+    let file = dir.join(KNOWN_FILE);
+    let read = state_file::read::<Known>(&file);
+    let keep = read.is_err();
+    let mut known = if let Ok(Content::Good(k)) = read { k } else { Known::default() };
+    let r = prune_known(repo, key, keep_secs, now(), &mut known);
+    if !keep && let Err(e) = serde_json::to_vec(&known).map_err(std::io::Error::from).and_then(|b| state_file::replace(&file, &b)) {
+        warn!("saving what is known of the backups: {e:#}");
+    }
+    let p = r?;
+    if p.unmarked > 0 {
+        info!(backups = p.unmarked, "kept backups that don't say which computer made them (before 0.2.25)");
+    }
+    Ok(p)
+}
+
+/// For how many days every cleanup has left the stored data alone.
+fn stuck_days(dir: &Path) -> i64 {
+    let known = if let Ok(Content::Good(k)) = state_file::read::<Known>(&dir.join(KNOWN_FILE)) { k } else { Known::default() };
+    known.stuck_since.map_or(0, |s| (now() - s) / 86_400)
+}
+
 /// What a cleanup left alone because backup details couldn't be read just
 /// now (security audit run 5, R5-F2), for the activity list. `None` when
 /// everything could be read.
-pub fn prune_trouble(p: &PruneStats) -> Option<String> {
+pub fn prune_trouble(p: &PruneStats, days: i64) -> Option<String> {
     if p.headers_unreadable == 0 {
         return None;
     }
-    let folders = match p.folders_unreadable {
+    let since = match days {
         0 => String::new(),
-        n => format!(", and kept every version of {n} folder(s)"),
+        1 => ", for a day now".into(),
+        n => format!(", for {n} days now"),
     };
     Some(format!(
-        "Cleanup couldn't read {} backup version(s) just now, so it deleted no stored data{folders}. It tries again tomorrow.",
+        "Cleanup couldn't read {} backup version(s), so it deleted no stored data{since}. It tries again tomorrow.",
         p.headers_unreadable
     ))
 }
@@ -537,15 +726,15 @@ pub fn prune_trouble(p: &PruneStats) -> Option<String> {
 /// Days of replaced versions the cleanup keeps: the account's retention, or
 /// none when over the allowance past the grace period (credit.md decision
 /// 4: only every folder's latest backup is kept).
-pub fn prune_days(st: Option<&sparepact_protocol::Standing>) -> i64 {
-    if trimming(st) { 0 } else { keep_days(st.map_or(1, |s| s.stars)) }
+pub fn prune_days(dir: &Path, st: Option<&sparepact_protocol::Standing>) -> i64 {
+    if trimming(dir, st) { 0 } else { keep_days(st.map_or(1, |s| s.stars)) }
 }
 
 /// Over the allowance past the grace period, with credit enforced. Never
 /// when the coordinator only shows the allowance (it then sends no
 /// grace_ends either; this guards against one that does).
-fn trimming(st: Option<&sparepact_protocol::Standing>) -> bool {
-    st.is_some_and(|s| s.credit_enforced != Some(false) && s.grace_ends.is_some_and(|g| g <= now()) && s.used_bytes > s.allowance_bytes)
+fn trimming(dir: &Path, st: Option<&sparepact_protocol::Standing>) -> bool {
+    !crate::shortfall::may_be_open(dir) && st.is_some_and(|s| s.credit_enforced != Some(false) && s.grace_ends.is_some_and(|g| g <= now()) && s.used_bytes > s.allowance_bytes)
 }
 
 /// The account's current devices (a removed one isn't listed).
@@ -553,7 +742,7 @@ pub async fn account_devices(state: &State) -> Result<HashSet<String>> {
     Ok(device_ids(&device_list(state).await?))
 }
 
-async fn device_list(state: &State) -> Result<sparepact_protocol::DeviceList> {
+pub(crate) async fn device_list(state: &State) -> Result<sparepact_protocol::DeviceList> {
     let coord = Coordinator::for_state(state)?;
     coord.get("/v0/devices").await.context("listing the account's devices")
 }
@@ -581,9 +770,9 @@ fn forget_devices_in(list: &sparepact_protocol::DeviceList, me: &str) -> Result<
 /// Versions kept by the cleanup after a delete: the account's retention,
 /// or the longest when the standing isn't known (never delete what the
 /// daily cleanup would keep).
-pub fn forget_keep_days(st: Option<&sparepact_protocol::Standing>) -> i64 {
+pub fn forget_keep_days(dir: &Path, st: Option<&sparepact_protocol::Standing>) -> i64 {
     match st {
-        Some(_) => prune_days(st),
+        Some(_) => prune_days(dir, st),
         None => LONGEST_KEEP_DAYS,
     }
 }
@@ -635,11 +824,16 @@ pub fn may_forget(state: &State, source: &str, device: Option<&str>, devices: &H
 /// A configured folder is `source` as its backups name it (canonical; on
 /// Windows with or without the `\\?\` prefix, as when its drive is away).
 fn backed_up_here(state: &State, source: &str) -> bool {
+    state.config.folders.iter().any(|f| f.paused_by_rule.is_none() && is_source(&f.path, source))
+}
+
+pub(crate) fn is_source(path: &Path, source: &str) -> bool {
     let bare = |p: &str| p.strip_prefix(r"\\?\").unwrap_or(p).to_string();
-    state.config.folders.iter().any(|f| {
-        let p = f.path.canonicalize().unwrap_or_else(|_| f.path.clone());
-        bare(&p.to_string_lossy()) == bare(source) || bare(&f.path.to_string_lossy()) == bare(source)
-    })
+    // As it is called on disk now, which is what its backups are named after.
+    // The stored name only when it isn't there: after a rename in case only
+    // the backups under the old name are another history.
+    let p = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    bare(&p.to_string_lossy()) == bare(source)
 }
 
 /// How many backed-up folders (path and device) this device could delete.
@@ -688,10 +882,9 @@ pub async fn forget_folder_now(state: &State, snapshot: &str, standing: Option<&
     let key = fresh.master_key()?;
     // Every backing-up device is new enough (checked above), so repack may run.
     let waits = Ok(None);
-    let journal = Journal::new(&fresh.dir);
     let mut opts = repack_options(&fresh, &key);
     opts.headroom = standing.map(repack_headroom);
-    let keep = forget_keep_days(standing);
+    let keep = forget_keep_days(&state.dir, standing);
     let id = snapshot.to_string();
     let r = tokio::task::spawn_blocking(move || {
         let _lock = lock;
@@ -700,7 +893,7 @@ pub async fn forget_folder_now(state: &State, snapshot: &str, standing: Option<&
             bail!("{}", cant_forget_text(&why, None));
         }
         let versions = sparepact_backup::forget_folder(&repo, &key, &h.source, h.device.as_deref())?;
-        let (prune, repack) = prune_and_repack(&repo, &key, keep, &opts, waits, &journal)?;
+        let (prune, repack) = prune_and_repack(&repo, &key, keep, &opts, waits, &fresh.dir)?;
         if let Ok(n) = count_forgettable(&repo, &key, &fresh, &devices) {
             save_forgettable(&fresh.dir, n);
         }
@@ -944,6 +1137,10 @@ pub async fn scheduler(dir: PathBuf, standing: SharedStanding) {
                 warn!("recovery: {e:#}");
             }
         }
+        // What no longer fits goes before the next backups.
+        if let Err(e) = crate::trim::work(&dir, &standing).await {
+            warn!("backups that don't fit: {e:#}");
+        }
         if let Err(e) = tick(&dir, &standing).await {
             warn!("automatic backup: {e:#}");
         }
@@ -963,7 +1160,12 @@ async fn claim_if_recovering(dir: &Path) -> Result<()> {
         return Ok(());
     }
     let coord = Coordinator::for_state(&state)?;
-    if coord.health().await?.recovery_until.is_none_or(|u| u <= now()) || Journal::new(&state.dir).live().is_empty() {
+    if coord.health().await?.recovery_until.is_none_or(|u| u <= now()) {
+        return Ok(());
+    }
+    // Nothing is deleted for a week from here (trim.rs).
+    crate::trim::recovery_seen(dir);
+    if Journal::new(&state.dir).live().is_empty() {
         return Ok(());
     }
     // A backup or prune running now claims for itself (or next time).
@@ -979,7 +1181,10 @@ async fn claim_if_recovering(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn tick(dir: &Path, standing: &SharedStanding) -> Result<()> {
+pub(crate) async fn tick(dir: &Path, standing: &SharedStanding) -> Result<()> {
+    if let Err(e) = follow_renamed(&State::load(dir).context("reading this device's state")?) {
+        warn!("noting how folders are spelled now: {e:#}");
+    }
     let mut ran = false;
     let mut seen = HashSet::new();
     let (state, mut statuses) = loop {
@@ -987,7 +1192,7 @@ async fn tick(dir: &Path, standing: &SharedStanding) -> Result<()> {
         // during the pass, and a manual run may have recorded its outcome.
         let state = State::load(dir).context("reading this device's state")?;
         let interval = state.config.backup_interval_secs.unwrap_or(DEFAULT_INTERVAL_SECS);
-        let mut statuses = Statuses::load(&state);
+        let mut statuses = statuses_for_pass(&state, now())?;
         statuses.folders.retain(|k, _| state.config.folders.iter().any(|f| folder_key(&f.path) == *k));
         // Also done when it's set, but this pass's save would undo that.
         apply_interval(&mut statuses, interval);
@@ -1016,7 +1221,7 @@ async fn tick(dir: &Path, standing: &SharedStanding) -> Result<()> {
                         "small changes held back (backed up within {} h, or once 4 MB has changed)",
                         hold::HOLD_SECS / 3600
                     );
-                    statuses.save(&state)?;
+                    save_pass(&state, &statuses)?;
                     continue;
                 }
                 Ok(Outcome::Done(r)) => Ok(*r),
@@ -1056,7 +1261,7 @@ async fn tick(dir: &Path, standing: &SharedStanding) -> Result<()> {
                 Err(_) if busy => {}
                 Err(e) => warn!(folder = %f.path.display(), "automatic backup failed: {}", plain(e)),
             }
-            statuses.save(&state)?;
+            save_pass(&state, &statuses)?;
         }
         // Warnings: stale, or failing three times in a row; at most hourly.
         let t = now();
@@ -1071,16 +1276,17 @@ async fn tick(dir: &Path, standing: &SharedStanding) -> Result<()> {
                 st.last_error.as_deref().unwrap_or("see earlier errors")
             );
             st.warned_at = Some(t);
-            statuses.save(&state)?;
+            save_pass(&state, &statuses)?;
         }
     };
     // Daily prune, after a successful run. Over the allowance past the grace
     // period (credit.md decision 4): keep no old versions or deleted files,
     // only every folder's latest backup.
     let st = standing.lock().unwrap().clone();
-    let trimming = trimming(st.as_ref());
-    if (ran || trimming) && statuses.last_prune.is_none_or(|p| now() - p >= PRUNE_EVERY_SECS) && !manual_waiting(&state) {
-        let days = prune_days(st.as_ref());
+    let trimming = trimming(&state.dir, st.as_ref());
+    let due = crate::trim::Record::of(&state, now()).is_some_and(|r| r.cleanup_due(now()));
+    if (ran || trimming || due) && statuses.last_prune.is_none_or(|p| now() - p >= PRUNE_EVERY_SECS) && !manual_waiting(&state) {
+        let days = prune_days(&state.dir, st.as_ref());
         if trimming {
             warn!("over the allowance past the grace period: trimming old versions and deleted files (latest backups are kept)");
         }
@@ -1093,7 +1299,7 @@ async fn tick(dir: &Path, standing: &SharedStanding) -> Result<()> {
                     keep_days = days, snapshots_removed = p.snapshots_removed, blocks_removed = p.blocks_removed,
                     blocks_in_use = p.blocks_pinned, "cleanup done"
                 );
-                if let Some(line) = prune_trouble(&p) {
+                if let Some(line) = prune_trouble(&p, stuck_days(&state.dir)) {
                     warn!(
                         headers_unreadable = p.headers_unreadable, folders_kept_whole = p.folders_unreadable,
                         "cleanup: {line}"
@@ -1110,7 +1316,7 @@ async fn tick(dir: &Path, standing: &SharedStanding) -> Result<()> {
                     Err(e) => warn!("repack failed (nothing lost; it tries again tomorrow): {e:#}"),
                 }
                 statuses.last_prune = Some(now());
-                statuses.save(&state)?;
+                save_pass(&state, &statuses)?;
             }
             Err(e) => warn!("cleanup failed: {e:#}"),
         }
@@ -1122,10 +1328,38 @@ async fn tick(dir: &Path, standing: &SharedStanding) -> Result<()> {
 /// folder is backed up within a minute, not after the others), then the
 /// configured order.
 fn next_folder<'a>(folders: &'a [FolderConfig], statuses: &Statuses, seen: &HashSet<PathBuf>) -> Option<&'a FolderConfig> {
-    let left = || folders.iter().filter(|f| !seen.contains(&f.path));
+    let left = || folders.iter().filter(|f| f.paused_by_rule.is_none() && !seen.contains(&f.path));
     left()
         .find(|f| statuses.folders.get(&folder_key(&f.path)).is_none_or(|s| s.last_try.is_none()))
         .or_else(|| left().next())
+}
+
+/// Folders renamed on disk in case or Unicode form only are noted as they are
+/// spelled now: their backups go by that name, also while the drive is away.
+fn follow_renamed(state: &State) -> Result<()> {
+    let renamed = |f: &FolderConfig| {
+        let real = f.path.canonicalize().ok()?;
+        let (a, b) = (shown_path(&f.path), shown_path(&real));
+        (a != b && sparepact_backup::names::same_folded(&a, &b)).then_some((f.path.clone(), real))
+    };
+    let all: Vec<_> = state.config.folders.iter().filter_map(renamed).collect();
+    if all.is_empty() {
+        return Ok(());
+    }
+    let mut statuses = Statuses::read(state)?;
+    for (old, new) in &all {
+        if let Some(s) = statuses.folders.remove(&folder_key(old)) {
+            statuses.folders.insert(folder_key(new), s);
+        }
+    }
+    state.update_saved_config(|c| {
+        for f in &mut c.folders {
+            if let Some((_, new)) = all.iter().find(|(old, _)| *old == f.path) {
+                f.path = new.clone();
+            }
+        }
+    })?;
+    statuses.save(state)
 }
 
 /// Adds a folder to back up (canonical path; no overlaps). Saves the config.
@@ -1137,35 +1371,65 @@ pub fn add_folder(state: &mut State, path: &Path, skip: Vec<String>, builtin_ski
     if !path.is_dir() {
         bail!("{} is not a folder", path.display());
     }
-    if state.config.folders.iter().any(|f| f.path == path) {
-        bail!("{} is already backed up", path.display());
+    // Renamed only in case or Unicode form, it is still the same entry.
+    if let Some(i) = find_folder(&state.config.folders, &path) {
+        // Its backup was deleted because it no longer fitted: adding it again
+        // is how a user says to back it up again.
+        if !lift(&mut state.config.folders, i) {
+            bail!("{} is already backed up", path.display());
+        }
+        let path = state.config.folders[i].path.clone();
+        state.save_config()?;
+        return Ok(path);
     }
-    if let Some(f) = state.config.folders.iter().find(|f| path.starts_with(&f.path) || f.path.starts_with(&path)) {
+    let overlaps = |f: &&FolderConfig| {
+        let real = f.path.canonicalize().unwrap_or_else(|_| f.path.clone());
+        [&f.path, &real].into_iter().any(|p| path.starts_with(p) || p.starts_with(&path))
+    };
+    if let Some(f) = state.config.folders.iter().find(overlaps) {
         bail!("{} overlaps {} (already backed up); back up one or the other", path.display(), f.path.display());
     }
-    state.config.folders.push(FolderConfig { path: path.clone(), skip, builtin_skips });
+    state.config.folders.push(FolderConfig { skip, builtin_skips, ..FolderConfig::new(path.clone()) });
     state.save_config()?;
     Ok(path)
 }
 
+/// Lifts the pause of folder `i`, and of every other entry of the same path
+/// (0.2.50 made two of a folder renamed in case only). Whether there was one.
+fn lift(folders: &mut [FolderConfig], i: usize) -> bool {
+    let path = folders[i].path.clone();
+    folders.iter_mut().filter(|f| f.path == path).fold(false, |any, f| f.paused_by_rule.take().is_some() || any)
+}
+
 /// Stops backing a folder up (its backups stay until they expire).
 pub fn remove_folder(state: &mut State, path: &Path) -> Result<()> {
-    let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    let before = state.config.folders.len();
-    state.config.folders.retain(|f| !same_folder(&f.path, &path));
-    if state.config.folders.len() == before {
+    let Some(i) = find_folder(&state.config.folders, path) else {
         bail!("{} isn't backed up", path.display());
-    }
+    };
+    state.config.folders.remove(i);
     state.save_config()
+}
+
+/// Backs a folder up again that was paused when its backup no longer fitted.
+pub fn resume_folder(state: &mut State, path: &Path) -> Result<PathBuf> {
+    let Some(i) = find_folder(&state.config.folders, path) else {
+        bail!("{} isn't backed up", path.display());
+    };
+    if !lift(&mut state.config.folders, i) {
+        bail!("{} isn't paused", path.display());
+    }
+    let path = state.config.folders[i].path.clone();
+    state.save_config()?;
+    Ok(path)
 }
 
 /// Adds (or with `remove`, removes) a folder's skip pattern; or switches the
 /// built-in list. Returns the folder's own patterns.
 pub fn set_skip(state: &mut State, path: &Path, pattern: Option<&str>, remove: bool, builtin: Option<bool>) -> Result<Vec<String>> {
-    let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    let Some(f) = state.config.folders.iter_mut().find(|f| same_folder(&f.path, &path)) else {
+    let Some(i) = find_folder(&state.config.folders, path) else {
         bail!("{} isn't backed up", path.display());
     };
+    let f = &mut state.config.folders[i];
     if let Some(p) = pattern.map(str::trim).filter(|p| !p.is_empty()) {
         if remove {
             f.skip.retain(|x| x != p);
@@ -1188,7 +1452,7 @@ pub fn set_interval(state: &mut State, minutes: u64) -> Result<()> {
     }
     state.config.backup_interval_secs = Some(minutes * 60);
     state.save_config()?;
-    let mut statuses = Statuses::load(state);
+    let mut statuses = Statuses::read(state)?;
     apply_interval(&mut statuses, minutes * 60);
     statuses.save(state)
 }
@@ -1215,14 +1479,21 @@ pub async fn run_now(
     let mut out = Vec::new();
     for f in folders {
         let outcome = run_folder(state, f, &|| waiting(&f.path)).await;
+        if outcome.as_ref().is_err_and(|e| e.to_string() == PAUSED) {
+            // Not a failure to keep trying.
+            out.push((f.path.clone(), outcome));
+            continue;
+        }
         if state.config.folders.iter().any(|c| c.path == f.path) {
             let t = now();
             let started = outcome.as_ref().map_or(t, |r| r.started);
-            let mut statuses = Statuses::load(state);
-            let st = statuses.folders.entry(folder_key(&f.path)).or_default();
-            record(st, &outcome, started, t, interval);
-            activity_for(&state.dir, &f.path, &outcome, st.failures);
-            if let Err(e) = statuses.save(state) {
+            let saved = Statuses::read(state).and_then(|mut statuses| {
+                let st = statuses.folders.entry(folder_key(&f.path)).or_default();
+                record(st, &outcome, started, t, interval);
+                activity_for(&state.dir, &f.path, &outcome, st.failures);
+                statuses.save(state)
+            });
+            if let Err(e) = saved {
                 warn!("saving backup status: {e:#}");
             }
         }
@@ -1250,12 +1521,12 @@ pub fn waiting_line(w: &Waiting, t: i64) -> String {
 
 /// Status lines for `sparepact-agent status`.
 pub fn describe(state: &State, t: i64) -> Vec<String> {
+    let mut out: Vec<String> = trouble(state).map(|w| format!("! {w}")).into_iter().collect();
     let statuses = Statuses::load(state);
     let ago = |s: i64| {
         let d = t - s;
         if d < 3600 { format!("{} min ago", d / 60) } else if d < 172_800 { format!("{} h ago", d / 3600) } else { format!("{} days ago", d / 86_400) }
     };
-    let mut out = Vec::new();
     if state.config.folders.is_empty() {
         if state.config.can_backup {
             out.push("no folders to back up yet: sparepact-agent folder add <folder>".into());
@@ -1263,6 +1534,10 @@ pub fn describe(state: &State, t: i64) -> Vec<String> {
         return out;
     }
     for f in &state.config.folders {
+        if f.paused_by_rule.is_some() {
+            out.push(format!("! {}: not backed up; its backup was deleted because it no longer fit (back it up again: sparepact-agent folder resume <path>)", shown_path(&f.path)));
+            continue;
+        }
         let st = statuses.folders.get(&folder_key(&f.path)).cloned().unwrap_or_default();
         let mut line = format!(
             "  {}  last good backup {}",
@@ -1293,20 +1568,163 @@ pub fn describe(state: &State, t: i64) -> Vec<String> {
     out
 }
 
+#[cfg(all(test, unix))]
+mod renamed_tests {
+    use std::os::unix::fs::symlink;
+
+    use super::*;
+
+    /// A link under the old name, where the disk doesn't open it by itself
+    /// (a usual Mac disk does).
+    fn stand_in(new: &Path, old: &Path) {
+        if !old.exists() {
+            symlink(new, old).unwrap();
+        }
+    }
+
+    /// A folder renamed on disk in case or Unicode form only. A disk that
+    /// ignores the difference still opens the old name; a link stands in for
+    /// that here.
+    #[test]
+    fn a_folder_renamed_in_case_only_is_still_the_same() {
+        for (old, new) in [("Reise", "REISE"), ("B\u{fc}ro", "Bu\u{308}ro")] {
+            let t = tempfile::tempdir().unwrap();
+            let home = t.path().canonicalize().unwrap();
+            let (old, new) = (home.join(old), home.join(new));
+            fs::create_dir(&old).unwrap();
+            let key = sparepact_protocol::auth::DeviceKey::generate();
+            let mut st = State::create(&home.join("state"), crate::state::tests::cfg(), &key, None).unwrap();
+            add_folder(&mut st, &old, vec![], true).unwrap();
+            fs::rename(&old, &new).unwrap();
+            stand_in(&new, &old);
+            fs::create_dir(new.join("sub")).unwrap();
+            let pause = |st: &mut State| st.config.folders[0].paused_by_rule = Some(1);
+
+            for given in [&old, &new] {
+                pause(&mut st);
+                assert_eq!(resume_folder(&mut st, given).unwrap(), old, "{given:?}");
+                set_skip(&mut st, given, Some("*.tmp"), false, None).unwrap();
+            }
+            // Added again: the same entry, with its settings, and no longer
+            // paused.
+            pause(&mut st);
+            assert_eq!(add_folder(&mut st, &new, vec![], true).unwrap(), old);
+            assert_eq!((st.config.folders.len(), st.config.folders[0].paused_by_rule, st.config.folders[0].skip.len()), (1, None, 1));
+            assert!(add_folder(&mut st, &new, vec![], true).unwrap_err().to_string().contains("already backed up"));
+            assert!(add_folder(&mut st, &new.join("sub"), vec![], true).unwrap_err().to_string().contains("overlaps"));
+            let all = st.config.folders.clone();
+            for given in [&old, &new] {
+                st.config.folders = all.clone();
+                remove_folder(&mut st, given).unwrap();
+                assert!(st.config.folders.is_empty(), "{given:?}");
+            }
+        }
+    }
+
+    /// Renamed in case only: backups under the old name aren't the folder's
+    /// any more, so they can be deleted, and an order for them pauses
+    /// nothing. The entry follows the name, with its status.
+    #[test]
+    fn a_renamed_folder_goes_by_its_new_name() {
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().canonicalize().unwrap();
+        let (old, new) = (home.join("Reise"), home.join("REISE"));
+        fs::create_dir(&new).unwrap();
+        stand_in(&new, &old);
+        let key = sparepact_protocol::auth::DeviceKey::generate();
+        let config = crate::state::Config { folders: vec![FolderConfig { skip: vec!["x".into()], ..FolderConfig::new(old.clone()) }], ..crate::state::tests::cfg() };
+        let st = State::create(&home.join("state"), config, &key, None).unwrap();
+        let status = FolderStatus { last_ok: Some(3), last_snapshot: Some("ab".into()), ..Default::default() };
+        Statuses { folders: [(folder_key(&old), status.clone())].into(), last_prune: None }.save(&st).unwrap();
+        let s = |p: &Path| p.to_string_lossy().into_owned();
+        assert!(is_source(&old, &s(&new)) && !is_source(&old, &s(&old)));
+        assert!(backed_up_here(&st, &s(&new)) && !backed_up_here(&st, &s(&old)));
+        follow_renamed(&st).unwrap();
+        let st = State::load(&st.dir).unwrap();
+        assert_eq!((&st.config.folders[0].path, st.config.folders[0].skip.len()), (&new, 1));
+        assert_eq!(Statuses::load(&st).folders, [(folder_key(&new), status)].into());
+        // Two entries of it by now: resumed together.
+        let mut two = State::load(&st.dir).unwrap();
+        two.config.folders.push(two.config.folders[0].clone());
+        two.config.folders.iter_mut().for_each(|f| f.paused_by_rule = Some(1));
+        resume_folder(&mut two, &new).unwrap();
+        assert_eq!(active(&two.config.folders).len(), 2);
+        st.save_config().unwrap();
+        // Its drive away: still under the name its backups have.
+        fs::remove_dir(&new).unwrap();
+        assert!(is_source(&st.config.folders[0].path, &s(&new)));
+        follow_renamed(&st).unwrap();
+    }
+
+    /// The file can neither be read nor moved: the pass goes on, and what it
+    /// did is known until the file is back.
+    #[test]
+    fn a_status_file_that_cant_be_moved_is_replaced_in_memory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use crate::state_file::tests::lock;
+        let t = tempfile::tempdir().unwrap();
+        let key = sparepact_protocol::auth::DeviceKey::generate();
+        let st = State::create(&t.path().join("state"), crate::state::tests::cfg(), &key, None).unwrap();
+        let with = |n: i64| Statuses { folders: BTreeMap::new(), last_prune: Some(n) };
+        with(1).save(&st).unwrap();
+        let mode = |m| fs::set_permissions(&st.dir, fs::Permissions::from_mode(m)).unwrap();
+        lock(&Statuses::path(&st), true);
+        mode(0o500);
+        assert!(statuses_for_pass(&st, 1000).is_err() && statuses_for_pass(&st, 4599).is_err());
+        assert_eq!(statuses_for_pass(&st, 4600).unwrap().last_prune, None);
+        save_pass(&st, &with(2)).unwrap();
+        assert_eq!((statuses_for_pass(&st, 4700).unwrap().last_prune, Statuses::load(&st).last_prune), (Some(2), Some(2)));
+        assert!(trouble(&st).is_some());
+        mode(0o700);
+        lock(&Statuses::path(&st), false);
+        let s = statuses_for_pass(&st, 4800).unwrap();
+        assert_eq!(Statuses::read(&st).unwrap().last_prune, Some(2), "written, also when the pass saves nothing");
+        assert_eq!((s.last_prune, trouble(&st)), (Some(2), None), "newer than the file's");
+        save_pass(&st, &s).unwrap();
+        assert_eq!(Statuses::read(&st).unwrap().last_prune, Some(2));
+    }
+
+    /// Two folders on a disk where they are two; and one that isn't there.
+    #[test]
+    fn names_that_differ_in_case_can_be_two_folders() {
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().canonicalize().unwrap();
+        let f = |n: &str| FolderConfig::new(home.join(n));
+        let folders = [f("Reise"), f("REISE"), f("Foto"), f("Film"), f("FILM")];
+        fs::create_dir(home.join("Reise")).unwrap();
+        if home.join("REISE").exists() {
+            return; // this disk can't have both (a usual Mac disk)
+        }
+        for n in ["REISE", "reise", "foto"] {
+            fs::create_dir(home.join(n)).unwrap();
+        }
+        let find = |n: &str, ignores| find_folder_on(&folders, &home.join(n), ignores);
+        for ignores in [false, true] {
+            assert_eq!((find("Reise", ignores), find("REISE", ignores)), (Some(0), Some(1)));
+            assert_eq!(find("reise", ignores), None, "a third one");
+            assert_eq!(find("foto", ignores), None, "it is there, and the stored one isn't");
+            assert_eq!(find("Film", ignores), Some(3));
+            assert_eq!(find("film", ignores), None, "either could be meant");
+        }
+        let one = [f("Away")];
+        assert_eq!(find_folder_on(&one, &home.join("AWAY"), true), Some(0));
+        assert_eq!(find_folder_on(&one, &home.join("AWAY"), false), None);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
     fn a_cleanup_that_couldnt_read_a_header_says_so() {
         let mut p = sparepact_backup::PruneStats { snapshots_removed: 3, blocks_removed: 2, ..Default::default() };
-        assert_eq!(super::prune_trouble(&p), None, "a clean run adds no line");
+        assert_eq!(super::prune_trouble(&p, 3), None, "a clean run adds no line");
         p.headers_unreadable = 1;
         p.folders_unreadable = 1;
-        let line = super::prune_trouble(&p).unwrap();
+        let line = super::prune_trouble(&p, 0).unwrap();
         assert!(line.contains("couldn't read 1 backup version(s)") && line.contains("deleted no stored data"), "{line}");
-        assert!(line.contains("kept every version of 1 folder(s)"), "{line}");
-        // A kept older version alone: folders still prune, blocks wait.
-        p.folders_unreadable = 0;
-        assert!(!super::prune_trouble(&p).unwrap().contains("folder"));
+        assert!(!line.contains("days"));
+        assert!(super::prune_trouble(&p, 12).unwrap().contains("no stored data, for 12 days now"));
     }
 
     #[test]
@@ -1424,6 +1842,7 @@ mod tests {
                 skipped: Vec::new(),
                 partial: false,
                 device: None,
+                proof: None,
             },
             stats: BackupStats::default(),
             net: NetStats::default(),
@@ -1469,7 +1888,7 @@ mod tests {
 
     #[test]
     fn a_new_folder_goes_first_then_the_configured_order() {
-        let f = |p: &str| FolderConfig { path: PathBuf::from(p), skip: Vec::new(), builtin_skips: true };
+        let f = |p: &str| FolderConfig::new(PathBuf::from(p));
         let folders = [f("/a"), f("/b"), f("/new")];
         let mut statuses = Statuses::default();
         for k in ["/a", "/b"] {
@@ -1488,7 +1907,7 @@ mod tests {
     fn a_folder_is_found_by_the_path_status_shows() {
         let t = tempfile::tempdir().unwrap();
         let mut state = State::create(t.path(), crate::state::tests::cfg(), &sparepact_protocol::auth::DeviceKey::generate(), None).unwrap();
-        let f = |p: &str| FolderConfig { path: PathBuf::from(p), skip: Vec::new(), builtin_skips: true };
+        let f = |p: &str| FolderConfig::new(PathBuf::from(p));
         state.config.folders = vec![f(r"\\?\C:\Users\Ann\Documents"), f(r"\\?\UNC\nas\photos")];
         assert_eq!(shown_path(&state.config.folders[0].path), r"C:\Users\Ann\Documents");
         assert_eq!(shown_path(&state.config.folders[1].path), r"\\nas\photos");
@@ -1517,7 +1936,7 @@ mod tests {
 
     #[test]
     fn a_folder_looks_in_this_devices_other_folders() {
-        let f = |p: &str| FolderConfig { path: PathBuf::from(p), skip: Vec::new(), builtin_skips: true };
+        let f = |p: &str| FolderConfig::new(PathBuf::from(p));
         let folders = [f("/home/me/Documents"), f("/home/me/Photos"), f("/mnt/usb/Archive")];
         assert_eq!(
             dedup_also(&folders, Path::new("/home/me/Photos")),
@@ -1608,7 +2027,7 @@ mod tests {
         let kept = t.path().join("kept");
         fs::create_dir_all(&kept).unwrap();
         let mut state = State::create(&t.path().join("state"), crate::state::tests::cfg(), &sparepact_protocol::auth::DeviceKey::generate(), None).unwrap();
-        state.config.folders = vec![FolderConfig { path: kept.clone(), skip: Vec::new(), builtin_skips: true }];
+        state.config.folders = vec![FolderConfig::new(kept.clone())];
         let me = state.config.device_id.clone();
         let kept_src = kept.canonicalize().unwrap().to_string_lossy().into_owned();
         // Windows canonical paths carry the prefix already: test both forms.
@@ -1643,10 +2062,10 @@ mod tests {
     /// the longest retention when the standing isn't known.
     #[test]
     fn a_delete_cleans_up_with_the_accounts_retention_or_the_longest() {
-        assert_eq!(forget_keep_days(None), LONGEST_KEEP_DAYS);
+        assert_eq!(forget_keep_days(Path::new("/nowhere"), None), LONGEST_KEEP_DAYS);
         let st = |stars| sparepact_protocol::Standing { stars, ..Default::default() };
-        assert_eq!(forget_keep_days(Some(&st(1))), 14);
-        assert_eq!(forget_keep_days(Some(&st(3))), 30);
+        assert_eq!(forget_keep_days(Path::new("/nowhere"), Some(&st(1))), 14);
+        assert_eq!(forget_keep_days(Path::new("/nowhere"), Some(&st(3))), 30);
         let t = tempfile::tempdir().unwrap();
         assert_eq!(load_forgettable(t.path()), None);
         save_forgettable(t.path(), 3);

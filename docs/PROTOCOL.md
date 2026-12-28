@@ -167,6 +167,12 @@ sparepact-v0-fetch-range-ticket
 |---|---|---|---|
 | `GET /v0/health` | none | → `Health` | Liveness, the coordinator's key, and `recovery_until` while recovery mode is on. **503** with `status` "database unavailable" when its database doesn't answer within 3 s |
 | `POST /v0/accounts` | the new account's first device | `CreateAccountRequest` → 201 `AccountCreated` | New account, with its recovery code and invite (see "Signing up"). The email address is stored and can then be confirmed with a code (see "Email address") |
+| `POST /v0/share-preview` | any account device | `SharePreviewRequest` → `SharePreview` | Would the backup still fit if a device shared this much, or went? Asked before the user confirms (see "Sharing less than the backup needs") |
+| `POST /v0/shortfalls/{id}/keep` | any account device | `KeepLast` → 204 | Which folders to delete last. Voids any plan, approval or order that hasn't been started |
+| `POST /v0/shortfalls/{id}/dispute` | any account device but the one that caused it | → `Shortfall` | "It wasn't me": more time, once per case |
+| `POST /v0/shortfalls/{id}/plan` | backup device with `trim_ready` | `TrimPlan` → 204 | What would be deleted. 409 if no plan is wanted now, or `kept_at` isn't the case's |
+| `POST /v0/shortfalls/{id}/start` | the device the order is for | `TrimStart` → 200 `TrimOrder` | May this order be carried out now? 409 when it is void |
+| `POST /v0/shortfalls/{id}/done` | the device the order was for | `TrimDone` → 204 | The order was carried out, or refused and why |
 | `POST /v0/link-codes` | an existing device | → `LinkCode` | Approve one new device: a 6-digit code, valid 10 minutes. 403 from a device that is being removed or was brought in by one (see "Account security"), and from a moved-in device |
 | `POST /v0/devices/link` | the new device | `LinkDeviceRequest` → 201 `AccountCreated` | Join the account using the code. 403 for a wrong or used code, a code whose device has since been removed, is being removed or was brought in by one being removed, or when a backup device would go over the account's backup-device limit |
 | `GET /v0/devices` | any account device | → `DeviceList` | List the account's devices |
@@ -217,15 +223,17 @@ Notable fields beyond the basics (the crate has the full lists):
 
 Every device checks in every `next_checkin_secs` (300 s). Placement only uses donors seen in the last two intervals.
 
-- **The request** reports the device's free and offered space, how to dial it (`dial`), pieces deleted since `delete_pieces` asked (`deleted`), its agent version, whether it does repair duty (`peer_repair`), its bandwidth `limits` right now, measured piece `transfers` (at most 200 reports; more are ignored, and so is a report of more bytes than its transfers could carry: 1 GiB + 1 MiB each) and what it knows of its internet connection (`net`).
+- **The request** reports the device's free and offered space, how to dial it (`dial`), pieces deleted since `delete_pieces` asked (`deleted`), its agent version, whether it does repair duty (`peer_repair`), its bandwidth `limits` right now, measured piece `transfers` (at most 200 reports; more are ignored, and so is a report of more bytes than its transfers could carry: 1 GiB + 1 MiB each) and what it knows of its internet connection (`net`). From agent 0.2.51 also `share`, `trim_ready` and `trim_waits` (see "Sharing less than the backup needs").
 - **Bounds on the request.** None refuses the check-in, so a device never looks offline for them:
   - at most **5,000** `deleted` acknowledgements are applied; the rest stay queued, are listed again and acknowledged again;
   - `dial` keeps at most **64** `ip:port` addresses (each a valid socket address of at most 64 characters) and a relay URL only if it is `http(s)://` and at most **256** bytes; the rest is dropped;
-  - `offered_bytes` counts up to **64 TB**, and `free_bytes` up to `offered_bytes`.
+  - `offered_bytes` counts up to **64 TB**, and `free_bytes` up to `offered_bytes`;
+  - at most **20** `trim_waits` are read, and entries that aren't well formed are skipped.
 - **The response** carries:
   - `observed_ip`;
   - `delete_pieces` (at most 1,000 at a time). Never a piece the device is recorded as holding: such an order is stale (the piece came back to it by a move or repair) and is dropped;
   - `challenges`, `repairs`, `reconcile`, `moves`, `pending` and `standing` (see the flows below);
+  - `shortfalls` and `trim`: open cases of sharing less than the backup needs, and this device's order, if there is one (see that section);
   - `min_agent_version`: the oldest agent version the coordinator wants. An older agent checks for an update now; it isn't enforced;
   - `relays`, Sparepact's own iroh relays to use next to iroh's, and `relay_token`, the token they want (sent only with relays);
   - `device` (`DeviceRoles`: `account_id`, `can_backup`, `can_donate`): the device as the coordinator has it. A device moved to another account by an admin learns it here. From agent 0.2.43 the agent then takes the new account and turns its own backups off (its backups are encrypted with the old account's key and stay there), and restarts on it;
@@ -305,6 +313,79 @@ sparepact-v0-ownership
   - Pinning and deleting a block take the same lock: a block is either pinned or reported missing, never deleted after the answer.
 - **Snapshot swap:** repack points a snapshot at a rewritten header with `PUT /v0/snapshots/{id}` and `SnapshotSwap {expected, header}`. It succeeds (204) only if the snapshot still points at `expected`; its ID, time and folder tag stay.
   - 409 if it points elsewhere now, 404 if the snapshot is gone, 400 if the new header's block isn't stored for the account or the header is malformed.
+
+### What a snapshot header proves
+
+A snapshot record names a place in a block, and the header there is encrypted. That alone doesn't show who wrote it: a backed-up file's bytes are encrypted with keys from the same master key, so a coordinator could point a snapshot at a file made to look like a header.
+- **`proof`** (agents from 0.2.51) is a field in the header: a keyed BLAKE3, with a key derived from the master key, over all its other fields. The header names the top folder by its hash, and every folder names its files and folders by theirs, so the proof covers the whole backup.
+- **A wrong proof,** or a right one listed under another time or folder tag: the agent shows the snapshot as not genuine. It is never restored, never used as the base of a new backup, and while it is listed nothing of its folder is deleted.
+- **No proof** (made by an older agent, or rewritten by one): listed, and restoring it asks first, because it can't be confirmed. Once a folder has a backup with a proof, newer ones without count for nothing: no new backup is based on them and they replace nothing. They aren't deleted for it either, since they can be the real work of an agent that went back to an older version: they go when a later backup with a proof is complete and has replaced them for as long as versions are kept.
+- Older agents ignore the field.
+
+**A folder is a path on one device.** Two devices of an account that back up the same path have the same folder tag. The agent keeps their histories apart by the device named in the header: each device's newest backup and newest complete backup of a folder are kept, whatever the other one does. A snapshot that names no device (agents before 0.2.25) is kept, and holds back no other. One whose header can't be read is kept too, and then no block of the account is deleted, unless the agent read it before and a later complete backup of the same device that can be read has replaced it. One that can't be read never replaces another: an older one may be the last that can be restored.
+
+**A restore pins the blocks it reads** (`POST /v0/pins`, for an hour, renewed every 15 minutes while it runs, and tried again within seconds if that fails), so it can finish even if the backup is deleted meanwhile. If the device sleeps for longer than that and a pinned block comes back as `missing`, a restore that fails says that the backup was deleted meanwhile. There is no call to end a pin early.
+
+### Sharing less than the backup needs
+
+From agent 0.2.51 (docs/research/storage-rules.md). An account that shares less space than its backup needs gets time to share more. After that, what doesn't fit is deleted, once a person at Sparepact has approved exactly what goes. The coordinator doesn't know folder names or which blocks belong to which backup, so a device of the account works out the plan and does the deleting.
+
+**What a device reports** at check-in:
+- `share` (`ShareReport`): `set_bytes`, the space set on all its drives; `away_bytes`, how much of that is on drives that are offline; `lost_bytes`, a running total of space given up on a drive while it was offline. So the coordinator can tell a choice from a broken drive. Without it (older agents) every drop counts as a fault, which gets the longer time. The first report only sets the starting point.
+  - `drives` lists every drive (`ShareDrive`): `id`, 16 hex characters that stay the same for as long as the device shares the drive, also at another path; `set_bytes`; and `away`, whether it is offline. So a drive that is lost and another that is added at the same time don't cancel out. The ID is a hash of a random one the device keeps, never made from a path or a name.
+  - The totals stay, and must be the sums of the list. A list that doesn't add up, has more than 64 drives, or names one twice counts as no list (`ShareReport::listed`). A device with more than 64 drives sends none. Without a list, every drop counts as a fault.
+  - `set_bytes` 0 without a list, from a device that sent one before, means that all its drives are gone.
+- `trim_ready`: it has the account's key and can carry out an order.
+- `trim_waits`: for each open case, what stops it from planning or deleting for now, as a code (`why`), and until when if it knows.
+
+**A case** (`Shortfall`, in every check-in reply and `GET /v0/account`) says why (`cause`: `choice` or `fault`), how far it is (`state`), that nothing is deleted before `not_before`, and how much the account keeps in any case (`keep_bytes`). `waiting_for` is a code for what it waits for. A code or state a device doesn't know gets a general text. With `practice: true` the rule is only tried out: devices plan and report, but show the user nothing, and there is never an order.
+
+**The steps:**
+1. **Before the user shares less,** the app asks `share-preview`. `set_bytes` is the space on all the device's drives after the change (none: the device goes), and `lost_bytes` how much of what is given up is on drives that are offline. If the backup won't fit, the app says so and does nothing until the user confirms.
+2. **While the time runs,** any device can share more, say which folders to keep (`keep`), or say it wasn't them (`dispute`).
+3. **The plan.** When a case has `plan_wanted`, the device sends a `TrimPlan`: snapshot IDs only.
+   - `versions`: old versions, oldest first. The device that sends the plan deletes all of them.
+   - `folders`: then whole folders, the largest first and the ones to keep last, each with the device that has to delete it.
+   - It stops at the first point where what stays fits `keep_bytes`, give or take 80 MiB or 1%, whichever is more. What stays is counted from the blocks the remaining snapshots need, because folders share blocks.
+   - `kept_at` is the case's value from when planning started. `keep` changes it, so a plan made before the user's choice is refused.
+   - An account can have several open cases, each with its own plan. The app sends `keep` to all of them.
+   - Limits: 10,000 snapshots and 2,000 folders. A device that can't read a backup, or can't tell whose it is, sends no plan and says why.
+4. **The order.** After the approval each device gets its own part as a signed `TrimOrder`. `snapshots` is exactly what may go. `whole_folders` names each folder that goes entirely, by its newest snapshot in the plan. The devices can do their parts in any order.
+5. **Start.** Just before deleting, the device asks `start`. The coordinator checks everything again and answers with the same order, or 409: then nothing is deleted. For a day after a start it gives the same answer, so a device that was interrupted can go on.
+6. **Done.** The device reports how many it deleted, or `refused` with a code. It repeats this until the coordinator has it, and never carries out the same order twice.
+
+**The device's own checks.** It carries out an order only if all of these hold:
+- the signature, account and device are right and the order hasn't expired;
+- it has known about the case for at least 3 days, or 30 for a fault, by its own clock and the coordinator's;
+- it planned this list, or would plan it now. No folder in it belongs to another device of the account, and no folder that stays loses its newest backup;
+- no folder that goes was backed up since the plan;
+- leaving the last thing on the list in place wouldn't fit;
+- the coordinator still lists this device's own newest backups (if not, its database looks restored from an old copy);
+- recovery mode is off and has been for 7 days, `credit_enforced` is true, and for a choice this device is said to have made, it knows of one;
+- no backup, cleanup or app task is running on it, and no other order was carried out in the last day;
+- its own notes are whole. If they are damaged or gone, it waits: up to a week for the notes about orders, and until the folders' next backup for the notes about those.
+
+What passes by itself is waited out and reported in `trim_waits`. Anything else is refused. Only snapshots are deleted, never files on the device. A folder that goes entirely isn't backed up again until the user says so. If an order ends early, a folder that still has its newest backup is backed up again at once. While a case is open, old versions aren't trimmed for being over the allowance.
+
+`trim_waits` can also hold the code `cleaning`: what is too much is only left over from deleted versions, and the daily cleanup takes it within a day or two. No plan is needed then.
+
+**What the signature doesn't do.** It doesn't protect against a hacked coordinator, which has the key that signs. Such a coordinator could destroy backups without this feature too: it can tell donors to delete pieces, or drop its records. The checks above protect against mistakes, old plans and restored databases, and keep an order from being a quick way to delete. The signature is over these lines:
+
+```text
+sparepact-v0-trim
+{id}
+{shortfall_id}
+{account_id}
+{device_id}
+{cause}
+{keep_bytes}
+{issued_at}
+{expires_at}
+{list(snapshots)}
+{list(whole_folders)}
+```
+
+joined with `\n`, without one at the end. The five texts are written as `{length in bytes}:{text}`. `list` is the BLAKE3 (hex) of the number of entries, `\n`, and then each entry written the same way.
 
 ### Storage checks
 
@@ -477,7 +558,7 @@ After an admin restores the coordinator's database from an older dump, they swit
 ### Rate limits
 
 Every call by a registered device draws from a per-device budget for its kind: check-ins, waits, placements, commits, reconcile, deletes, snapshots, link codes, account changes, reads.
-- Pins, recovery claims and snapshot swaps count as commits.
+- Pins, recovery claims, snapshot swaps, and a shortfall's `plan`, `start` and `done` count as commits. Its other calls and `share-preview` count as account changes.
 - Storage-check answers are never limited.
 - Sign-up, linking and recovery draw from a per-address budget.
 - Over budget, the answer is **429** with `Retry-After` (seconds); agents wait and retry. Budgets are coordinator settings and generous by design.
@@ -541,6 +622,7 @@ A header or reply is at most **64 KiB** of JSON, and a piece at most **1 GiB**. 
 
 - **STORE:** the donor streams the piece to a temporary file and checks it completely before keeping it and signing a receipt: footer intact, block ID and index as announced, payload hash equal to `piece_hash`, exact length. Storing a piece it already holds intact signs for it again, and (from 0.2.50) makes its file time now.
 - **FETCH / FETCH_RANGE:** the fetcher checks what it gets against the hash recorded at commit (for a range, the footer against the coordinator's record). An unknown op is answered with an error.
+- **Errors name no folder.** An `error` a device sends, here or for a storage check, never holds a path on it (from agent 0.2.51). A piece on an unplugged drive is "the storage location holding this piece is offline".
 
 **Donor rules for STORE** (from 0.2.49):
 - **Stripe length:** a piece whose footer says anything but 64 KiB (65,536 bytes) is refused. Fetchers refuse such pieces too.

@@ -94,7 +94,10 @@ pub fn pending<S: BlockStore, I: SnapshotIndex>(
     let all = repo.snapshots()?;
     let mine: Vec<&SnapshotRef> = all.iter().filter(|r| r.source_tag == tag).collect();
     let mut p = Pending::default();
-    let Some((r, h)) = walk_against(repo, key, &mine, opts.device.as_deref(), &mut |_, _| {}).into_iter().next() else {
+    let against = walk_against(repo, key, &mine, opts.device.as_deref(), &mut |_, _| {});
+    // Newer ones in doubt: the backup writes how the folder really is.
+    p.must_run = !against.passed.is_empty();
+    let Some((r, h)) = against.snapshots.into_iter().next().filter(|_| !p.must_run) else {
         p.must_run = true;
         return Ok(p);
     };

@@ -37,6 +37,8 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
+use crate::state_file::{self, Content};
+
 /// This build's version (`SPAREPACT_BUILD_VERSION` at build time overrides
 /// Cargo's, for lab builds).
 pub const VERSION: &str = match option_env!("SPAREPACT_BUILD_VERSION") {
@@ -299,25 +301,48 @@ static STATUS_LOCK: Mutex<()> = Mutex::new(());
 
 impl Status {
     pub fn load(dir: &Path) -> Status {
-        fs::read(dir.join("update.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+        Self::read(dir).unwrap_or_default()
+    }
+
+    /// An error: it can't be read now. What it says of an update that waits
+    /// for its first check-in, or was undone, still counts.
+    pub fn read(dir: &Path) -> std::io::Result<Status> {
+        Ok(if let Content::Good(s) = state_file::read(&dir.join("update.json"))? { s } else { Status::default() })
     }
 
     /// Read-modify-write under one lock (the check-in loop and the updater
-    /// both write).
+    /// both write). When it can't be read now, nothing is saved: an update
+    /// waiting to be confirmed or one that was undone would be forgotten.
     pub fn change<T>(dir: &Path, f: impl FnOnce(&mut Status) -> T) -> T {
         let _g = STATUS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut s = Status::load(dir);
+        let mut s = match Status::read(dir) {
+            Ok(s) => s,
+            Err(e) => {
+                warn!("{e}");
+                return f(&mut Status::default());
+            }
+        };
         let r = f(&mut s);
-        let tmp = dir.join(format!("update.json.{}.tmp", std::process::id()));
-        let saved = serde_json::to_vec_pretty(&s)
-            .map_err(anyhow::Error::from)
-            .and_then(|b| Ok(fs::write(&tmp, b)?))
-            .and_then(|()| Ok(fs::rename(&tmp, dir.join("update.json"))?));
-        if let Err(e) = saved {
-            let _ = fs::remove_file(&tmp);
-            warn!("saving update.json: {e:#}");
+        if let Err(e) = s.save(dir) {
+            warn!("saving update.json: {e}");
         }
         r
+    }
+
+    /// [`change`](Self::change), or an error if it isn't written.
+    fn must_change(dir: &Path, f: impl FnOnce(&mut Status)) -> std::io::Result<()> {
+        let _g = STATUS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = Status::read(dir)?;
+        f(&mut s);
+        s.save(dir)
+    }
+
+    fn save(&self, dir: &Path) -> std::io::Result<()> {
+        let tmp = dir.join(format!("update.json.{}.tmp", std::process::id()));
+        let b = serde_json::to_vec_pretty(self)?;
+        state_file::replace_with(&dir.join("update.json"), &tmp, &b).inspect_err(|_| {
+            let _ = fs::remove_file(&tmp);
+        })
     }
 }
 
@@ -330,6 +355,20 @@ pub fn effective_mode(cfg: &Mode) -> Option<Mode> {
         _ if cfg == &Mode::Auto && exe().is_some_and(|e| can_replace(&e)) => Some(Mode::Auto),
         _ => Some(Mode::Notify),
     }
+}
+
+/// `update.json` can't be read, and hasn't been written for a day (it is at
+/// every check-in): this device doesn't update itself.
+fn stuck(dir: &Path, now: i64) -> Option<String> {
+    Status::read(dir).err()?;
+    let file = dir.join("update.json");
+    let written = fs::metadata(&file).and_then(|m| m.modified()).ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64;
+    (now - written > 86_400).then(|| {
+        format!(
+            "Sparepact can't read its own file update.json, so it can't update itself. Check that no other program uses {}, and that this computer's user may read it",
+            file.display()
+        )
+    })
 }
 
 /// Plain-words lines for `status` and the app (`!` marks a warning).
@@ -369,6 +408,10 @@ pub fn describe(dir: &Path, cfg: &Mode, base: &str, now: i64) -> Vec<String> {
             out.push(format!("version {VERSION} · {l} is available: {what}"));
         }
         _ => out.push(format!("version {VERSION} · up to date ({checked}) · {how}")),
+    }
+    if let Some(why) = stuck(dir, now) {
+        // Nothing is known of the last check then.
+        out = vec![format!("version {VERSION} · {how}"), format!("! {why}")];
     }
     if let Some(m) = s.min_version.as_deref()
         && newer(m, VERSION)
@@ -637,17 +680,48 @@ pub fn after_checkin(dir: &Path, min: Option<&str>, now: i64) -> bool {
 fn undo_update(dir: &Path, why: &str, retry_after: Option<i64>) -> Result<()> {
     let exe = exe().context("can't tell where this program is")?;
     warn!(version = VERSION, "undoing the update: {why}");
-    undo_swap(&exe)?;
-    Status::change(dir, |s| {
-        let p = s.pending.take();
-        s.undone = Some(Done {
-            from: VERSION.to_string(),
-            to: p.map(|p| p.from).unwrap_or_default(),
-            at: now_secs(),
-            retry_after,
-        });
-    });
+    undo_noted(dir, &exe, VERSION, retry_after, NOTE_FOR, 1)?;
     restart()
+}
+
+/// How long an undo tries to note itself before it goes ahead without.
+const NOTE_FOR: Duration = Duration::from_secs(60);
+
+/// Puts the version before `from` back at `exe`, trying `tries` times. Noted
+/// first, or `from` would be installed again; `pending` goes last, so an undo
+/// that is cut off between the two is made again. A bad version isn't kept
+/// for a note that can't be made: after `note_for` it goes without.
+fn undo_noted(dir: &Path, exe: &Path, from: &str, retry_after: Option<i64>, note_for: Duration, tries: u32) -> Result<()> {
+    let note = |s: &mut Status| {
+        let to = s.pending.as_ref().map(|p| p.from.clone()).unwrap_or_default();
+        s.undone = Some(Done { from: from.to_string(), to, at: now_secs(), retry_after });
+    };
+    let until = std::time::Instant::now() + note_for;
+    let noted = loop {
+        match Status::must_change(dir, note) {
+            Ok(()) => break true,
+            Err(e) if std::time::Instant::now() >= until => {
+                warn!("undoing the update without noting it: {e}");
+                break false;
+            }
+            Err(_) => std::thread::sleep(Duration::from_secs(1)),
+        }
+    };
+    let mut n = 1;
+    while let Err(e) = undo_swap(exe) {
+        if n >= tries {
+            return Err(e).context("putting the previous version back");
+        }
+        n += 1;
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    Status::change(dir, |s| {
+        if !noted {
+            note(s);
+        }
+        s.pending = None;
+    });
+    Ok(())
 }
 
 /// A check-in this version couldn't make: counted while it's a new version
@@ -991,7 +1065,8 @@ async fn check_inner(dir: &Path, base: &str, mode: &Mode) -> Result<(Option<Stri
     let Some(m) = fetch_manifest(base, RELEASE_KEYS).await? else {
         return Ok((None, None));
     };
-    let skip = skipped(&Status::load(dir), now_secs());
+    // Not known now which version was undone: nothing is installed.
+    let skip = skipped(&Status::read(dir)?, now_secs());
     let entry = match decide(&m, VERSION, skip.as_deref(), &platform()) {
         Decision::Install(e) if *mode == Mode::Auto => e,
         Decision::NoBuild => {
@@ -1024,15 +1099,27 @@ pub fn install(dir: &Path, staged: Staged) -> Result<()> {
         bail!("a backup or restore is running: the update waits for it");
     };
     let exe = exe().context("can't tell where this program is")?;
-    if let Err(e) = swap(&exe, &staged) {
+    install_noted(dir, &exe, &staged)?;
+    info!(from = VERSION, to = %staged.version, "updated: restarting into the new version");
+    restart_into(dir, &staged.version)
+}
+
+/// Puts `staged` in place of `exe`. Noted first: without the note a version
+/// that doesn't work wouldn't be undone. If it can't be noted now, nothing
+/// changes, and the download stays for the next check. Cut off between the
+/// two, the old version finds a note about another one and drops it
+/// ([`on_start`]).
+fn install_noted(dir: &Path, exe: &Path, staged: &Staged) -> Result<()> {
+    Status::must_change(dir, |s| {
+        s.pending = Some(Pending { from: VERSION.to_string(), to: staged.version.clone(), at: now_secs(), starts: 0, failed_checkins: 0, at_fault: false })
+    })
+    .context("the update waits: it can't be noted now")?;
+    if let Err(e) = swap(exe, staged) {
+        Status::change(dir, |s| s.pending = None);
         let _ = fs::remove_file(&staged.path);
         return Err(e);
     }
-    Status::change(dir, |s| {
-        s.pending = Some(Pending { from: VERSION.to_string(), to: staged.version.clone(), at: now_secs(), starts: 0, failed_checkins: 0, at_fault: false })
-    });
-    info!(from = VERSION, to = %staged.version, "updated: restarting into the new version");
-    restart_into(dir, &staged.version)
+    Ok(())
 }
 
 /// Restarts into a version just swapped in. Unix: `exec`, and systemd or
@@ -1103,7 +1190,13 @@ pub fn watch(dir: &Path, exe: &Path, to: &str, args: &[std::ffi::OsString]) -> R
     loop {
         std::thread::sleep(Duration::from_secs(2));
         let exited = child.try_wait()?.is_some();
-        match watch_step(Status::load(dir).pending.as_ref(), to, exited, std::time::Instant::now() >= until) {
+        let timed_out = std::time::Instant::now() >= until;
+        let status = match Status::read(dir) {
+            Ok(s) => s,
+            Err(_) if !timed_out => continue,
+            Err(e) => return Err(e).context("watching the new version"),
+        };
+        match watch_step(status.pending.as_ref(), to, exited, timed_out) {
             WatchStep::Wait => {}
             WatchStep::Done => return Ok(()),
             WatchStep::Undo => break,
@@ -1111,18 +1204,7 @@ pub fn watch(dir: &Path, exe: &Path, to: &str, args: &[std::ffi::OsString]) -> R
     }
     warn!(version = to, "undoing the update: the new version stopped before its first check-in");
     // The stopped version's file can stay locked for a moment.
-    let mut tries = 0;
-    while let Err(e) = undo_swap(exe) {
-        tries += 1;
-        if tries == 10 {
-            return Err(e).context("putting the previous version back");
-        }
-        std::thread::sleep(Duration::from_secs(1));
-    }
-    Status::change(dir, |s| {
-        s.pending = None;
-        s.undone = Some(Done { from: to.to_string(), to: VERSION.to_string(), at: now_secs(), retry_after: None });
-    });
+    undo_noted(dir, exe, to, None, NOTE_FOR, 10)?;
     start().context("starting the previous version again")?;
     Ok(())
 }
@@ -1380,6 +1462,167 @@ mod tests {
         assert_eq!(watch_step(Some(&p), "1.0.1", false, true), WatchStep::Done, "past the confirm window");
         assert_eq!(watch_step(None, "1.0.1", true, false), WatchStep::Done, "checked in, then stopped");
         assert_eq!(watch_step(Some(&p), "1.0.2", true, false), WatchStep::Done, "some other update");
+    }
+
+    /// In use by another program: an update that waits for its first check-in
+    /// and one that was undone aren't forgotten.
+    #[cfg(unix)]
+    #[test]
+    fn an_update_status_in_use_is_not_written_over() {
+        use crate::state_file::tests::lock;
+        let d = tempfile::tempdir().unwrap();
+        Status::change(d.path(), |s| {
+            s.pending = Some(Pending { from: "1.0.0".into(), to: VERSION.into(), at: 0, starts: 1, failed_checkins: 0, at_fault: false });
+            s.undone = Some(Done { from: "99.0.0".into(), to: VERSION.into(), at: 5, retry_after: None });
+        });
+        let (file, was) = (d.path().join("update.json"), Status::load(d.path()));
+        lock(&file, true);
+        Status::change(d.path(), |s| s.checked_at = Some(7));
+        after_checkin(d.path(), Some("0.0.1"), 9);
+        lock(&file, false);
+        assert_eq!(Status::load(d.path()), was);
+        after_checkin(d.path(), Some("0.0.1"), 10);
+        assert_eq!(Status::load(d.path()).pending, None, "confirmed at the next check-in");
+    }
+
+    /// A program and a downloaded version, each a small file, and their
+    /// state folder.
+    #[cfg(unix)]
+    fn installed(d: &Path) -> (PathBuf, PathBuf, Staged) {
+        let (dir, bin) = (d.join("state"), d.join("bin"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(&bin).unwrap();
+        let exe = bin.join("sparepact-agent");
+        fs::write(&exe, "old").unwrap();
+        let staged = Staged { path: bin.join("download"), version: "99.0.0".into() };
+        fs::write(&staged.path, "new").unwrap();
+        Status::change(&dir, |s| s.checked_at = Some(5));
+        (dir, exe, staged)
+    }
+
+    #[cfg(unix)]
+    fn text(p: &Path) -> String {
+        fs::read_to_string(p).unwrap()
+    }
+
+    /// The ordinary way: installed, it doesn't work, undone, and not
+    /// installed again.
+    #[cfg(unix)]
+    #[test]
+    fn an_update_that_does_not_work_is_undone_and_skipped() {
+        let d = tempfile::tempdir().unwrap();
+        let (dir, exe, staged) = installed(d.path());
+        install_noted(&dir, &exe, &staged).unwrap();
+        let p = Status::load(&dir).pending.unwrap();
+        assert_eq!((text(&exe).as_str(), p.from.as_str(), p.to.as_str()), ("new", VERSION, "99.0.0"));
+        undo_noted(&dir, &exe, "99.0.0", None, Duration::ZERO, 1).unwrap();
+        let s = Status::load(&dir);
+        assert_eq!((text(&exe).as_str(), &s.pending, s.undone.as_ref().unwrap().to.as_str()), ("old", &None, VERSION));
+        assert_eq!(skipped(&s, now_secs()).as_deref(), Some("99.0.0"));
+    }
+
+    /// Nothing is installed while the note that makes the undo possible
+    /// can't be read or written. The download stays, and the next try works.
+    #[cfg(unix)]
+    #[test]
+    fn nothing_is_installed_without_the_note() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use crate::state_file::tests::lock;
+        let d = tempfile::tempdir().unwrap();
+        let (dir, exe, staged) = installed(d.path());
+        let file = dir.join("update.json");
+        let was = text(&file);
+        let mode = |m| fs::set_permissions(&dir, fs::Permissions::from_mode(m)).unwrap();
+        for unreadable in [true, false] {
+            if unreadable { lock(&file, true) } else { mode(0o500) }
+            let r = install_noted(&dir, &exe, &staged);
+            if unreadable { lock(&file, false) } else { mode(0o700) }
+            assert!(r.is_err(), "unreadable {unreadable}");
+            assert_eq!((text(&exe).as_str(), text(&staged.path).as_str(), &text(&file)), ("old", "new", &was));
+            assert!(!prev_path(&exe).exists());
+        }
+        install_noted(&dir, &exe, &staged).unwrap();
+        assert_eq!(text(&exe), "new");
+        // The new file can't be put in place: no note of it stays.
+        assert!(install_noted(&dir, &exe, &staged).is_err());
+        assert_eq!(Status::load(&dir).pending, None);
+    }
+
+    /// Cut off between the note and the swap: the old version starts again.
+    /// It doesn't undo what was never installed, and tries it again.
+    #[cfg(unix)]
+    #[test]
+    fn cut_off_before_the_swap_nothing_is_undone_or_skipped() {
+        let d = tempfile::tempdir().unwrap();
+        let (dir, exe, staged) = installed(d.path());
+        Status::change(&dir, |s| {
+            s.pending = Some(Pending { from: VERSION.into(), to: "99.0.0".into(), at: 1, starts: 0, failed_checkins: 0, at_fault: false })
+        });
+        for _ in 0..5 {
+            on_start(&dir).unwrap();
+            checkin_failed(&dir, &anyhow::anyhow!("x"));
+        }
+        let s = Status::load(&dir);
+        assert_eq!((&s.pending, &s.undone, skipped(&s, now_secs())), (&None, &None, None));
+        install_noted(&dir, &exe, &staged).unwrap();
+        assert_eq!((text(&exe).as_str(), Status::load(&dir).pending.unwrap().starts), ("new", 0));
+    }
+
+    /// The undo waits for its note, but not for ever. Cut off after the note,
+    /// it is still due.
+    #[cfg(unix)]
+    #[test]
+    fn an_undo_waits_for_its_note_but_not_for_ever() {
+        use crate::state_file::tests::lock;
+        for free_again in [true, false] {
+            let d = tempfile::tempdir().unwrap();
+            let (dir, exe, staged) = installed(d.path());
+            install_noted(&dir, &exe, &staged).unwrap();
+            let file = dir.join("update.json");
+            let was = Status::load(&dir);
+            lock(&file, true);
+            let f = file.clone();
+            let free = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(1500));
+                free_again.then(|| lock(&f, false));
+            });
+            let wait = Duration::from_secs(if free_again { 30 } else { 0 });
+            undo_noted(&dir, &exe, "99.0.0", None, wait, 1).unwrap();
+            free.join().unwrap();
+            lock(&file, false);
+            assert_eq!(text(&exe), "old", "undone either way");
+            let s = Status::load(&dir);
+            if free_again {
+                assert_eq!((&s.pending, skipped(&s, now_secs()).as_deref()), (&None, Some("99.0.0")));
+            } else {
+                assert_eq!(s, was, "not written over");
+            }
+        }
+        // It can't be put back (no previous version): noted, and still
+        // waiting for its undo.
+        let d = tempfile::tempdir().unwrap();
+        let (dir, exe, staged) = installed(d.path());
+        install_noted(&dir, &exe, &staged).unwrap();
+        fs::remove_file(prev_path(&exe)).unwrap();
+        assert!(undo_noted(&dir, &exe, "99.0.0", None, Duration::ZERO, 1).is_err());
+        let s = Status::load(&dir);
+        assert!(s.pending.is_some() && s.undone.is_some());
+    }
+
+    /// Said once it has lasted for a day.
+    #[cfg(unix)]
+    #[test]
+    fn updates_that_are_stuck_are_said() {
+        use crate::state_file::tests::lock;
+        let d = tempfile::tempdir().unwrap();
+        let (dir, _, _) = installed(d.path());
+        let says = |at: i64| describe(&dir, &Mode::Auto, "https://c.example", at).iter().any(|l| l.starts_with("! ") && l.contains("update.json"));
+        let t = now_secs();
+        assert!(!says(t + 90_000), "it can be read");
+        lock(&dir.join("update.json"), true);
+        assert_eq!((says(t), says(t + 90_000)), (false, true));
+        lock(&dir.join("update.json"), false);
     }
 
     #[cfg(unix)]

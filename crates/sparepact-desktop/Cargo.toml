@@ -5,7 +5,7 @@
 # containers (packaging, stage 3). It shares no code with the agent.
 [package]
 name = "sparepact-desktop"
-version = "0.2.50"
+version = "0.2.51"
 edition = "2024"
 publish = false
 description = "Sparepact desktop app"

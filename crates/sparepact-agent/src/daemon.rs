@@ -80,8 +80,14 @@ pub async fn run(state: &State, opts: RunOptions) -> Result<()> {
     if coord_key.is_none() && cfg.can_donate {
         warn!("the coordinator's key isn't known yet: pieces are refused until it is (retried at every check-in)");
     }
+    // Before the drives are opened: each is reported under an ID that is
+    // saved by now, or none is.
+    let named = state.name_drives().and_then(|()| State::load(&state.dir));
+    if let Err(e) = &named {
+        warn!("giving the shared drives their IDs: {e:#}");
+    }
     let store = Arc::new(
-        PieceStore::open(state.donation_locations(), state.device_key()?)?
+        PieceStore::open(named.as_ref().unwrap_or(state).donation_locations(), state.device_key()?)?
             .with_coordinator_key(coord_key)
             .requiring_tickets(),
     );
@@ -110,8 +116,9 @@ pub async fn run(state: &State, opts: RunOptions) -> Result<()> {
     if scheduler.is_some() {
         info!(folders = cfg.folders.len(), "automatic backups on");
     }
+    let ready = crate::trim::ready(state, opts.backups);
     let mut reconcile_due = cfg.can_donate;
-    info!(device = &cfg.device_id[..8], name = %cfg.name, offered = store.offered(), used = store.used(), "agent running");
+    info!(device = crate::short(&cfg.device_id), name = %cfg.name, offered = store.offered(), used = store.used(), "agent running");
     for l in store.locations() {
         info!(location = %l.dir.display(), quota = l.quota, used = l.used, online = l.online, reservation = ?l.reservation, problem = l.problem.as_deref().unwrap_or(""), "storage location");
     }
@@ -142,6 +149,21 @@ pub async fn run(state: &State, opts: RunOptions) -> Result<()> {
             warn!("storage location: {event}");
             reconcile_due = cfg.can_donate;
         }
+        if cfg.can_donate
+            && let Err(e) = state.save_moved_locations()
+        {
+            warn!("noting which drives changed places: {e:#}");
+        }
+        let marked = store.mark(&state.pieces_dir());
+        if !marked.is_empty()
+            && let Err(e) = state.update_saved_config(|c| {
+                for (path, id) in &marked {
+                    c.locations.iter_mut().filter(|l| l.path == *path).for_each(|l| l.marker = Some(id.clone()));
+                }
+            })
+        {
+            warn!("noting which drives are marked: {e:#}");
+        }
         // Reconcile before checking in when this device knows its holdings
         // changed (startup, a drive gone or back): the coordinator then knows
         // which pieces are gone before it picks storage checks, so it never
@@ -171,6 +193,9 @@ pub async fn run(state: &State, opts: RunOptions) -> Result<()> {
             limits: Some(LimitsNow { up_kbps: rate.up_kbps, down_kbps: rate.down_kbps }),
             transfers,
             net: crate::net_info(&ep),
+            share: Some(store.share(cfg.share_lost_bytes)),
+            trim_ready: ready,
+            trim_waits: if ready { crate::trim::waiting(state, shared_standing.lock().unwrap().as_ref()) } else { Vec::new() },
         };
         let sent = if crate::update::lab_break("checkin") || crate::update::lab_break("offline") {
             Err(anyhow::anyhow!("lab: this version doesn't check in on purpose"))
@@ -183,10 +208,13 @@ pub async fn run(state: &State, opts: RunOptions) -> Result<()> {
             Ok(r) => {
                 rejected = 0;
                 acks.clear();
+                // What doesn't fit the space shared: kept for the app, the
+                // backup loop (plans and orders) and this device's notice.
+                crate::shortfall::after_checkin(&state.dir, &r, now_secs());
                 for p in r.delete_pieces {
                     match store.delete(&p.block_id, p.index) {
                         Ok(()) => acks.push(p),
-                        Err(e) => warn!("deleting piece {}/{}: {e:#}", &p.block_id[..8], p.index),
+                        Err(e) => warn!("deleting piece {}/{}: {e:#}", crate::short(&p.block_id), p.index),
                     }
                 }
                 info!(used = store.used(), free = store.free(), deleted = acks.len(), ip = %r.observed_ip, "checked in");
@@ -239,16 +267,19 @@ pub async fn run(state: &State, opts: RunOptions) -> Result<()> {
                         Ok(Err(e)) => ChallengeAnswer {
                             proof: None,
                             unavailable: e.downcast_ref::<crate::locations::LocationOffline>().is_some(),
-                            error: Some(format!("{e:#}")),
+                            error: Some(crate::locations::said_outside(&e)),
                         },
-                        Err(e) => ChallengeAnswer { proof: None, error: Some(format!("{e}")), unavailable: false },
+                        Err(e) => {
+                            warn!("answering a storage check: {e}");
+                            ChallengeAnswer { proof: None, error: Some("the check stopped unexpectedly".into()), unavailable: false }
+                        },
                     };
                     match coord
                         .send::<_, ChallengeResult>("POST", &format!("/v0/challenges/{}", c.id), Some(&answer))
                         .await
                     {
                         Ok(res) => info!(
-                            piece = format!("{}/{}", &c.block_id[..8], c.index),
+                            piece = format!("{}/{}", crate::short(&c.block_id), c.index),
                             result = %res.result,
                             reason = res.reason.as_deref().unwrap_or(""),
                             "storage check"
@@ -379,8 +410,8 @@ async fn reconcile(store: &Arc<PieceStore>, coord: &Coordinator) -> Result<()> {
             let stored_at = listed.get(&(p.block_id.as_str(), p.index)).copied().unwrap_or(i64::MAX);
             match store.delete_listed(&p.block_id, p.index, stored_at) {
                 Ok(true) => deleted += 1,
-                Ok(false) => info!("piece {}/{} was stored again since it was listed: kept", &p.block_id[..8], p.index),
-                Err(e) => warn!("deleting piece {}/{}: {e:#}", &p.block_id[..8], p.index),
+                Ok(false) => info!("piece {}/{} was stored again since it was listed: kept", crate::short(&p.block_id), p.index),
+                Err(e) => warn!("deleting piece {}/{}: {e:#}", crate::short(&p.block_id), p.index),
             }
         }
     }
@@ -400,17 +431,27 @@ async fn reconcile(store: &Arc<PieceStore>, coord: &Coordinator) -> Result<()> {
     Ok(())
 }
 
+/// Repair jobs running at once. The coordinator hands out two at a time:
+/// more is a mistake or an attempt to fill the disk. Left alone, their leases
+/// run out.
+const MAX_REPAIRS: usize = 4;
+
+/// Whether this job may start: not running already, and not one too many.
+fn take_repair(running: &mut HashSet<String>, id: &str) -> bool {
+    running.len() < MAX_REPAIRS && running.insert(id.to_string())
+}
+
 /// Runs a repair job in the background, once at a time per job. A job that
 /// fails goes back to the coordinator at once, with why ([`give_back`]).
 fn start_repair(net: Arc<NetworkStore>, coord: Arc<Coordinator>, repairing: Arc<Mutex<HashSet<String>>>, job: RepairJob) {
-    if !repairing.lock().unwrap().insert(job.id.clone()) {
+    if !take_repair(&mut repairing.lock().unwrap(), &job.id) {
         return;
     }
     tokio::spawn(async move {
         let started = Instant::now();
-        info!(block = %&job.block_id[..8], missing = job.missing.len(), "repair started");
+        info!(block = %crate::short(&job.block_id), missing = job.missing.len(), "repair started");
         match net.repair(&job).await {
-            Ok(n) => info!(block = %&job.block_id[..8], pieces = n, secs = started.elapsed().as_secs(), "repair done"),
+            Ok(n) => info!(block = %crate::short(&job.block_id), pieces = n, secs = started.elapsed().as_secs(), "repair done"),
             Err(e) => {
                 warn!("{e:#}");
                 give_back(&coord, &job, &e).await;
@@ -427,7 +468,7 @@ fn start_repair(net: Arc<NetworkStore>, coord: Arc<Coordinator>, repairing: Arc<
 /// if the coordinator doesn't take it (a deploy-7 coordinator answers 404),
 /// or refused a step itself, the lease runs out as before.
 async fn give_back(coord: &Coordinator, job: &RepairJob, e: &anyhow::Error) {
-    let block = &job.block_id[..8.min(job.block_id.len())];
+    let block = crate::short(&job.block_id);
     let Some(req) = crate::netstore::repair_failure(e, &coord.device_id()) else {
         return;
     };
@@ -440,4 +481,21 @@ async fn give_back(coord: &Coordinator, job: &RepairJob, e: &anyhow::Error) {
 
 pub(crate) fn now_secs() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repairs_at_once_are_limited() {
+        let mut running = HashSet::new();
+        assert!(take_repair(&mut running, "a") && !take_repair(&mut running, "a"));
+        for id in ["b", "c", "d"] {
+            assert!(take_repair(&mut running, id));
+        }
+        assert!(!take_repair(&mut running, "e") && running.len() == MAX_REPAIRS);
+        running.remove("a");
+        assert!(take_repair(&mut running, "e"));
+    }
 }

@@ -26,6 +26,7 @@ fn opts() -> BackupOptions {
         tree_block_len: 8 * 1024,
         dedup_min_size: 0,
         encode: EncodeOptions { stripe_len: 1024, ..Default::default() },
+        device: Some("pc".into()),
         ..Default::default()
     }
 }

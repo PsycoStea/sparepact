@@ -23,16 +23,21 @@ pub mod locations;
 pub mod logfile;
 pub mod moves;
 pub mod netstore;
+pub mod patience;
 pub mod pieces;
+pub mod pins;
 pub mod push;
 pub mod recovery;
 pub mod relays;
 pub mod removal;
 pub mod service;
 pub mod setup;
+pub mod shortfall;
 pub mod standing;
 pub mod state;
+pub mod state_file;
 pub mod transfers;
+pub mod trim;
 pub mod uninstall;
 pub mod update;
 #[cfg(windows)]
@@ -117,8 +122,17 @@ pub async fn device_endpoint(key: &DeviceKey, alpns: Vec<Vec<u8>>) -> Result<End
     if hex::encode(ep.id().as_bytes()) != key.device_id() {
         bail!("iroh identity doesn't match the device key");
     }
-    ep.online().await;
+    // Unit tests reach no relay.
+    if !cfg!(test) {
+        ep.online().await;
+    }
     Ok(ep)
+}
+
+/// The start of an ID, for a message. IDs from the coordinator or another
+/// device can be any text: cutting one must never panic (roadmap P16.6).
+pub fn short(id: &str) -> &str {
+    id.get(..8).unwrap_or(id)
 }
 
 /// An endpoint with a throwaway identity, for one-off commands (backup,
@@ -130,7 +144,10 @@ pub async fn ephemeral_endpoint() -> Result<Endpoint> {
     // scheduler mid-pass), nothing else holds it yet: close it, rather than
     // have iroh log an error for an endpoint dropped unclosed.
     let guard = CloseOnDrop(Some(ep.clone()));
-    ep.online().await;
+    // Unit tests reach no relay.
+    if !cfg!(test) {
+        ep.online().await;
+    }
     guard.disarm();
     Ok(ep)
 }

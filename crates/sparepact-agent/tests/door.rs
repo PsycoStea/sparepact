@@ -41,13 +41,22 @@ fn connect(port: u16) -> TcpStream {
     s
 }
 
-/// One request on its own connection; the whole answer.
+/// One request on its own connection; the whole answer. A form that is
+/// refused may be answered before it is read; closing then resets the
+/// connection, and on a Mac the answer can be gone with it: asked again.
 fn ask(port: u16, method: &str, path: &str, head: &str, body: &str) -> String {
-    let mut s = connect(port);
-    write!(s, "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{head}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
-    let mut out = String::new();
-    s.read_to_string(&mut out).unwrap();
-    out
+    for _ in 0..20 {
+        let mut s = connect(port);
+        let sent = write!(s, "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{head}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        let mut out = Vec::new();
+        let read = s.read_to_end(&mut out);
+        if !out.is_empty() {
+            return String::from_utf8(out).unwrap();
+        }
+        let e = sent.err().or(read.err()).expect("an answer");
+        assert!(matches!(e.kind(), std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionAborted), "{e}");
+    }
+    panic!("no answer from {path}")
 }
 
 fn status(answer: &str) -> u16 {

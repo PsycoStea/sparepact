@@ -20,7 +20,11 @@ use serde::{Deserialize, Serialize};
 use sparepact_protocol::{DeviceRoles, SpeedCap};
 use tracing::{info, warn};
 
-use crate::{limits::Rate, state::State};
+use crate::{
+    limits::Rate,
+    state::State,
+    state_file::{self, Content},
+};
 
 pub const FILE: &str = "controls.json";
 
@@ -44,14 +48,17 @@ pub struct Controls {
 
 impl Controls {
     pub fn load(dir: &Path) -> Controls {
-        std::fs::read(dir.join(FILE)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+        Self::read(dir).unwrap_or_default()
+    }
+
+    /// An error: it can't be read now. A limit that was set still counts, and
+    /// nothing may be written over it.
+    pub fn read(dir: &Path) -> std::io::Result<Controls> {
+        Ok(if let Content::Good(c) = state_file::read(&dir.join(FILE))? { c } else { Controls::default() })
     }
 
     fn save(&self, dir: &Path) -> Result<()> {
-        let tmp = dir.join(format!("{FILE}.tmp"));
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
-        std::fs::rename(&tmp, dir.join(FILE))?;
-        Ok(())
+        Ok(state_file::replace(&dir.join(FILE), &serde_json::to_vec_pretty(self)?)?)
     }
 
     /// The cap as a rate, while it lasts.
@@ -74,7 +81,14 @@ pub enum After {
 /// that can't be written (the config can't be saved) is retried at the next
 /// check-in rather than restarting.
 pub fn after_checkin(dir: &Path, cap: Option<&SpeedCap>, device: Option<&DeviceRoles>, now: i64) -> After {
-    let mut c = Controls::load(dir);
+    let mut c = match Controls::read(dir) {
+        Ok(c) => c,
+        Err(e) => {
+            // The next check-in says it all again.
+            warn!("{e}");
+            return After::Nothing;
+        }
+    };
     if c.speed_cap.as_ref() != cap {
         match cap {
             Some(k) => info!(
@@ -156,6 +170,25 @@ mod tests {
 
     fn roles(account: &str, backup: bool) -> DeviceRoles {
         DeviceRoles { account_id: account.into(), can_backup: backup, can_donate: true }
+    }
+
+    /// In use by another program: the limit isn't forgotten, and nothing is
+    /// written over it.
+    #[cfg(unix)]
+    #[test]
+    fn controls_in_use_are_kept() {
+        use crate::state_file::tests::lock;
+        let d = tempfile::tempdir().unwrap();
+        device_in(d.path(), "aaaaaaaa11", true);
+        let file = d.path().join(FILE);
+        let cap = SpeedCap { up_kbps: Some(9), down_kbps: None, until: None, reason: "x".into() };
+        Controls { speed_cap: Some(cap.clone()), moved: None }.save(d.path()).unwrap();
+        let was = std::fs::read(&file).unwrap();
+        lock(&file, true);
+        let r = after_checkin(d.path(), Some(&SpeedCap { up_kbps: Some(8), ..cap.clone() }), Some(&roles("bbbbbbbb22", false)), 20);
+        lock(&file, false);
+        assert_eq!((std::fs::read(&file).unwrap(), r), (was, After::Nothing));
+        assert_eq!(after_checkin(d.path(), Some(&cap), Some(&roles("bbbbbbbb22", false)), 30), After::Restart, "at the next check-in");
     }
 
     #[test]

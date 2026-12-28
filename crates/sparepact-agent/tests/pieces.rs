@@ -61,7 +61,7 @@ async fn donor_with(dir: &Path, quota: u64, pinned: bool, rules: ServeRules) -> 
     let key = DeviceKey::generate();
     let id = key.device_id();
     let ep = device_endpoint(&key, vec![PIECE_ALPN.to_vec()]).await.unwrap();
-    let loc = LocationConfig { path: dir.join("pieces"), bytes: quota };
+    let loc = LocationConfig::new(dir.join("pieces"), quota);
     let coord = DeviceKey::generate();
     let store = Arc::new(
         PieceStore::open(vec![loc], key)

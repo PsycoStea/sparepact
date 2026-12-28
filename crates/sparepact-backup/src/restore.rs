@@ -1480,6 +1480,7 @@ mod tests {
             skipped: Vec::new(),
             partial: false,
             device: None,
+            proof: None,
         };
         let st = restore(&repo, &key, &h, &t.path().join("out"), None).unwrap();
         assert!(st.verified == 2 && st.failed.is_empty() && st.warnings.is_empty(), "{st:?}");

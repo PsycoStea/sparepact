@@ -32,7 +32,7 @@ use crate::{
     beneath::{Beneath, is_swapped, renumbers},
     fsmeta::{DirIds, LinkOf, attrs, dir_ids, ino_ctime, ino_ctime_open, link_of, mode, mtime, online_only, windows_own},
     repo::SnapshotIndex,
-    repo::{Repo, SnapshotRef, source_tag},
+    repo::{Repo, SnapshotRef, read_header, source_tag},
     store::{BlockId, BlockKind, BlockSink, BlockStore, parse_block_id},
     tree::{CHUNK_MIN_FILE, Chunk, Entry, Extent, Kind, Node, NodeRef, Seek, SnapshotHeader, TREE_FORMAT, TreeReader, TreeWriter},
 };
@@ -271,11 +271,13 @@ pub fn backup<S: BlockStore, I: SnapshotIndex>(
     // Snapshots tried already, readable or not: the older ones searched
     // later (`earlier`) are the rest.
     let mut tried: HashSet<String> = HashSet::new();
-    let mut parents = walk_against(repo, key, &mine, me, &mut |r, e| {
+    let Against { snapshots: mut parents, passed } = walk_against(repo, key, &mine, me, &mut |r, e| {
         tried.insert(r.id.clone());
         stats.warnings.push(format!("previous snapshot {} unreadable ({e:#}); doing a full backup", r.id))
     });
     tried.extend(parents.iter().map(|(r, _)| r.id.clone()));
+    let mut proven = FirstProven::new();
+    parents.iter().for_each(|(r, h)| note_proven(&mut proven, r, h));
     let mut index = DedupIndex::default();
     parents.retain(|(_, h)| match index.load_parent(&mut reader, &h.root, opts.dedup_min_size, false) {
         Ok(()) => true,
@@ -299,9 +301,11 @@ pub fn backup<S: BlockStore, I: SnapshotIndex>(
         let found = walk_against(repo, key, &theirs, me, &mut |r, e| {
             tried.insert(r.id.clone());
             stats.warnings.push(format!("{}: snapshot {} unreadable ({e:#}); not looking for copies in it", other.display(), r.id))
-        });
+        })
+        .snapshots;
         for (r, h) in found {
             tried.insert(r.id.clone());
+            note_proven(&mut proven, &r, &h);
             if let Err(e) = index.load_parent(&mut reader, &h.root, opts.dedup_min_size, true) {
                 stats.warnings.push(format!(
                     "{}: snapshot {}'s file list unreadable ({e:#}); not looking for copies in it",
@@ -323,20 +327,27 @@ pub fn backup<S: BlockStore, I: SnapshotIndex>(
             .collect(),
         false => Vec::new(),
     };
-    let created = std::cell::Cell::new(parents.first().map_or(now, |(r, _)| now.max(r.created + 1)));
+    // After a doubtful snapshot this one says how the folder really is, even
+    // if nothing changed since the last proven one. (One from the future
+    // can't be followed: it would ask for a new snapshot at every run.)
+    let doubted = passed.into_iter().filter(|&c| c <= now).max();
+    let after = parents.first().map(|(r, _)| r.created).max(doubted);
+    let created = std::cell::Cell::new(after.map_or(now, |c| now.max(c + 1)));
 
     let mut skips: Vec<String> = opts.skip.clone();
     if opts.builtin_skips {
         skips.extend(BUILTIN_SKIPS.iter().map(|s| s.to_string()));
     }
     let disk = Beneath::new(&source).map_err(|e| anyhow::anyhow!("{UNREADABLE_FOLDER} ({e})"))?;
+    let recheck = me.is_some() && parents.iter().any(|(_, h)| h.device.is_none());
     let mut w = Walker {
         opts,
+        recheck,
         disk,
         store,
         reader,
         index,
-        history: History { earlier, ..History::default() },
+        history: History { earlier, proven, ..History::default() },
         tree: TreeWriter::new(store, key, opts.encode.clone(), opts.tree_block_len),
         data: DataPacker::new(store, key, opts.encode.clone(), opts.block_len, opts.frame_len),
         stats,
@@ -367,8 +378,12 @@ pub fn backup<S: BlockStore, I: SnapshotIndex>(
     stats.skipped = skipped.len();
     let parent = parents.into_iter().next();
 
-    // Nothing changed: write nothing at all.
+    // Nothing changed: write nothing at all. But every file was just read
+    // because of a parent that doesn't say whose it is: noted in a snapshot
+    // that does, or each run would read them all again.
     if let Some((pr, ph)) = &parent
+        && doubted.is_none()
+        && !recheck
         && !ph.partial
         && ph.root == root
         && ph.skipped == skipped
@@ -392,7 +407,9 @@ pub fn backup<S: BlockStore, I: SnapshotIndex>(
         skipped,
         partial: false,
         device: opts.device.clone(),
-    };
+        proof: None,
+    }
+    .proven(key)?;
     let header_ref = tree.write(&header)?;
     tree.flush()?;
     stats.tree_bytes_written = tree.bytes_written;
@@ -406,6 +423,10 @@ pub fn backup<S: BlockStore, I: SnapshotIndex>(
 
 struct Walker<'s> {
     opts: &'s BackupOptions,
+    /// The last backup doesn't say which computer made it: it may be another
+    /// one's, whose file of the same name, size and time isn't this one. Every
+    /// file is read once to check.
+    recheck: bool,
     /// The backed-up folder. Someone else may be able to rename things in
     /// it: files are read, and folders listed, only through this.
     disk: Beneath,
@@ -430,11 +451,28 @@ struct History {
     /// Not read yet.
     earlier: Vec<SnapshotRef>,
     loaded: bool,
+    /// The oldest proven snapshot known of each folder and computer, among
+    /// those this run looked at already.
+    proven: FirstProven,
     /// The store can't pin (an older coordinator), or pinning failed.
     off: bool,
     /// Blocks pinned this run, and blocks found gone.
     pinned: HashSet<String>,
     gone: HashSet<String>,
+}
+
+/// Folder tag and computer -> the time and ID of its oldest proven snapshot.
+type FirstProven = HashMap<(String, Option<String>), (i64, String)>;
+
+fn note_proven(first: &mut FirstProven, r: &SnapshotRef, h: &SnapshotHeader) {
+    if h.proof.is_none() {
+        return;
+    }
+    let at = (r.created, r.id.clone());
+    let old = first.entry((r.source_tag.clone(), h.device.clone())).or_insert_with(|| at.clone());
+    if at < *old {
+        *old = at;
+    }
 }
 
 /// How long a backup's pins last: past the longest run, checkpoints
@@ -604,6 +642,9 @@ impl Walker<'_> {
             // Checking an online-only file would download it, and a cloud
             // service evicting one moves its change time (macOS flags):
             // size and modified time decide, as before.
+            if same == Same::Unchanged && self.recheck {
+                same = Same::Recheck;
+            }
             if same == Same::Recheck && online_only(&meta) {
                 same = Same::Unchanged;
             }
@@ -777,7 +818,9 @@ impl Walker<'_> {
             skipped: self.skipped.clone(),
             partial: true,
             device: self.opts.device.clone(),
-        };
+            proof: None,
+        }
+        .proven(self.reader.key())?;
         let header_ref = self.tree.write(&header)?;
         self.tree.flush()?;
         (self.ckpt.save)(&SnapshotRef { id: header.id, created, source_tag: self.ckpt.tag.clone(), header: header_ref })?;
@@ -830,8 +873,16 @@ impl Walker<'_> {
         let me = self.opts.device.as_deref();
         let mut theirs: Vec<(String, NodeRef)> = Vec::new();
         let mut mine: Vec<(String, NodeRef)> = Vec::new();
-        for r in std::mem::take(&mut h.earlier) {
-            match self.reader.read::<SnapshotHeader>(&r.header) {
+        // Not the doubtful ones: without a proof, though an older snapshot of
+        // the same folder and computer has one.
+        let read: Vec<_> = std::mem::take(&mut h.earlier).into_iter().map(|r| (read_header(&mut self.reader, &r), r)).collect();
+        let mut first = std::mem::take(&mut h.proven);
+        for (x, r) in read.iter().filter_map(|(x, r)| Some((x.as_ref().ok()?, r))) {
+            note_proven(&mut first, r, x);
+        }
+        for (header, r) in read {
+            match header {
+                Ok(x) if x.proof.is_none() && first.get(&(r.source_tag.clone(), x.device.clone())).is_some_and(|p| *p < (r.created, r.id.clone())) => {}
                 Ok(header) if me.is_some() && header.device.is_some() && header.device.as_deref() != me => {
                     if self.opts.dedup_devices {
                         theirs.push((r.id, header.root));
@@ -1037,19 +1088,51 @@ pub(crate) fn hash_open(f: &mut File, len: u64) -> io::Result<blake3::Hash> {
 ///
 /// Snapshots another device wrote (the same path backed up there) are
 /// passed over when this device is known: its repack may delete their
-/// blocks while this run copies from them (research/repack.md).
+/// blocks while this run copies from them (research/repack.md). They don't
+/// count towards the 50 looked at either: a busy computer's snapshots must
+/// not hide this one's own last backup (roadmap P16.8).
+///
+/// Once there is a proven snapshot, newer ones without a proof are passed
+/// over too: files they list as stored would not be read again, whoever wrote
+/// them (roadmap P16.2, [`history`](crate::history)).
 pub(crate) fn walk_against<S: BlockStore, I: SnapshotIndex>(
     repo: &Repo<S, I>,
     key: &MasterKey,
     refs: &[&SnapshotRef],
     me: Option<&str>,
     unreadable: &mut dyn FnMut(&SnapshotRef, anyhow::Error),
-) -> Vec<(SnapshotRef, SnapshotHeader)> {
+) -> Against {
     let mut found: Vec<(SnapshotRef, SnapshotHeader)> = Vec::new();
-    for r in refs.iter().rev().take(50) {
-        match repo.load_header(key, r) {
-            Ok(h) if me.is_some() && h.device.is_some() && h.device.as_deref() != me => {}
+    // Without a proof, and none older with one seen yet.
+    let mut unproven: Vec<(SnapshotRef, SnapshotHeader)> = Vec::new();
+    let (mut without, mut passed) = (Vec::new(), Vec::new());
+    let mut looked_at = 0;
+    // One reader: headers sit close together, and another computer's busy
+    // folder can have hundreds.
+    let mut reader = TreeReader::new(repo.store(), key);
+    for r in refs.iter().rev() {
+        if looked_at == 50 {
+            break;
+        }
+        let h = read_header(&mut reader, r);
+        if h.as_ref().is_ok_and(|h| me.is_some() && h.device.is_some() && h.device.as_deref() != me) {
+            continue;
+        }
+        if let Ok(h) = &h
+            && h.proof.is_none()
+        {
+            without.push(r.created);
+            let complete = unproven.last().is_some_and(|(_, h)| !h.partial);
+            if !complete && (!h.partial || (found.is_empty() && unproven.is_empty())) {
+                unproven.push(((*r).clone(), h.clone()));
+            }
+            continue;
+        }
+        looked_at += 1;
+        match h {
             Ok(h) => {
+                unproven.clear();
+                passed.append(&mut without);
                 let partial = h.partial;
                 if found.is_empty() || !partial {
                     found.push(((*r).clone(), h));
@@ -1061,7 +1144,15 @@ pub(crate) fn walk_against<S: BlockStore, I: SnapshotIndex>(
             Err(e) => unreadable(r, e),
         }
     }
-    found
+    found.extend(unproven);
+    Against { snapshots: found, passed }
+}
+
+/// What [`walk_against`] found.
+pub(crate) struct Against {
+    pub snapshots: Vec<(SnapshotRef, SnapshotHeader)>,
+    /// When the doubtful ones were made that are newer than those.
+    pub passed: Vec<i64>,
 }
 
 /// Stored content found by [`DedupIndex::lookup`]: its extents and chunks,

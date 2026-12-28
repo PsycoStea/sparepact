@@ -257,8 +257,20 @@ async fn donated_space_changes_go_through_the_service() {
     let page = r_body(&app, &cookie, "/donating").await;
     assert!(page.contains("added") && page.contains("bigdisk"), "{page}");
     assert_eq!(State::load(&dir).unwrap().config.locations.len(), 2);
+    // Sharing less asks first, and changes nothing until it is confirmed.
+    let extra = extra.display().to_string();
+    let less = [("csrf", csrf.as_str()), ("op", "set"), ("path", extra.as_str()), ("gb", "0.0005")];
+    let r = req(&app, "POST", "/donating/location", HOST, Some(&cookie), &less).await;
+    assert!(r.body.contains("Share less anyway") && r.body.contains(r#"name="gb" value="0.0005""#), "{}", r.body);
+    assert_eq!(State::load(&dir).unwrap().config.locations[1].bytes, 1_000_000);
+    req(&app, "POST", "/donating/location", HOST, Some(&cookie), &[&less[..], &[("sure", "1")]].concat()).await;
+    assert_eq!(State::load(&dir).unwrap().config.locations[1].bytes, 500_000);
+    // Sharing more doesn't ask.
+    let more = [("csrf", csrf.as_str()), ("op", "set"), ("path", extra.as_str()), ("gb", "0.002")];
+    req(&app, "POST", "/donating/location", HOST, Some(&cookie), &more).await;
+    assert_eq!(State::load(&dir).unwrap().config.locations[1].bytes, 2_000_000);
     drop(app);
-    assert_eq!(svc.await.unwrap(), 2);
+    assert_eq!(svc.await.unwrap(), 4);
 }
 
 #[tokio::test]
@@ -404,6 +416,12 @@ async fn the_restore_task_page_says_how_it_went() {
     assert!(p.contains(r#"data-phase="ready""#) && p.contains("Getting ready") && p.contains("fetch('/restore/live'") && !p.contains("http-equiv"), "{p}");
     let live = || async { serde_json::from_str::<serde_json::Value>(&r_body(&app, &cookie, "/restore/live").await).unwrap() };
     assert_eq!(live().await["phase"], "ready");
+    // No connection: said on the page and by its script, in both phases.
+    let waits = |on: bool| ctx.waiting.store(on, std::sync::atomic::Ordering::Relaxed);
+    waits(true);
+    assert!(page().await.contains("Waiting for a connection") && live().await["note"].as_str().unwrap().starts_with("Waiting for a connection"));
+    waits(false);
+    assert!(!page().await.contains("Waiting for a connection") && live().await["note"].as_str().unwrap().starts_with("Getting ready"));
 
     // Writing files: the walk is done, so a percentage of the planned bytes.
     let progress = std::sync::Arc::new(sparepact_backup::RestoreProgress::default());
@@ -421,6 +439,10 @@ async fn the_restore_task_page_says_how_it_went() {
     assert!(p.contains("Mbps down") && !p.contains("started "), "running: the note says how long, not a frozen 'started': {p}");
     let d = live().await;
     assert_eq!((d["phase"].as_str(), d["pct"].as_u64(), d["big"].as_str()), (Some("restoring"), Some(36), Some("36%")), "{d}");
+    waits(true);
+    assert!(page().await.contains("Waiting for a connection") && live().await["note"].as_str().unwrap().starts_with("Waiting for a connection"));
+    waits(false);
+    assert_eq!(live().await["note"], "");
     // A block in flight: downloads move the bar within it, never past what it writes.
     set_n(&progress.block_base, 1_224_000_000);
     set_n(&progress.block_mark, sparepact_agent::limits::own_received());
@@ -546,7 +568,11 @@ async fn leaving_and_deleting_sit_at_the_bottom_of_devices_and_deleting_needs_th
     assert!(page.contains("Not deleted:") && !page.contains("tick the box."), "{page}");
 
     // Leaving and cancelling a leave also go to the coordinator and say why they failed.
-    req(&app, "POST", "/leave", HOST, Some(&cookie), &[("csrf", &csrf)]).await;
+    // Leaving asks first what it means for the backup, and says it can't
+    // tell; then it goes ahead.
+    let r = req(&app, "POST", "/leave", HOST, Some(&cookie), &[("csrf", &csrf)]).await;
+    assert!(r.body.contains("part of your backup may be deleted after warnings") && r.body.contains(r#"name="sure""#), "{}", r.body);
+    req(&app, "POST", "/leave", HOST, Some(&cookie), &[("csrf", &csrf), ("sure", "1")]).await;
     assert!(r_body(&app, &cookie, "/devices").await.contains("Not started:"));
     req(&app, "POST", "/leave/cancel", HOST, Some(&cookie), &[("csrf", &csrf)]).await;
     assert!(r_body(&app, &cookie, "/devices").await.contains("Not cancelled:"));
@@ -641,6 +667,31 @@ async fn the_level_badge_and_page_show_the_last_check_in() {
         let mut g = ctx.standing.lock().unwrap();
         let st = g.as_mut().unwrap();
         (st.used_bytes, st.allowance_bytes, st.over_since, st.allowance_full_bytes, st.ramp_ends_at) = (0, 0, None, None, None);
+    }
+    // Over it past the grace: old versions are trimmed, but not while a case
+    // is open. The user was told another date then.
+    {
+        let mut g = ctx.standing.lock().unwrap();
+        let st = g.as_mut().unwrap();
+        (st.credit_enforced, st.over_since, st.grace_ends) = (Some(true), Some(1), Some(5));
+    }
+    assert!(r_body(&app, &cookie, "/").await.contains("Old versions and deleted files are being trimmed"));
+    let mut heard: sparepact_protocol::CheckinResponse =
+        serde_json::from_str(r#"{"server_time":0,"observed_ip":"x","delete_pieces":[],"next_checkin_secs":300}"#).unwrap();
+    heard.shortfalls = vec![sparepact_protocol::Shortfall { id: "5a".repeat(8), state: "open".into(), cause: "choice".into(), not_before: 4_000_000_000, keep_bytes: 5, ..Default::default() }];
+    sparepact_agent::shortfall::after_checkin(&dir, &heard, 1_900_000_000);
+    for grace_ends in [5, 4_000_000_000] {
+        ctx.standing.lock().unwrap().as_mut().unwrap().grace_ends = Some(grace_ends);
+        let home = r_body(&app, &cookie, "/").await;
+        assert!(home.contains("Over the backup allowance") && home.contains("New backups are paused"), "{home}");
+        assert!(!home.contains("trimmed"), "{home}");
+    }
+    heard.shortfalls.clear();
+    sparepact_agent::shortfall::after_checkin(&dir, &heard, 1_900_000_000);
+    {
+        let mut g = ctx.standing.lock().unwrap();
+        let st = g.as_mut().unwrap();
+        (st.credit_enforced, st.over_since, st.grace_ends) = (Some(false), None, None);
     }
     let stars = r_body(&app, &cookie, "/stars").await;
     assert!(stars.contains("Up to 4 backup devices") && stars.contains("Deleted files kept 30 days") && stars.contains("for every 2"), "{stars}");
@@ -775,7 +826,10 @@ async fn setup_resumes_at_its_step() {
     );
     let page = r_body(&app, &cookie, &format!("/setup/folders?extra={}&on={}", urlencode(&format!("{sa}\n{sb}")), urlencode(&format!("{sa}\n{sb}")))).await;
     assert!(page.contains("a and b are both in Side. <a href=") && page.contains("Back up all of Side instead</a>"), "{page}");
-    let offer = page.split("data-offer").next().unwrap().rsplit("href=\"").next().unwrap().trim_end_matches("\" ").replace("&amp;", "&");
+    // This computer's own folders may be offered too (Desktop and Documents
+    // inside OneDrive).
+    let offers: Vec<String> = page.split("data-offer").map(|p| p.rsplit("href=\"").next().unwrap().trim_end_matches("\" ").replace("&amp;", "&")).collect();
+    let offer = offers.iter().find(|o| o.contains(&format!("pick={}", urlencode(&sp)))).unwrap_or(&offers[0]).clone();
     assert!(offer.starts_with("/setup/folders?") && offer.contains(&format!("pick={}", urlencode(&sp))), "{offer}");
     let page = r_body(&app, &cookie, &offer).await;
     assert!(row(&page, &sp).contains(r#"" checked>"#), "the folder offered is ticked: {page}");
@@ -983,7 +1037,7 @@ async fn home_says_the_files_are_safe_and_the_screens_use_the_new_words() {
     let docs = tmp.path().join("Documents");
     std::fs::create_dir_all(&docs).unwrap();
     let mut state = State::load(&dir).unwrap();
-    state.config.folders.push(FolderConfig { path: docs.clone(), skip: Vec::new(), builtin_skips: true });
+    state.config.folders.push(FolderConfig::new(docs.clone()));
     state.save_config().unwrap();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
     let mut st = Statuses::default();
@@ -1005,6 +1059,59 @@ async fn home_says_the_files_are_safe_and_the_screens_use_the_new_words() {
     assert!(home.contains(">Recent activity<") && home.contains("Backed up 3 changed files in &lt;Documents&gt;"), "activity is escaped: {home}");
     assert!(home.contains(r#"class="lvlbadge""#) && home.contains("Level <b>2</b> · "), "{home}");
     assert!(home.contains("You're all square"), "with standing in hand the verdict shows: {home}");
+    // The backup doesn't fit the space shared: that comes before "safe", in
+    // the tray's line too. A case that is only tried out shows nothing.
+    let case = |practice: bool| -> sparepact_protocol::CheckinResponse {
+        serde_json::from_value(serde_json::json!({
+            "server_time": now, "observed_ip": "x", "delete_pieces": [], "next_checkin_secs": 300,
+            "shortfalls": [{"id": "5a".repeat(8), "cause": "choice", "state": "open", "since": now, "not_before": now + 259_200,
+                "used_bytes": 500, "keep_bytes": 300, "practice": practice, "can_dispute": true}]
+        }))
+        .unwrap()
+    };
+    sparepact_agent::shortfall::after_checkin(&dir, &case(true), now);
+    let home = r_body(&app, &cookie, "/").await;
+    assert!(home.contains("<h1>Your files are safe</h1>") && !home.contains("no longer fits"), "only tried out: {home}");
+    sparepact_agent::shortfall::after_checkin(&dir, &case(false), now);
+    let home = r_body(&app, &cookie, "/").await;
+    assert_eq!(headline(&home), "Your backup no longer fits");
+    assert!(!home.contains("Your files are safe") && home.contains("but not before"), "{home}");
+    for button in ["Share more space", "Choose what to keep", "It wasn't me"] {
+        assert!(home.contains(button), "{button}: {home}");
+    }
+    // A folder whose backup was deleted: not "backed up", and one button back.
+    let mut state = State::load(&dir).unwrap();
+    state.config.folders[0].paused_by_rule = Some(now);
+    state.save_config().unwrap();
+    let page = r_body(&app, &cookie, "/folders").await;
+    assert!(page.contains("Backup deleted because it no longer fit") && page.contains("Back up again"), "{page}");
+    let csrf = csrf_of(&page);
+    req(&app, "POST", "/folders/resume", HOST, Some(&cookie), &[("csrf", &csrf), ("path", &docs.canonicalize().unwrap().display().to_string())]).await;
+    assert_eq!(State::load(&dir).unwrap().config.folders[0].paused_by_rule, None);
+    // Two folders, one of them paused and the case long closed: not "all
+    // backed up", on Home or in the tray; adding it again backs it up again.
+    let pics = tmp.path().join("Pictures");
+    std::fs::create_dir_all(&pics).unwrap();
+    let mut state = State::load(&dir).unwrap();
+    state.config.folders.push(FolderConfig { paused_by_rule: Some(now), ..FolderConfig::new(pics.canonicalize().unwrap()) });
+    state.save_config().unwrap();
+    let mut closed = case(false);
+    closed.shortfalls.clear();
+    sparepact_agent::shortfall::after_checkin(&dir, &closed, now);
+    let home = r_body(&app, &cookie, "/").await;
+    assert_eq!(headline(&home), "1 of 2 folders backed up");
+    let tray = tray_req(&app, "GET", "/tray.json", HOST, Some(&secret)).await.body;
+    assert!(tray.contains("1 of 2 folders backed up") && !tray.contains(r#""kind":"ok""#), "{tray}");
+    let page = r_body(&app, &cookie, "/folders").await;
+    let csrf = csrf_of(&page);
+    req(&app, "POST", "/folders/add", HOST, Some(&cookie), &[("csrf", &csrf), ("path", &pics.display().to_string()), ("skip", "")]).await;
+    let mut state = State::load(&dir).unwrap();
+    assert_eq!(state.config.folders.iter().filter(|f| f.paused_by_rule.is_some()).count(), 0, "added again: resumed");
+    state.config.folders.pop();
+    state.save_config().unwrap();
+    let mut closed = case(false);
+    closed.shortfalls.clear();
+    sparepact_agent::shortfall::after_checkin(&dir, &closed, now);
     // Negative control: a failing folder is not "safe".
     let mut bad = Statuses::default();
     bad.folders.insert(folder_key(&docs), FolderStatus { last_try: Some(now), last_error: Some("no access".into()), failures: 1, ..Default::default() });
@@ -1059,7 +1166,7 @@ async fn pages_never_touch_the_donated_space() {
     let (place, away) = (t.path().join("place"), t.path().join("away"));
     let mut state = State::load(&dir).unwrap();
     state.config.locations = [&place, &away]
-        .map(|p| sparepact_agent::locations::LocationConfig { path: p.clone(), bytes: 1_000_000 })
+        .map(|p| sparepact_agent::locations::LocationConfig::new(p.clone(), 1_000_000))
         .to_vec();
     state.save_config().unwrap();
     // The service has it open, with an upload half received.

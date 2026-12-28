@@ -24,7 +24,10 @@ use serde::{Deserialize, Serialize};
 use sparepact_core::MasterKey;
 use sparepact_protocol::auth::DeviceKey;
 
-use crate::locations::LocationConfig;
+use crate::{
+    locations::LocationConfig,
+    state_file::{self, Content},
+};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Config {
@@ -41,6 +44,26 @@ pub struct Config {
     /// location: `<state>/pieces` with `offered_bytes`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub locations: Vec<LocationConfig>,
+    /// [`LocationConfig::id`] of the default location, while `locations` is
+    /// empty: it isn't written down there, because the state folder may move.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own_drive: Option<String>,
+    /// Running total, only ever growing: donated space given up on a drive
+    /// that was offline ([`sparepact_protocol::ShareReport::lost_bytes`]).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub share_lost_bytes: u64,
+    /// When this device last gave up donated space that was there: a choice
+    /// made here. It never deletes a backup for one it knows nothing about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_lowered_at: Option<i64>,
+    /// There has been a `trim.json`: if it's gone, something happened to it
+    /// (see [`crate::trim`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub trim_used: bool,
+    /// Markers of drives that were given up while they were away: such a
+    /// drive may come back to this computer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub old_markers: Vec<String>,
     /// Repair duty: help rebuild other people's blocks when their owners are
     /// away (docs/research/leave-and-peer-repair.md). On unless the user opts
     /// out (`sparepact-agent repair-duty off`).
@@ -72,6 +95,19 @@ pub struct Config {
 
 fn yes() -> bool {
     true
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+fn name_all(c: &mut Config) -> bool {
+    if c.locations.is_empty() {
+        let new = c.own_drive.is_none();
+        c.own_drive.get_or_insert_with(crate::locations::new_id);
+        return new;
+    }
+    crate::locations::name(&mut c.locations)
 }
 
 /// Atomic replace; each write has its own temporary file (the app and the
@@ -115,7 +151,7 @@ impl State {
     pub fn load(dir: &Path) -> Result<Self> {
         let path = dir.join("config.json");
         let config = serde_json::from_slice(
-            &fs::read(&path).with_context(|| format!("no Sparepact device in {} (run init or join)", dir.display()))?,
+            &state_file::bytes(&path)?.with_context(|| format!("no Sparepact device in {} (run init or join)", dir.display()))?,
         )?;
         // The relay list is one per process (the agent has one state folder).
         // Unit tests load many folders at once, and only the relays tests set
@@ -132,7 +168,10 @@ impl State {
     /// Changes one thing in the config as saved now, not as loaded: the app
     /// edits folders and donated space while the service runs on its copy.
     pub(crate) fn update_saved_config(&self, f: impl FnOnce(&mut Config)) -> Result<()> {
-        let mut c = Self::load(&self.dir).map(|s| s.config).unwrap_or_else(|_| self.config.clone());
+        let mut c = match state_file::read(&self.dir.join("config.json"))? {
+            Content::Good(c) => c,
+            Content::None | Content::Damaged => self.config.clone(),
+        };
         f(&mut c);
         write_config(&self.dir, &c)
     }
@@ -163,9 +202,38 @@ impl State {
             return Vec::new();
         }
         if !self.config.locations.is_empty() {
-            return self.config.locations.clone();
+            let own = self.pieces_dir();
+            let make = |l: &LocationConfig| LocationConfig { make: l.path == own, ..l.clone() };
+            let mut all: Vec<_> = self.config.locations.iter().map(make).collect();
+            crate::locations::find_moved(&mut all);
+            return all;
         }
-        vec![LocationConfig { path: self.pieces_dir(), bytes: self.config.offered_bytes }]
+        vec![LocationConfig { id: self.config.own_drive.clone(), ..LocationConfig::new(self.pieces_dir(), self.config.offered_bytes) }]
+    }
+
+    /// Gives every storage location its ID, once, in the saved config.
+    pub fn name_drives(&self) -> Result<()> {
+        let mut c = Self::load(&self.dir)?.config;
+        if !c.can_donate || !name_all(&mut c) {
+            return Ok(());
+        }
+        // The very same IDs, in the config as it is by now.
+        self.update_saved_config(|saved| {
+            if saved.locations.len() == c.locations.len() {
+                saved.locations.iter_mut().zip(&c.locations).for_each(|(s, c)| s.id = c.id.clone());
+            }
+            saved.own_drive = c.own_drive.clone();
+        })
+    }
+
+    /// Saves where drives are that changed places.
+    pub fn save_moved_locations(&self) -> Result<()> {
+        if crate::locations::find_moved(&mut Self::load(&self.dir)?.config.locations) {
+            self.update_saved_config(|c| {
+                crate::locations::find_moved(&mut c.locations);
+            })?;
+        }
+        Ok(())
     }
 
     /// The storage locations as they are now, to look at only
@@ -322,6 +390,11 @@ pub(crate) mod tests {
             can_donate: false,
             offered_bytes: 0,
             locations: Vec::new(),
+            share_lost_bytes: 0,
+            share_lowered_at: None,
+            trim_used: false,
+            old_markers: Vec::new(),
+            own_drive: None,
             repair_duty: true,
             left_at: None,
             coordinator_key: None,
@@ -399,7 +472,7 @@ pub(crate) mod tests {
         let service = State::create(t.path(), cfg(), &DeviceKey::generate(), None).unwrap();
         // The app adds a folder while the service runs on its own copy.
         let mut app = State::load(t.path()).unwrap();
-        app.config.folders.push(crate::autobackup::FolderConfig { path: "/docs".into(), skip: Vec::new(), builtin_skips: true });
+        app.config.folders.push(crate::autobackup::FolderConfig::new("/docs".into()));
         app.save_config().unwrap();
         service.save_coordinator_key("k").unwrap();
         service.mark_left(5).unwrap();

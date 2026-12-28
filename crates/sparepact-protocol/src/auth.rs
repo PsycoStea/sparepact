@@ -43,6 +43,8 @@ pub enum AuthError {
     BadSignature,
     #[error("ticket has expired")]
     Expired,
+    #[error("malformed order: {0}")]
+    BadOrder(crate::TrimError),
 }
 
 /// A device's identity key.
@@ -196,6 +198,13 @@ impl DeviceKey {
             signature: hex::encode(self.0.sign(&removal_message(device_id, kind, removed_at)).to_bytes()),
         }
     }
+
+    /// The coordinator's order to delete snapshots: `order` with its
+    /// `signature` filled in (whatever was there is replaced).
+    pub fn sign_trim(&self, order: crate::TrimOrder) -> crate::TrimOrder {
+        let signature = hex::encode(self.0.sign(&trim_message(&order)).to_bytes());
+        crate::TrimOrder { signature, ..order }
+    }
 }
 
 /// What the coordinator signs for each reply to a signed request: bound to
@@ -212,6 +221,57 @@ pub fn response_message(device_id: &str, nonce: &str, method: &str, path: &str, 
 
 pub fn removal_message(device_id: &str, kind: &str, removed_at: i64) -> Vec<u8> {
     format!("sparepact-removal-v1\n{device_id}\n{kind}\n{removed_at}").into_bytes()
+}
+
+/// What a [`TrimOrder`](crate::TrimOrder)'s signature covers: every other
+/// field, one per line, in this order.
+///
+/// ```text
+/// sparepact-v0-trim\n{id}\n{shortfall_id}\n{account_id}\n{device_id}\n{cause}
+/// \n{keep_bytes}\n{issued_at}\n{expires_at}\n{list(snapshots)}\n{list(whole_folders)}
+/// ```
+///
+/// (one message; the line break is only for reading). Texts are written as
+/// `{length in bytes}:{text}`, so nothing inside one can pass for the next
+/// field. `list` is the BLAKE3 (hex) of the number of entries, `\n`, and then
+/// every entry as such a text: two different lists never give the same
+/// message, nor does the same list in another order.
+pub fn trim_message(order: &crate::TrimOrder) -> Vec<u8> {
+    // Every field by name: one added later doesn't compile until it is
+    // signed too.
+    let crate::TrimOrder {
+        id,
+        shortfall_id,
+        account_id,
+        device_id,
+        cause,
+        keep_bytes,
+        snapshots,
+        whole_folders,
+        issued_at,
+        expires_at,
+        signature: _,
+    } = order;
+    let text = |s: &str| format!("{}:{s}", s.len());
+    let list = |ids: &[String]| {
+        let mut h = blake3::Hasher::new();
+        h.update(format!("{}\n", ids.len()).as_bytes());
+        for i in ids {
+            h.update(text(i).as_bytes());
+        }
+        h.finalize().to_hex()
+    };
+    format!(
+        "sparepact-v0-trim\n{}\n{}\n{}\n{}\n{}\n{keep_bytes}\n{issued_at}\n{expires_at}\n{}\n{}",
+        text(id),
+        text(shortfall_id),
+        text(account_id),
+        text(device_id),
+        text(cause),
+        list(snapshots),
+        list(whole_folders),
+    )
+    .into_bytes()
 }
 
 /// Checks the coordinator's signature on a reply. `coordinator_key` is the
@@ -242,6 +302,26 @@ pub fn verify_removal(coordinator_key: &str, device_id: &str, r: &crate::Removal
     let key = parse_device_id(coordinator_key)?;
     let sig = parse_signature(&r.signature).ok_or(AuthError::BadSignature)?;
     key.verify_strict(&removal_message(&r.device_id, &r.kind, r.removed_at), &sig).map_err(|_| AuthError::BadSignature)
+}
+
+/// Checks an order to delete snapshots: signed with `coordinator_key`, naming
+/// this account and device, well formed and within the limits
+/// ([`TrimOrder::check`](crate::TrimOrder::check)). Whether it has expired is
+/// the caller's check: `expires_at` is the last moment to start, and a device
+/// that was interrupted finishes a started order after it.
+pub fn verify_trim(
+    coordinator_key: &str,
+    account_id: &str,
+    device_id: &str,
+    order: &crate::TrimOrder,
+) -> Result<(), AuthError> {
+    if order.account_id != account_id || order.device_id != device_id {
+        return Err(AuthError::BadSignature);
+    }
+    let key = parse_device_id(coordinator_key)?;
+    let sig = parse_signature(&order.signature).ok_or(AuthError::BadSignature)?;
+    key.verify_strict(&trim_message(order), &sig).map_err(|_| AuthError::BadSignature)?;
+    order.check().map_err(AuthError::BadOrder)
 }
 
 impl std::fmt::Debug for DeviceKey {
@@ -730,5 +810,128 @@ mod tests {
         let theirs = coord.sign_removal("other", crate::removal_kind::REMOVED, 1000);
         let relabelled = crate::RemovalInstruction { device_id: "dev".into(), ..theirs };
         assert_eq!(verify_removal(&k, "dev", &relabelled), Err(AuthError::BadSignature));
+    }
+
+    fn trim_order(device: &str) -> crate::TrimOrder {
+        crate::TrimOrder {
+            id: "0d".repeat(16),
+            shortfall_id: "5a".repeat(8),
+            account_id: "ac".repeat(16),
+            device_id: device.into(),
+            cause: crate::shortfall::CHOICE.into(),
+            keep_bytes: 300,
+            snapshots: vec!["01".into(), "02".into(), "03".into()],
+            whole_folders: vec!["02".into(), "03".into()],
+            issued_at: 1000,
+            expires_at: 2000,
+            signature: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_trim_order_verifies_only_for_its_account_device_and_key() {
+        let coord = DeviceKey::generate();
+        let (k, me, acct) = (coord.device_id(), "d0".repeat(32), "ac".repeat(16));
+        let o = coord.sign_trim(trim_order(&me));
+        assert_eq!(verify_trim(&k, &acct, &me, &o), Ok(()));
+        assert_eq!(verify_trim(&k, &acct, &"d1".repeat(32), &o), Err(AuthError::BadSignature));
+        assert_eq!(verify_trim(&k, &"ad".repeat(16), &me, &o), Err(AuthError::BadSignature));
+        let forged = DeviceKey::generate().sign_trim(trim_order(&me));
+        assert_eq!(verify_trim(&k, &acct, &me, &forged), Err(AuthError::BadSignature));
+        assert_eq!(verify_trim(&k, &acct, &me, &trim_order(&me)), Err(AuthError::BadSignature), "not signed");
+        // Signed, but not an order an agent may follow.
+        let empty = coord.sign_trim(crate::TrimOrder { snapshots: vec![], whole_folders: vec![], ..trim_order(&me) });
+        assert_eq!(verify_trim(&k, &acct, &me, &empty), Err(AuthError::BadOrder(crate::TrimError::Empty)));
+    }
+
+    /// Every field of the order as it is sent, taken from its JSON so that
+    /// none is forgotten.
+    #[test]
+    fn a_trim_order_signature_covers_every_field() {
+        use serde_json::Value;
+        let coord = DeviceKey::generate();
+        let o = coord.sign_trim(trim_order(&"d0".repeat(32)));
+        let json = serde_json::to_value(&o).unwrap();
+        let fields: Vec<String> = json.as_object().unwrap().keys().filter(|k| *k != "signature").cloned().collect();
+        assert_eq!(fields.len(), 10);
+        for f in &fields {
+            let mut changed = json.clone();
+            let v = &mut changed[f.as_str()];
+            *v = match &*v {
+                Value::String(s) if f == "cause" => {
+                    assert_eq!(s, crate::shortfall::CHOICE);
+                    crate::shortfall::FAULT.into()
+                }
+                // Another valid ID of the same length.
+                Value::String(s) => format!("{}f", &s[..s.len() - 1]).into(),
+                Value::Number(n) => (n.as_i64().unwrap() + 1).into(),
+                Value::Array(a) => a[1..].to_vec().into(),
+                other => panic!("{f}: {other}"),
+            };
+            let changed: crate::TrimOrder = serde_json::from_value(changed).unwrap();
+            assert_ne!(changed, o, "{f}");
+            // Asked as the account and device it now names: only the
+            // signature is left to refuse it.
+            assert_eq!(
+                verify_trim(&coord.device_id(), &changed.account_id, &changed.device_id, &changed),
+                Err(AuthError::BadSignature),
+                "{f}"
+            );
+        }
+    }
+
+    #[test]
+    fn different_trim_orders_never_share_a_message() {
+        let list = |snapshots: &[&str], whole: &[&str]| {
+            trim_message(&crate::TrimOrder {
+                snapshots: snapshots.iter().map(|s| s.to_string()).collect(),
+                whole_folders: whole.iter().map(|s| s.to_string()).collect(),
+                ..trim_order("d")
+            })
+        };
+        let all = [
+            list(&[], &[]),
+            list(&[""], &[]),
+            list(&["", ""], &[]),
+            list(&["abc"], &[]),
+            list(&["ab", "c"], &[]),
+            list(&["a", "bc"], &[]),
+            list(&["c", "ab"], &[]),
+            list(&["ab\nc"], &[]),
+            list(&["ab1:c"], &[]),
+            list(&["ab"], &["c"]),
+            list(&[], &["ab", "c"]),
+        ];
+        assert_eq!(all.iter().collect::<std::collections::HashSet<_>>().len(), all.len());
+        // Text moved from one field to the next, separator included.
+        let two = |id: &str, shortfall_id: &str| {
+            trim_message(&crate::TrimOrder { id: id.into(), shortfall_id: shortfall_id.into(), ..trim_order("d") })
+        };
+        assert_ne!(two("a\nb", "c"), two("a", "b\nc"));
+        assert_ne!(two("a", "bc"), two("ab", "c"));
+    }
+
+    /// Each kind of signed message starts with a line of its own, so a
+    /// signature on one is never good for another.
+    #[test]
+    fn a_trim_order_is_no_other_signed_message() {
+        let commit = crate::CommitBlockRequest { kind: crate::BlockKind::Data, piece_len: 1, pieces: vec![], footer_digest: None };
+        let all = [
+            trim_message(&trim_order("d")),
+            removal_message("d", "k", 1),
+            response_message("d", "n", "POST", "/p", 200, b""),
+            request_message("POST", "/p", 1, "n", b""),
+            receipt_message("b", 1, "h", 1),
+            bound_receipt_message("b", 1, "h", 1, "n"),
+            store_ticket_message("b", 1, "d", "h", 1, 1),
+            bound_store_ticket_message("b", 1, "d", "h", 1, 1, "n"),
+            fetch_ticket_message("b", 1, "h", "f", 1),
+            fetch_range_ticket_message("b", 1, "h", "f", 0, 1, 1),
+            ownership_message("a", "b", &commit, 1),
+        ];
+        let first: std::collections::HashSet<&[u8]> =
+            all.iter().map(|m| m.split(|b| *b == b'\n').next().unwrap()).collect();
+        assert_eq!(first.len(), all.len());
+        assert!(first.contains(&b"sparepact-v0-trim"[..]));
     }
 }

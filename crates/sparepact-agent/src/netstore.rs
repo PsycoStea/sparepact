@@ -31,6 +31,7 @@
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     fs::{self, File},
+    future::Future,
     io::{BufReader, BufWriter, Write},
     ops::Deref,
     path::{Path, PathBuf},
@@ -47,7 +48,10 @@ use futures::{
     future::{join_all, try_join_all},
     stream::FuturesUnordered,
 };
-use iroh::{Endpoint, endpoint::Connection};
+use iroh::{
+    Endpoint,
+    endpoint::{Connection, ConnectionError},
+};
 use sparepact_backup::{
     BlockKind, BlockListing, BlockSink, BlockStore, NodeRef, Seek, SnapshotGone, SnapshotIndex, SnapshotRef,
     store::BlockId,
@@ -74,6 +78,7 @@ use crate::{
     endpoint_addr,
     journal::{Entry, Journal},
     limits::{Dir, Lane},
+    patience::{Patience, Waits},
     pieces::{
         BadPiece, CUT_SHORT_BYTES, PIECE_ALPN, PieceStore, StoreHeader, Transfer, fetch_piece, fetch_piece_range,
         is_bad_piece, store_piece,
@@ -163,7 +168,7 @@ impl Speeds {
                     v.len()
                 );
                 if v.len() > 1 {
-                    line.push_str(&format!(", slowest {} at {:.1} Mbps", &slow_id[..8.min(slow_id.len())], slow.mbps()));
+                    line.push_str(&format!(", slowest {} at {:.1} Mbps", crate::short(slow_id), slow.mbps()));
                 }
                 if relayed > 0 {
                     line.push_str(&format!(", {relayed} through a relay"));
@@ -285,6 +290,8 @@ pub struct Inner {
     /// Commits and deletes are written here once the coordinator has
     /// accepted them (piece-map-recovery.md).
     journal: Option<Arc<Journal>>,
+    /// A restore: a lost connection is waited out ([`Inner::be_patient`]).
+    patience: Mutex<Option<Arc<Patience>>>,
 }
 
 /// How long a store remembers a holder's speed and trouble (a failed or
@@ -434,6 +441,31 @@ struct Raced<T> {
     /// their footer disagrees with the ones kept.
     bad: Vec<(usize, String, bool)>,
     spares: usize,
+    /// The pieces (as in `bad`) whose connection was lost or never made: they
+    /// may come at the next try.
+    lost: Vec<usize>,
+    /// The other failed ones.
+    refused: Vec<usize>,
+}
+
+/// A piece's holder couldn't be reached.
+#[derive(Debug)]
+struct Unreached(String);
+
+impl std::fmt::Display for Unreached {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Unreached {}
+
+/// Whether a piece's fetch failed for its connection, not for what its
+/// holder said or sent.
+fn lost(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        c.is::<Unreached>() || c.downcast_ref::<ConnectionError>().is_some_and(|c| !matches!(c, ConnectionError::LocallyClosed))
+    })
 }
 
 /// Runs a block's fetches (fetch-fastest-10.md): the first `first` pieces
@@ -467,7 +499,7 @@ where
         live.insert(i, (tokio::time::Instant::now(), false));
         running.push(fetch(i));
     }
-    let mut raced = Raced { ok: Vec::new(), errors: Vec::new(), bad: Vec::new(), spares: 0 };
+    let mut raced = Raced { ok: Vec::new(), errors: Vec::new(), bad: Vec::new(), spares: 0, lost: Vec::new(), refused: Vec::new() };
     let mut took = Vec::new();
     let mut failed: HashSet<String> = HashSet::new();
     // The pieces that arrived, by key, in the order the keys first came.
@@ -508,6 +540,7 @@ where
                         if is_bad_piece(&e) {
                             raced.bad.push((i, format!("{e:#}"), true));
                         }
+                        if lost(&e) { &mut raced.lost } else { &mut raced.refused }.push(i);
                         raced.errors.push(format!("{e:#}"));
                         let device = choices[i].device.clone();
                         trouble(&device);
@@ -558,6 +591,7 @@ where
             trouble(&choices[i].device);
             let why = format!("piece {}: its footer disagrees with the other pieces'", choices[i].index);
             raced.bad.push((i, why, false));
+            raced.refused.push(i);
         }
     }
     raced.ok.truncate(DATA_SHARDS);
@@ -591,6 +625,7 @@ impl NetworkStore {
                 holders: Mutex::default(),
                 repacking: AtomicBool::new(false),
                 journal: None,
+                patience: Mutex::default(),
             }),
         })
     }
@@ -654,13 +689,13 @@ impl Inner {
         // time out once and then answer normally.
         if lab_dead(id) {
             tokio::time::sleep(Duration::from_secs(60)).await;
-            bail!("can't reach device {}: lab: timed out", &id[..8.min(id.len())]);
+            bail!("can't reach device {}: lab: timed out", crate::short(id));
         }
         let attempt = || async {
             self.endpoint
                 .connect(endpoint_addr(id, dial)?, PIECE_ALPN)
                 .await
-                .map_err(|e| anyhow!("can't reach device {}: {e:#}", &id[..8]))
+                .map_err(|e| anyhow!("can't reach device {}: {e:#}", crate::short(id)))
         };
         let c = match attempt().await {
             Ok(c) => c,
@@ -694,7 +729,7 @@ impl Inner {
         let known_gone = || gone_set.is_some_and(|(g, _)| g.lock().unwrap().contains(id));
         let gone = || {
             let when = gone_set.map_or("", |(_, w)| w);
-            anyhow!("can't reach device {}: it didn't answer earlier {when}", &id[..8.min(id.len())])
+            anyhow!("can't reach device {}: it didn't answer earlier {when}", crate::short(id))
         };
         if known_gone() {
             return Err(gone());
@@ -782,7 +817,7 @@ impl Inner {
         let pieces = self
             .store_replacing(&mut request, placement.targets, &hashes, dir)
             .await
-            .with_context(|| format!("uploading block {}", &block_id[..8]))?;
+            .with_context(|| format!("uploading block {}", crate::short(&block_id)))?;
         let path = format!("/v0/blocks/{block_id}");
         let footer_digest = Some(info.footer_digest.to_hex().to_string());
         let commit = CommitBlockRequest { kind, piece_len: info.piece_len, pieces, footer_digest };
@@ -859,7 +894,7 @@ impl Inner {
             {
                 let mut gone = self.unreachable.lock().unwrap();
                 for (index, device, e) in &failed {
-                    warn!(piece = index, device = &device[..8.min(device.len())], "{e:#}; sending it to another donor");
+                    warn!(piece = index, device = crate::short(device), "{e:#}; sending it to another donor");
                     gone.insert(device.clone());
                 }
             }
@@ -966,7 +1001,7 @@ impl Inner {
         let result = self.repair_in(job, &dir).await;
         let _ = fs::remove_dir_all(&dir);
         self.clear_connections();
-        result.with_context(|| format!("repairing block {}", &job.block_id[..8.min(job.block_id.len())]))
+        result.with_context(|| format!("repairing block {}", crate::short(&job.block_id)))
     }
 
     async fn repair_in(&self, job: &RepairJob, dir: &Path) -> Result<usize> {
@@ -974,7 +1009,9 @@ impl Inner {
         let rebuilt = dir.join("rebuilt");
         fs::create_dir_all(&fetched)?;
         fs::create_dir_all(&rebuilt)?;
-        let (paths, _) = self.download(&job.block_id, &fetched).await?;
+        let loc = self.locate(&job.block_id, None).await?;
+        room_for_repair(dir, loc.piece_len)?;
+        let (paths, _) = self.download_from(&job.block_id, loc, &fetched).await?;
 
         let (missing, out) = (job.missing.clone(), rebuilt.clone());
         let report = tokio::task::spawn_blocking(move || -> Result<_> {
@@ -1062,7 +1099,7 @@ impl Inner {
             let conn = self
                 .connection_noting(&p.device_id, &p.dial, Some((gone, "for this block")))
                 .await
-                .map_err(|e| anyhow!("piece {}: {e:#}", p.index))?;
+                .map_err(|e| Unreached(format!("piece {}: {e:#}", p.index)))?;
             let t = fetch_piece(&conn, block_id, p.index, loc.piece_len, p.fetch_ticket.as_ref(), dest, self.lane).await?;
             (t.bytes, Some(t))
         };
@@ -1100,6 +1137,57 @@ impl Inner {
         })
     }
 
+    /// From now on a lost connection is waited out instead of ending the read
+    /// (a restore, see [`patience`](crate::patience)). `tell` hears when it
+    /// starts and stops waiting.
+    pub fn be_patient(&self, tell: impl Fn(bool) + Send + Sync + 'static) {
+        self.be_patient_for(Waits::default(), tell);
+    }
+
+    fn be_patient_for(&self, waits: Waits, tell: impl Fn(bool) + Send + Sync + 'static) {
+        *self.patience.lock().unwrap() = Some(Arc::new(Patience::new(waits, tell)));
+    }
+
+    fn patience(&self) -> Option<Arc<Patience>> {
+        self.patience.lock().unwrap().clone()
+    }
+
+    /// Runs one step of a read of only a part of a block. Not tried again
+    /// here: the whole block is fetched instead, and that is.
+    fn step<T>(&self, work: impl Future<Output = Result<T>>) -> Result<T> {
+        match self.patience() {
+            Some(p) => self.rt.block_on(p.watch(work)).0,
+            None => self.rt.block_on(work),
+        }
+    }
+
+    /// [`Self::download_from`], for as long as it takes if this store is
+    /// patient: each time with fresh tickets and addresses and on new
+    /// connections, for the pieces that haven't come yet.
+    async fn download_patiently(&self, block_id: &str, dir: &Path) -> Result<(Vec<PathBuf>, WireKind)> {
+        let Some(p) = self.patience() else { return self.download(block_id, dir).await };
+        let (have, tries) = (Have::default(), std::cell::Cell::new(0));
+        let work = || async {
+            // Its own folder: a write of the last try may still be going on.
+            let dir = dir.join(format!("try{}", tries.replace(tries.get() + 1)));
+            fs::create_dir_all(&dir)?;
+            let loc = self.locate(block_id, None).await?;
+            self.download_missing(block_id, loc, &dir, &have).await
+        };
+        let passes = |e: &anyhow::Error| {
+            let short = e.chain().find_map(|c| c.downcast_ref::<FetchShort>());
+            !self.endpoint.is_closed() && !over_cap(e) && short.map_or_else(|| crate::coord::passing(e), |s| s.lost && have.enough_left())
+        };
+        let before_again = |slept: bool| {
+            self.clear_connections();
+            // Perhaps only because the ticket had run out.
+            if slept {
+                have.refused.lock().unwrap().clear();
+            }
+        };
+        p.persist(work, passes, before_again).await
+    }
+
     /// Fetches the first 10 verified pieces of a block whose footers agree
     /// into `dir` (fetch-fastest-10.md): the 10 expected soonest, a spare
     /// from another holder for each piece that fails, is late or disagrees,
@@ -1107,9 +1195,24 @@ impl Inner {
     /// [`DonorFault`].
     async fn download(&self, block_id: &str, dir: &Path) -> Result<(Vec<PathBuf>, WireKind)> {
         let loc = self.locate(block_id, None).await?;
+        self.download_from(block_id, loc, dir).await
+    }
+
+    async fn download_from(&self, block_id: &str, loc: BlockLocation, dir: &Path) -> Result<(Vec<PathBuf>, WireKind)> {
+        self.download_missing(block_id, loc, dir, &Have::default()).await
+    }
+
+    /// [`Self::download_from`], without the pieces in `have`, which grows by
+    /// each verified piece that comes.
+    async fn download_missing(&self, block_id: &str, loc: BlockLocation, dir: &Path, have: &Have) -> Result<(Vec<PathBuf>, WireKind)> {
         let me = self.local.as_ref().map(|(id, _)| id.as_str());
         let choices = self.choices(&loc.pieces, me);
-        let order = fetch_order(&choices);
+        let mut order = fetch_order(&choices);
+        {
+            let (held, refused) = (have.pieces.lock().unwrap(), have.refused.lock().unwrap());
+            let at = |i: usize| loc.pieces[i].index;
+            order.sort_by_key(|&i| (!held.contains_key(&at(i)), refused.contains(&at(i))));
+        }
         let cut_before = CUT_SHORT_BYTES.load(std::sync::atomic::Ordering::Relaxed);
         // Devices that didn't answer a dial for this block: their other
         // pieces fail at once instead of dialing again.
@@ -1119,7 +1222,22 @@ impl Inner {
             let dest = dir.join(format!("p{:02}.piece", p.index));
             let gone = &gone;
             async move {
+                // The record is the coordinator's word of now, as for a piece
+                // that comes now.
+                let held = have.pieces.lock().unwrap().get(&p.index).cloned();
+                if let Some((path, f)) = held
+                    && check_footer(&f, block_id, p, NETWORK_STRIPE_LEN).is_ok()
+                    && check_digest(&f, loc).is_ok()
+                {
+                    return (i, Ok((path, 0, f)));
+                }
                 let r = self.fetch_one(block_id, (p, loc), &dest, me, gone).await;
+                if let Ok((len, f)) = &r {
+                    have.pieces.lock().unwrap().insert(p.index, (dest.clone(), f.clone()));
+                    let mut s = self.stats.lock().unwrap();
+                    s.pieces_down += 1;
+                    s.bytes_down += len;
+                }
                 (i, r.map(|(len, f)| (dest, len, f)))
             }
         };
@@ -1128,19 +1246,16 @@ impl Inner {
         let cut = CUT_SHORT_BYTES.load(std::sync::atomic::Ordering::Relaxed).saturating_sub(cut_before);
         {
             let mut s = self.stats.lock().unwrap();
-            for (_, len, _) in &raced.ok {
-                s.pieces_down += 1;
-                s.bytes_down += len;
-            }
             s.spares += raced.spares;
             s.cut_short_bytes += cut;
         }
         if raced.ok.len() < DATA_SHARDS {
+            have.refused.lock().unwrap().extend(raced.refused.iter().map(|&i| loc.pieces[i].index));
             return Err(fetch_failed(block_id, &choices, &raced));
         }
         if !raced.bad.is_empty() {
             // Rebuilt from the others; say who sent the pieces left out.
-            warn!("block {}: {}", &block_id[..8], fetch_failed(block_id, &choices, &raced).root_cause());
+            warn!("block {}: {}", crate::short(block_id), fetch_failed(block_id, &choices, &raced).root_cause());
         }
         self.stats.lock().unwrap().blocks_fetched += 1;
         Ok((raced.ok.into_iter().map(|(path, _, _)| path).collect(), loc.kind))
@@ -1169,7 +1284,7 @@ impl Inner {
             let conn = self
                 .connection_noting(&p.device_id, &p.dial, Some((gone, "for this block")))
                 .await
-                .map_err(|e| anyhow!("piece {}: {e:#}", p.index))?;
+                .map_err(|e| Unreached(format!("piece {}: {e:#}", p.index)))?;
             let (footer, t) =
                 fetch_piece_range(&conn, block_id, p.index, start, end, p.range_ticket.as_ref(), dest, self.lane).await?;
             (footer, Some(t))
@@ -1252,7 +1367,7 @@ impl Inner {
     /// fallback carries on from there.
     fn read_prefix(&self, key: &MasterKey, block_id: &str, plain_end: u64, out: &mut Counted, dir: &Path) -> Result<bool> {
         // How big the pieces are, without tickets or a charge.
-        let info: BlockLocation = self.rt.block_on(self.coord.get(&format!("/v0/blocks/{block_id}")))?;
+        let info: BlockLocation = self.step(self.coord.get(&format!("/v0/blocks/{block_id}")))?;
         let payload = info.piece_len.saturating_sub(FOOTER_LEN as u64);
         if info.kind != WireKind::Data || payload == 0 {
             return Ok(false);
@@ -1261,14 +1376,14 @@ impl Inner {
         let (mut have, mut chosen, mut fetched, mut rounds) = (0u64, Vec::<u8>::new(), 0u64, 0);
         let mut agreed = None;
         loop {
-            let loc = self.rt.block_on(self.locate(block_id, Some((have, end))))?;
+            let loc = self.step(self.locate(block_id, Some((have, end))))?;
             if loc.range != Some([have, end]) {
                 // Whole-piece tickets instead of range ones (an old
                 // coordinator binary): fetch whole pieces instead.
                 return Ok(false);
             }
             let round = self.range_round(block_id, &loc, (have, end), (&chosen, agreed.as_ref()), dir);
-            let (footers, bytes) = self.rt.block_on(round)?;
+            let (footers, bytes) = self.step(round)?;
             fetched += bytes;
             rounds += 1;
             if footers.iter().any(|f| !f.same_block(&footers[0])) {
@@ -1283,12 +1398,12 @@ impl Inner {
                 .collect::<std::io::Result<Vec<_>>>()?;
             let skip = out.n;
             let reached = decode_prefix(key, &footers[0], readers, have, skip, plain_end, out)
-                .with_context(|| format!("rebuilding the start of block {}", &block_id[..8]))?;
+                .with_context(|| format!("rebuilding the start of block {}", crate::short(block_id)))?;
             if reached >= plain_end {
                 break;
             }
             if have >= payload {
-                bail!("block {} ends at {reached} but files need bytes up to {plain_end}", &block_id[..8]);
+                bail!("block {} ends at {reached} but files need bytes up to {plain_end}", crate::short(block_id));
             }
             end = next_end(payload, plain_end, have, reached, rounds);
         }
@@ -1301,7 +1416,7 @@ impl Inner {
     /// that hold compressed bytes `from.z..from.end`, in one round.
     /// `Ok(false)` and `out.n` as for [`Self::read_prefix`].
     fn read_frames(&self, key: &MasterKey, block_id: &str, from: Seek, plain_end: u64, out: &mut Counted, dir: &Path) -> Result<bool> {
-        let info: BlockLocation = self.rt.block_on(self.coord.get(&format!("/v0/blocks/{block_id}")))?;
+        let info: BlockLocation = self.step(self.coord.get(&format!("/v0/blocks/{block_id}")))?;
         let payload = info.piece_len.saturating_sub(FOOTER_LEN as u64);
         if info.kind != WireKind::Data || payload == 0 {
             return Ok(false);
@@ -1311,11 +1426,11 @@ impl Inner {
         if start >= end || (end - start) as f64 >= payload as f64 * RANGE_WORTH {
             return Ok(false);
         }
-        let loc = self.rt.block_on(self.locate(block_id, Some((start, end))))?;
+        let loc = self.step(self.locate(block_id, Some((start, end))))?;
         if loc.range != Some([start, end]) {
             return Ok(false);
         }
-        let (footers, fetched) = self.rt.block_on(self.range_round(block_id, &loc, (start, end), (&[], None), dir))?;
+        let (footers, fetched) = self.step(self.range_round(block_id, &loc, (start, end), (&[], None), dir))?;
         if footers.iter().any(|f| !f.same_block(&footers[0])) {
             bail!("the pieces' footers describe different blocks");
         }
@@ -1324,9 +1439,9 @@ impl Inner {
             .map(|f| File::open(dir.join(format!("p{:02}.part", f.index))).map(|r| (f.index, BufReader::new(r))))
             .collect::<std::io::Result<Vec<_>>>()?;
         let reached = decode_range(key, &footers[0], readers, (start, end), (from.z, from.p), from.p, plain_end, out)
-            .with_context(|| format!("rebuilding part of block {}", &block_id[..8]))?;
+            .with_context(|| format!("rebuilding part of block {}", crate::short(block_id)))?;
         if reached < plain_end {
-            bail!("block {} ran out at {reached} but files need bytes up to {plain_end}", &block_id[..8]);
+            bail!("block {} ran out at {reached} but files need bytes up to {plain_end}", crate::short(block_id));
         }
         self.count_ranged(fetched, info.piece_len);
         Ok(true)
@@ -1340,6 +1455,22 @@ impl Inner {
         s.ranged_blocks += 1;
         s.ranged_bytes += fetched;
         s.ranged_whole_bytes += piece_len * DATA_SHARDS as u64;
+    }
+}
+
+/// What earlier tries for a block found out.
+#[derive(Default)]
+struct Have {
+    /// Verified pieces, by index.
+    pieces: Mutex<HashMap<u8, (PathBuf, Footer)>>,
+    /// Pieces that were refused or bad.
+    refused: Mutex<HashSet<u8>>,
+}
+
+impl Have {
+    /// 10 good pieces can still come, as far as is known.
+    fn enough_left(&self) -> bool {
+        self.refused.lock().unwrap().len() + DATA_SHARDS <= TOTAL_SHARDS
     }
 }
 
@@ -1427,7 +1558,7 @@ impl std::fmt::Display for DonorFault {
         f.write_str("pieces refused for what their holders sent:")?;
         for (i, (device, index, why)) in self.pieces.iter().enumerate() {
             let sep = if i == 0 { " " } else { "; " };
-            write!(f, "{sep}piece {index} from device {} ({why})", &device[..8.min(device.len())])?;
+            write!(f, "{sep}piece {index} from device {} ({why})", crate::short(device))?;
         }
         Ok(())
     }
@@ -1454,6 +1585,8 @@ pub struct FetchShort {
     /// Pieces that never came: unreachable, failed for another reason,
     /// cancelled or never asked for. They might have been good.
     pub unanswered: usize,
+    /// Connections were lost or never made.
+    pub lost: bool,
 }
 
 impl std::fmt::Display for FetchShort {
@@ -1509,7 +1642,7 @@ fn fetch_failed<T>(block_id: &str, choices: &[Choice], raced: &Raced<T>) -> anyh
     let reasons: Vec<String> = reasons.into_iter().map(|(r, n)| format!("{n} piece(s): {r}")).collect();
     let msg = format!(
         "block {}: only {} of 16 pieces could be fetched ({})",
-        &block_id[..8],
+        crate::short(block_id),
         raced.ok.len(),
         reasons.join("; ")
     );
@@ -1520,6 +1653,7 @@ fn fetch_failed<T>(block_id: &str, choices: &[Choice], raced: &Raced<T>) -> anyh
     let refused = raced.bad.iter().filter(|(i, _, _)| theirs(i)).count();
     let own = choices.iter().filter(|c| c.local).count();
     let short = FetchShort {
+        lost: !raced.lost.is_empty(),
         msg,
         agreeing: raced.ok.len(),
         answered: raced.ok.len().saturating_sub(own) + refused,
@@ -1689,7 +1823,7 @@ impl BlockStore for NetworkStore {
         }
         let dir = self.scratch()?;
         let result = (|| {
-            let (paths, kind) = self.rt.block_on(self.download(&block_id, &dir))?;
+            let (paths, kind) = self.rt.block_on(self.download_patiently(&block_id, &dir))?;
             if kind == WireKind::Tree
                 && let Some(cache) = &self.cache
             {
@@ -1697,7 +1831,7 @@ impl BlockStore for NetworkStore {
             }
             let readers =
                 paths.iter().map(|p| File::open(p).map(BufReader::new)).collect::<std::io::Result<Vec<_>>>()?;
-            decode_block(key, readers, &mut out).with_context(|| format!("rebuilding block {}", &block_id[..8]))
+            decode_block(key, readers, &mut out).with_context(|| format!("rebuilding block {}", crate::short(&block_id)))
         })();
         let _ = fs::remove_dir_all(&dir);
         result
@@ -1724,7 +1858,7 @@ impl BlockStore for NetworkStore {
             Err(e) if e.is::<OverCap>() => return Err(e),
             // A wrong byte in a piece, a holder gone between rounds, an
             // unknown request at an older donor: whole pieces, checked by hash.
-            Err(e) => warn!("block {}: reading only its start failed ({e:#}); fetching it whole", &block_id[..8]),
+            Err(e) => warn!("block {}: reading only its start failed ({e:#}); fetching it whole", crate::short(&block_id)),
         }
         self.get_block(key, id, &mut Skip { inner: out, skip: written }).map(|_| ())
     }
@@ -1749,7 +1883,7 @@ impl BlockStore for NetworkStore {
             Ok(false) => {}
             Err(e) if e.is::<OverCap>() => return Err(e),
             // As for `get_block_upto`: whole pieces, checked by hash.
-            Err(e) => warn!("block {}: reading only the part needed failed ({e:#}); fetching it whole", &block_id[..8]),
+            Err(e) => warn!("block {}: reading only the part needed failed ({e:#}); fetching it whole", crate::short(&block_id)),
         }
         self.get_block(key, id, &mut Skip { inner: out, skip: from.p + written }).map(|_| ())
     }
@@ -1937,6 +2071,18 @@ impl CoordIndex {
     }
 }
 
+/// A repair works outside the space set aside for others: only while the
+/// disk keeps room for the user (roadmap P16.4). Needed at most: every
+/// piece of the block, fetched or rebuilt.
+fn room_for_repair(dir: &Path, piece_len: u64) -> Result<()> {
+    let need = piece_len.saturating_mul(sparepact_core::suite::TOTAL_SHARDS as u64).saturating_add(crate::locations::QUOTA_ONLY_MARGIN);
+    let free = fs4::available_space(dir)?;
+    if free < need {
+        bail!("not enough free disk space on this device for a repair");
+    }
+    Ok(())
+}
+
 impl SnapshotIndex for CoordIndex {
     fn list(&self) -> Result<Vec<SnapshotRef>> {
         let list: SnapshotList = self.rt.block_on(self.coord.get("/v0/snapshots"))?;
@@ -2031,6 +2177,17 @@ mod tests {
     }
 
     use super::*;
+
+    /// A repair is refused before it fetches anything when the disk hasn't
+    /// room for the block and the user.
+    #[test]
+    fn a_repair_leaves_the_user_disk_space() {
+        let t = tempfile::tempdir().unwrap();
+        let free = fs4::available_space(t.path()).unwrap();
+        assert!(room_for_repair(t.path(), free / 16).is_err());
+        assert!(room_for_repair(t.path(), u64::MAX).is_err());
+        assert_eq!(room_for_repair(t.path(), 1).is_ok(), free > crate::locations::QUOTA_ONLY_MARGIN + 16);
+    }
 
     const MB: u64 = 1 << 20;
 
@@ -2795,5 +2952,179 @@ mod tests {
         };
         assert!(why(anyhow::Error::new(refused), "me").is_none());
         assert!(why(anyhow::Error::new(OverCap("over the cap".into())), "me").is_none());
+    }
+
+    /// How a donor of [`Lab`] answers.
+    const SERVES: u8 = 0;
+    const CLOSES: u8 = 1;
+    /// Keeps the connection open and never answers.
+    const SILENT: u8 = 2;
+
+    /// A block on 16 donors, and a coordinator that says where it is.
+    struct Lab {
+        store: NetworkStore,
+        block: BlockId,
+        plain: Vec<u8>,
+        modes: Vec<Arc<std::sync::atomic::AtomicU8>>,
+        /// Requests for the block's place, and pieces served.
+        asked: Arc<std::sync::atomic::AtomicUsize>,
+        told: Arc<Mutex<Vec<bool>>>,
+        _tmp: tempfile::TempDir,
+    }
+
+    /// `without`: these donors don't have their piece.
+    async fn lab(without: std::ops::Range<u8>) -> Lab {
+        use iroh::endpoint::{RelayMode, presets};
+        use sparepact_protocol::auth::{DeviceKey, HDR_DEVICE, HDR_NONCE, HDR_RESPONSE_SIGNATURE};
+        let tmp = tempfile::tempdir().unwrap();
+        let (info, pieces, plain) = encoded(200_000, &EncodeOptions::default());
+        let id = hex::encode(info.block_id);
+        let (mut modes, mut places) = (Vec::new(), Vec::new());
+        for (i, piece) in pieces.iter().enumerate() {
+            let key = DeviceKey::generate();
+            let dir = tmp.path().join(format!("donor{i}"));
+            fs::create_dir_all(dir.join(&id)).unwrap();
+            if !without.contains(&(i as u8)) {
+                fs::write(dir.join(&id).join(format!("{i:02}.piece")), piece).unwrap();
+            }
+            let ep = Endpoint::builder(presets::N0)
+                .relay_mode(RelayMode::Disabled)
+                .secret_key(iroh::SecretKey::from_bytes(&key.to_bytes()))
+                .alpns(vec![PIECE_ALPN.to_vec()])
+                .bind()
+                .await
+                .unwrap();
+            let ports = ep.bound_sockets().into_iter().filter(|s| s.is_ipv4()).map(|s| format!("127.0.0.1:{}", s.port()));
+            let dial = DialInfo { relay_url: None, direct_addrs: ports.collect() };
+            places.push(PieceLocation { dial, ..located(&info, i as u8, &key.device_id()) });
+            let donor = Arc::new(PieceStore::open(vec![crate::locations::LocationConfig::new(dir, 10_000_000)], key).unwrap());
+            let mode = Arc::new(std::sync::atomic::AtomicU8::new(SERVES));
+            modes.push(mode.clone());
+            tokio::spawn(async move {
+                while let Some(incoming) = ep.accept().await {
+                    let (donor, mode) = (donor.clone(), mode.clone());
+                    tokio::spawn(async move {
+                        let Ok(conn) = incoming.accept().unwrap().await else { return };
+                        match mode.load(Ordering::Relaxed) {
+                            CLOSES => conn.close(0u32.into(), b"away"),
+                            SILENT => drop(conn.closed().await),
+                            _ => donor.serve(conn).await,
+                        }
+                    });
+                }
+            });
+        }
+        let place = BlockLocation { block_id: id, kind: WireKind::Data, piece_len: info.piece_len, created_at: 1, pieces: places, range: None, footer_digest: None };
+        let key = Arc::new(DeviceKey::generate());
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (k, n) = (key.clone(), asked.clone());
+        let app = axum::Router::new().fallback(move |u: axum::http::Uri, h: axum::http::HeaderMap| {
+            let (k, n, reply) = (k.clone(), n.clone(), serde_json::to_vec(&place).unwrap());
+            async move {
+                n.fetch_add(1, Ordering::Relaxed);
+                let get = |n: &str| h.get(n).unwrap().to_str().unwrap().to_string();
+                let sig = k.sign_response(&get(HDR_DEVICE), &get(HDR_NONCE), "GET", u.path_and_query().unwrap().as_str(), 200, &reply);
+                ([(HDR_RESPONSE_SIGNATURE, sig)], reply)
+            }
+        });
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let coord = Coordinator::new(&base, DeviceKey::generate()).with_pinned(Some(key.device_id()));
+        let ep = Endpoint::builder(presets::N0).relay_mode(RelayMode::Disabled).bind().await.unwrap();
+        let store = NetworkStore::new(Handle::current(), Arc::new(coord), ep, tmp.path().join("tmp"), None).unwrap();
+        Lab { store, block: info.block_id, plain, modes, asked, told: Arc::default(), _tmp: tmp }
+    }
+
+    impl Lab {
+        fn set(&self, donors: std::ops::Range<usize>, mode: u8) {
+            self.modes[donors].iter().for_each(|m| m.store(mode, Ordering::Relaxed));
+        }
+
+        fn patient(&self, total_ms: u64) {
+            let told = self.told.clone();
+            self.store.be_patient_for(crate::patience::tests::quick(total_ms), move |w| told.lock().unwrap().push(w));
+        }
+
+        /// Reads the block as a restore does.
+        async fn read(&self) -> Result<Vec<u8>> {
+            let (store, id) = (NetworkStore { inner: self.store.inner.clone() }, self.block);
+            let read = tokio::task::spawn_blocking(move || {
+                let mut out = Vec::new();
+                store.get_block(&MasterKey::from_bytes([7u8; 32]), &id, &mut out).map(|_| out)
+            });
+            tokio::time::timeout(Duration::from_secs(60), read).await.expect("it ends").unwrap()
+        }
+
+        fn asked(&self) -> usize {
+            self.asked.swap(0, Ordering::Relaxed)
+        }
+    }
+
+    /// Seven of 16 donors stand still for longer than a try lasts, then
+    /// answer again: the restore waits and goes on, and says so meanwhile.
+    /// The nine pieces that came aren't fetched twice.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn donors_that_stand_still_are_asked_again() {
+        for mode in [CLOSES, SILENT] {
+            let l = lab(0..0).await;
+            l.patient(30_000);
+            l.set(0..7, mode);
+            let modes = l.modes[..7].to_vec();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                modes.iter().for_each(|m| m.store(SERVES, Ordering::Relaxed));
+            });
+            assert!(l.read().await.unwrap() == l.plain, "mode {mode}");
+            assert!(l.asked() > 1, "fresh tickets for every try");
+            let told = l.told.lock().unwrap().clone();
+            assert!(told.first() == Some(&true) && told.last() == Some(&false), "{told:?}");
+            let pieces = l.store.stats().pieces_down;
+            assert!((10..=16).contains(&pieces), "mode {mode}: {pieces} pieces fetched");
+        }
+    }
+
+    /// Donors that never answer: it ends when the time is over, and says
+    /// what happened and how to go on. Another block doesn't wait again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn donors_that_never_answer_end_the_restore() {
+        for mode in [CLOSES, SILENT] {
+            let l = lab(0..0).await;
+            l.patient(1_500);
+            l.set(0..7, mode);
+            let t = Instant::now();
+            let e = format!("{:#}", l.read().await.unwrap_err());
+            assert!(e.contains(crate::patience::GAVE_UP) && t.elapsed() >= Duration::from_millis(1_500), "{e}");
+            assert!(e.contains(if mode == CLOSES { "of 16 pieces could be fetched" } else { "nothing came for" }), "{e}");
+            assert_eq!(l.told.lock().unwrap().last(), Some(&false));
+            l.asked();
+            assert!(l.read().await.is_err());
+            assert_eq!(l.asked(), 1);
+        }
+    }
+
+    /// Pieces that are really gone: it fails at once, with the message as
+    /// before, also when other donors are away besides.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refusal_is_not_waited_out() {
+        for away in [0, 3] {
+            let l = lab(0..7).await;
+            l.patient(30_000);
+            l.set(7..7 + away, CLOSES);
+            let e = format!("{:#}", l.read().await.unwrap_err());
+            assert!(e.contains("piece(s): piece not held here") && !e.contains(crate::patience::GAVE_UP), "{e}");
+            // With others away it may take a second look to know.
+            assert!(l.asked() <= if away == 0 { 1 } else { 4 }, "{away} away");
+        }
+    }
+
+    /// Backups, prune, repack and repair don't wait: one try, as before.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_a_restore_waits() {
+        let l = lab(0..0).await;
+        l.set(0..7, CLOSES);
+        let e = format!("{:#}", l.read().await.unwrap_err());
+        assert!(e.contains("of 16 pieces could be fetched") && !e.contains(crate::patience::GAVE_UP), "{e}");
+        assert_eq!(l.asked(), 1);
     }
 }

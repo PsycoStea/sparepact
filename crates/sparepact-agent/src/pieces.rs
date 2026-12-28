@@ -539,6 +539,21 @@ impl PieceStore {
         self.locs.lock().unwrap().offered()
     }
 
+    /// Space set on all locations, and of that on ones that are offline.
+    pub fn shared(&self) -> (u64, u64) {
+        self.locs.lock().unwrap().shared()
+    }
+
+    /// See [`Locations::share`].
+    pub fn share(&self, lost_bytes: u64) -> sparepact_protocol::ShareReport {
+        self.locs.lock().unwrap().share(lost_bytes)
+    }
+
+    /// See [`Locations::mark`].
+    pub fn mark(&self, own: &Path) -> Vec<(PathBuf, String)> {
+        self.locs.lock().unwrap().mark(own)
+    }
+
     pub fn locations(&self) -> Vec<Location> {
         self.locs.lock().unwrap().locations().to_vec()
     }
@@ -630,7 +645,7 @@ impl PieceStore {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(e) => {
-                tracing::warn!("couldn't renew the file time of piece {}/{index}: {e}", &block_id[..8]);
+                tracing::warn!("couldn't renew the file time of piece {}/{index}: {e}", crate::short(block_id));
                 Ok(true)
             }
         }
@@ -703,7 +718,7 @@ impl PieceStore {
                 let reply = match store.handle(&mut send, &mut recv, &remote, &verified).await {
                     Ok(None) => return,
                     Ok(Some(r)) => r,
-                    Err(e) => Reply { error: Some(format!("{e:#}")), ..Default::default() },
+                    Err(e) => Reply { error: Some(crate::locations::said_outside(&e)), ..Default::default() },
                 };
                 if write_frame(&mut send, &reply).await.is_ok() {
                     let _ = send.finish();
@@ -975,7 +990,7 @@ impl PieceStore {
             Err(why) => Err(refuse(why)),
             Ok(()) => match self.read_range(&h.block_id, h.index, h.start, h.end).await {
                 Ok(r) => Ok(r),
-                Err(e) => Err(refuse(format!("{e:#}"))),
+                Err(e) => Err(refuse(crate::locations::said_outside(&e))),
             },
         };
         let (footer, mut file) = match reply {

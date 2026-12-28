@@ -135,7 +135,8 @@ impl Journal {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600); // like the other files in the state folder
         }
-        let mut f = opts.open(&self.path)?;
+        // On Windows another program may have it for a moment.
+        let mut f = crate::state_file::again(|| opts.open(&self.path))?;
         f.write_all(&line)?;
         Ok(())
     }
@@ -143,12 +144,17 @@ impl Journal {
     /// Replays the file. A torn or unreadable line is skipped.
     pub fn live(&self) -> Live {
         let _g = self.lock.lock().unwrap_or_else(|p| p.into_inner());
-        self.replay()
+        self.replay().unwrap_or_else(|e| {
+            // To all who ask, empty means waiting, or nothing to claim yet.
+            warn!("{e}");
+            Live::default()
+        })
     }
 
-    fn replay(&self) -> Live {
+    /// An error: the file is there, but can't be read now.
+    fn replay(&self) -> std::io::Result<Live> {
         let mut live = Live::default();
-        let Ok(text) = fs::read(&self.path) else { return live };
+        let Some(text) = crate::state_file::bytes(&self.path)? else { return Ok(live) };
         for line in text.split(|b| *b == b'\n') {
             if line.is_empty() {
                 continue;
@@ -157,7 +163,7 @@ impl Journal {
                 live.apply(e);
             }
         }
-        live
+        Ok(live)
     }
 
     /// Rewrites the file as what it replays to (deleted blocks and expired
@@ -168,7 +174,8 @@ impl Journal {
         if !self.path.exists() {
             return Ok(());
         }
-        let live = self.replay();
+        // Not read, not replaced: it would be emptied.
+        let live = self.replay()?;
         let tmp = self.path.with_extension("jsonl.tmp");
         {
             let mut f = fs::File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
@@ -301,6 +308,25 @@ mod tests {
         assert!(j.live().snapshots.is_empty());
         // No file, nothing to compact.
         Journal::new(&d.path().join("nowhere")).compact().unwrap();
+    }
+
+    /// Another program has it for itself while the cleanup compacts it.
+    #[cfg(unix)]
+    #[test]
+    fn a_journal_in_use_is_not_emptied() {
+        use crate::state_file::tests::lock;
+        let d = dir();
+        let j = Journal::new(d.path());
+        j.record(&Entry::Snapshot { record: snap("s1", "b1") });
+        let file = d.path().join("commits.jsonl");
+        let was = fs::read(&file).unwrap();
+        lock(&file, true);
+        let r = j.compact();
+        lock(&file, false);
+        assert_eq!(fs::read(&file).unwrap(), was);
+        assert!(r.is_err());
+        j.compact().unwrap();
+        assert!(j.live().snapshots.contains_key("s1"));
     }
 
     #[cfg(unix)]

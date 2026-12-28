@@ -30,6 +30,7 @@ use crate::{
     locations::{Locations, Reservation},
     recovery::Kit,
     setup::{self, Flow, NewDevice, Step},
+    shortfall::{self, Preview},
     standing::size,
     state::State,
 };
@@ -253,7 +254,8 @@ fn csrf_input(me: &Me) -> String {
 }
 
 fn pending_text(p: &PendingChange, me: &str, t: i64) -> String {
-    let short = |id: &str| id.get(..8).unwrap_or(id).to_string();
+    // From the coordinator: any text (roadmap P16.3).
+    let short = |id: &str| esc(crate::short(id));
     let what = match p.kind.as_str() {
         change::REMOVE_DEVICE => {
             let d = p.device_id.as_deref().unwrap_or("?");
@@ -369,6 +371,9 @@ struct VerdictIn<'a> {
     deleting: Option<&'a PendingChange>,
     statuses: &'a autobackup::Statuses,
     locs: Option<&'a Locations>,
+    /// Cards for what no longer fits the space shared, with their buttons
+    /// (the tray needs none).
+    short: &'a [Problem],
     /// A backup going on right now (none on a device that doesn't back up).
     live: Option<&'a autobackup::Running>,
     /// A task the app started that hasn't finished.
@@ -391,10 +396,14 @@ fn problems(v: &VerdictIn<'_>) -> Vec<Problem> {
         let (title, text) = removal_text(&state.dir);
         bad.push(Problem::new(&title, &text, ""));
     }
+    if let Some(text) = autobackup::trouble(state) {
+        bad.push(Problem::new("Sparepact can't read its own notes", &esc(&text), ""));
+    }
     if let Some(p) = v.deleting {
         let title = format!("Account to be deleted on {}", local_when(p.effective_at));
         bad.push(Problem::new(&title, "Everything backed up is deleted then. Any of your devices can cancel it.", &link_button("/devices", "Cancel it")));
     }
+    bad.extend(v.short.iter().cloned());
     if let Some(st) = v.standing {
         if st.frozen {
             let title = "New backups are paused";
@@ -402,7 +411,11 @@ fn problems(v: &VerdictIn<'_>) -> Vec<Problem> {
         } else if let Some(g) = st.grace_ends {
             let title = "Over the backup allowance";
             let forget = forget_pointer(autobackup::load_forgettable(&state.dir));
-            let meta = if g > t {
+            // While a case is open nothing is trimmed: its own card says
+            // what happens, and when.
+            let meta = if shortfall::may_be_open(&state.dir) {
+                "New backups are paused until you share more space or free some up.".into()
+            } else if g > t {
                 format!("New backups are paused. Old versions and deleted files are trimmed {} unless you share more space or free some up.", in_days(g - t))
             } else {
                 "Old versions and deleted files are being trimmed; every folder's latest backup is kept.".into()
@@ -424,12 +437,225 @@ fn problems(v: &VerdictIn<'_>) -> Vec<Problem> {
     bad
 }
 
+/// The cases of sharing less than the backup needs, as cards.
+fn short_problems(cases: &[sparepact_protocol::Shortfall], buttons: &dyn Fn(&sparepact_protocol::Shortfall) -> String) -> Vec<Problem> {
+    let texts = shortfall::describe_all(cases, now(), &local_when);
+    cases.iter().zip(texts).map(|(c, (title, text))| Problem::new(&title, &esc(&text), &buttons(c))).collect()
+}
+
+/// What the user can do about it here. Choosing what to keep needs the
+/// folders' names, which only a computer that backs up can read.
+fn short_buttons(me: &Me, state: &State, c: &sparepact_protocol::Shortfall) -> String {
+    let mut h = link_button("/donating", "Share more space");
+    if c.state == sparepact_protocol::shortfall::SETTLING {
+        return h;
+    }
+    if c.keep_bytes > 0 && state.config.can_backup && state.master_key_path().exists() {
+        h.push_str(&link_button("/keep", "Choose what to keep"));
+    }
+    if c.can_dispute {
+        write!(
+            h,
+            r#"<form method="post" action="/not-me" data-confirm="Didn't you or anyone on your account change this? Then we wait longer. It works once. Check your devices next, and remove any you don't recognise." data-confirm-yes="It wasn't me" data-confirm-no="Go back">{}<input type="hidden" name="id" value="{}"><button class="plain">It wasn't me</button></form>"#,
+            csrf_input(me),
+            esc(&c.id)
+        )
+        .unwrap();
+    }
+    h
+}
+
+/// The open cases, fresh, or as of the last check-in.
+async fn open_cases(state: &State) -> Vec<sparepact_protocol::Shortfall> {
+    match coord_get::<AccountStatus>(state, "/v0/account").await {
+        Ok(a) => shortfall::shown(&a.shortfalls),
+        Err(_) => shortfall::Noted::load(&state.dir).shown(),
+    }
+}
+
+pub async fn not_me(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<IdForm>) -> Response {
+    checked!(ctx, me, f.csrf);
+    let Some(state) = load(&ctx) else { return see_other("/setup") };
+    let r = async {
+        let c = open_cases(&state).await.into_iter().find(|c| c.id == f.id).context("that isn't open any more")?;
+        let coord = coordinator(&state)?;
+        tokio::time::timeout(COORD_TIMEOUT, shortfall::not_me(&coord, &state.dir, &c)).await.context("the coordinator didn't answer in time")?
+    }
+    .await;
+    ctx.flash(&me, match r {
+        Ok(first) => format!("Thanks. {} Check your devices below, and remove any you don't recognise.", esc(&shortfall::not_before(first, autobackup::now(), &local_when))),
+        Err(e) => format!("Not sent: {}", esc(&crate::coord::plain(&e))),
+    });
+    see_other("/devices")
+}
+
+/// A computer as [`device_label`] says it: its rank, name and what to add.
+type Labels<'a> = dyn Fn(&Option<String>) -> (u8, String, String) + 'a;
+
+/// A folder on the "what to keep" page.
+struct KeepRow {
+    tag: String,
+    source: String,
+    bytes: u64,
+    /// The computers that back it up, or did.
+    from: Vec<Option<String>>,
+}
+
+/// "Choose what to keep": every backed-up folder of the account, by tag.
+pub async fn keep_page(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
+    let Some(state) = load(&ctx) else { return see_other("/setup") };
+    let cases = open_cases(&state).await;
+    if cases.is_empty() {
+        return see_other("/");
+    }
+    let list = with_repo(&ctx, &state, |repo, key| {
+        let mut rows: std::collections::BTreeMap<String, KeepRow> = Default::default();
+        let mut left = LeftOut::default();
+        for r in repo.snapshots()? {
+            match repo.load_header(key, &r) {
+                Ok(h) => {
+                    let row = rows.entry(r.source_tag.clone()).or_insert_with(|| KeepRow { tag: r.source_tag, source: String::new(), bytes: 0, from: vec![] });
+                    (row.source, row.bytes) = (h.source, h.bytes);
+                    if !row.from.contains(&h.device) {
+                        row.from.push(h.device);
+                    }
+                }
+                Err(e) => left.add(&e),
+            }
+        }
+        Ok((rows.into_values().collect::<Vec<_>>(), left))
+    })
+    .await;
+    let h = match list {
+        Err(e) => format!("{}{}", head("Choose what to keep", ""), note(&format!("Your folders can't be listed right now: {}", esc(&crate::coord::plain(&e))))),
+        Ok((rows, left)) => {
+            let names = device_names(&ctx, &state).await;
+            let this = &state.config.device_id;
+            let from = |d: &Option<String>| device_label(d.as_deref(), this, &state.config.name, names.as_ref());
+            // Every case is planned with its own choice: one choice for all.
+            let kept: HashSet<&String> = cases.iter().flat_map(|c| &c.keep_last).collect();
+            format!("{}{}{}", head("Choose what to keep", ""), left.cards(), keep_form(&me, &kept, rows, &from))
+        }
+    };
+    page(&me, &state, "Choose what to keep", "", &h)
+}
+
+/// Tags kept already that this computer can't name stay chosen. `from`: a
+/// computer's rank, name and what to add about it.
+fn keep_form(me: &Me, kept: &HashSet<&String>, mut rows: Vec<KeepRow>, from: &Labels) -> String {
+    rows.sort_by(|a, b| b.bytes.cmp(&a.bytes).then(a.source.cmp(&b.source)));
+    let mut h = String::new();
+    write!(
+        h,
+        r#"<form class="card" method="post" action="/keep">{}<p class="meta">What you choose is deleted last, after older versions and all your other folders. It may still not all fit: to keep everything, share more space.</p>"#,
+        csrf_input(me)
+    )
+    .unwrap();
+    for r in &rows {
+        let on = if kept.contains(&r.tag) { " checked" } else { "" };
+        let who: Vec<String> = r
+            .from
+            .iter()
+            .map(|d| {
+                let (_, name, sub) = from(d);
+                if sub.is_empty() { name } else { format!("{name} ({sub})") }
+            })
+            .collect();
+        write!(
+            h,
+            r#"<div class="field"><label><input type="checkbox" name="tag" value="{}"{on}> {} <span class="muted">{} · {}</span></label></div>"#,
+            esc(&r.tag),
+            esc(&shown_path(Path::new(&r.source))),
+            size_text(r.bytes),
+            esc(&who.join(", "))
+        )
+        .unwrap();
+    }
+    for t in kept.iter().filter(|t| !rows.iter().any(|r| r.tag == ***t)) {
+        write!(h, r#"<input type="hidden" name="tag" value="{}">"#, esc(t)).unwrap();
+    }
+    h.push_str(r#"<div class="formacts"><button>Save</button><a class="button plain" href="/">Go back</a></div></form>"#);
+    h
+}
+
+pub async fn keep_save(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<Vec<(String, String)>>) -> Response {
+    let get = |k: &str| f.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()).unwrap_or_default();
+    checked!(ctx, me, get("csrf"));
+    let Some(state) = load(&ctx) else { return see_other("/setup") };
+    let tags: Vec<String> = f.iter().filter(|(k, _)| k == "tag").map(|(_, v)| v.clone()).collect();
+    let cases = open_cases(&state).await;
+    if cases.is_empty() {
+        ctx.flash(&me, "Not saved: that isn't open any more.".into());
+        return see_other("/");
+    }
+    let r = match coordinator(&state) {
+        Ok(c) => tokio::time::timeout(COORD_TIMEOUT, shortfall::keep_everywhere(&c, &state.dir, &cases, &tags))
+            .await
+            .unwrap_or_else(|_| Err("Not saved, please try again: Sparepact's server didn't answer in time".into())),
+        Err(e) => Err(format!("Not saved: {e:#}")),
+    };
+    match r {
+        Ok(()) => {
+            ctx.flash(&me, "Saved. What you chose goes last.".into());
+            see_other("/")
+        }
+        Err(why) => {
+            ctx.flash(&me, esc(&why));
+            see_other("/keep")
+        }
+    }
+}
+
+pub async fn folder_resume(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<PathForm>) -> Response {
+    checked!(ctx, me, f.csrf);
+    let Some(mut state) = load(&ctx) else { return see_other("/setup") };
+    ctx.flash(&me, match autobackup::resume_folder(&mut state, Path::new(&f.path)) {
+        Ok(p) => format!("{} is backed up again, within a minute.", esc(&folder_name(&p))),
+        Err(e) => format!("Not changed: {}", esc(&crate::coord::plain(&e))),
+    });
+    see_other("/folders")
+}
+
+/// Asks the coordinator what sharing less would mean, within the app's usual
+/// time limit.
+async fn ask_preview(state: &State, device: &str, set: Option<u64>, lost: u64) -> Preview {
+    let Ok(c) = coordinator(state) else { return Preview::Unknown };
+    tokio::time::timeout(COORD_TIMEOUT, shortfall::preview(&c, device, set, lost)).await.unwrap_or(Preview::Unknown)
+}
+
+/// The page between "share less" and doing it, or `None` when the backup
+/// still fits. `again`: the form's fields (name, value), sent again with
+/// `sure`.
+fn sure_page(me: &Me, state: &State, p: &Preview, action: &str, again: &[(&str, &str)], back: &str) -> Option<Response> {
+    let (title, text) = p.question(me.standing.as_ref())?;
+    let mut h = head(title, "");
+    write!(h, r#"<div class="card"><p>{}</p><form method="post" action="{action}">{}<input type="hidden" name="sure" value="1">"#, esc(&text), csrf_input(me)).unwrap();
+    for (k, v) in again {
+        write!(h, r#"<input type="hidden" name="{k}" value="{}">"#, esc(v)).unwrap();
+    }
+    write!(h, r#"<div class="formacts"><button class="plain dng">Share less anyway</button><a class="button" href="{back}">Go back</a></div></form></div>"#).unwrap();
+    let folders = p.folders(state);
+    if !folders.is_empty() {
+        h.push_str(r#"<section class="sec"><h2>Backed up from this computer</h2><div class="group">"#);
+        for (name, bytes, may) in folders {
+            let tag = if may { st_tag("warn", "May be deleted") } else { String::new() };
+            write!(h, r#"<div class="item"><div class="item-main"><div class="item-title">{}</div><div class="item-sub">{}</div></div><div class="item-val">{tag}</div></div>"#, esc(&name), size_text(bytes)).unwrap();
+        }
+        h.push_str("</div></section>");
+        if h.contains("May be deleted") {
+            h.push_str(&note(Preview::OTHERS_TOO));
+        }
+    }
+    Some(page(me, state, title, "", &h))
+}
+
 /// The verdict: its kind (ok, live, bad, none), the headline, and the line
 /// under it (HTML).
 fn verdict(v: &VerdictIn<'_>, bad: &[Problem]) -> (&'static str, String, String) {
     let (cfg, t) = (&v.state.config, v.t);
     let backups = cfg.can_backup && cfg.left_at.is_none();
-    let never: Vec<_> = cfg.folders.iter().filter(|f| v.folder(f).last_ok.is_none()).collect();
+    let active = autobackup::active(&cfg.folders);
+    let never: Vec<_> = active.iter().filter(|f| v.folder(f).last_ok.is_none()).collect();
     let last_ok = cfg.folders.iter().filter_map(|f| v.folder(f).last_ok).max();
     let next_run = cfg.folders.iter().filter_map(|f| v.folder(f).next_run).min();
     let next_text = next_run.map(|n| if n <= t { "next one now".to_string() } else { format!("next in {}\u{a0}min", (n - t + 59) / 60) });
@@ -444,11 +670,20 @@ fn verdict(v: &VerdictIn<'_>, bad: &[Problem]) -> (&'static str, String, String)
         ("live", v, format!(r#"Started {}. <a href="/job">See progress</a>"#, ago(t, j.started)))
     } else if backups && cfg.folders.is_empty() {
         ("none", "Choose what to back up".into(), "Add a folder and its first backup starts right away.".into())
+    } else if backups && active.is_empty() {
+        ("none", "No folder is backed up any more".into(), r#"Their backups no longer fit the space you share. <a href="/folders">Back one up again</a>"#.into())
     } else if backups && !never.is_empty() {
         let names: Vec<_> = never.iter().map(|f| folder_name(&f.path)).collect();
         ("none", format!("First backup of {} on its way", names.join(", ")), next_text.as_deref().map(capital).unwrap_or_default())
+    } else if backups && active.len() < cfg.folders.len() {
+        let out: Vec<_> = cfg.folders.iter().filter(|f| f.paused_by_rule.is_some()).map(|f| folder_name(&f.path)).collect();
+        (
+            "none",
+            format!("{} of {} folders backed up", active.len(), cfg.folders.len()),
+            format!(r#"{} no longer fit the space you share. <a href="/folders">Back up again</a>"#, esc(&out.join(", "))),
+        )
     } else if backups {
-        let v = match cfg.folders.as_slice() {
+        let v = match active.as_slice() {
             [one] => format!("{} backed up", folder_name(&one.path)),
             all => format!("All {} folders backed up", all.len()),
         };
@@ -531,7 +766,10 @@ pub async fn home(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
     // A backup going on right now, automatic or from the app.
     let live = autobackup::running().filter(|_| cfg.can_backup && !left);
     let deleting = account.and_then(|a| a.pending.iter().find(|p| p.kind == change::DELETE_ACCOUNT));
-    let vin = VerdictIn { state: &state, standing: standing.as_ref(), deleting, statuses: &statuses, locs: locs.as_ref(), live: live.as_ref(), running, t };
+    // Fresh from the coordinator, or as of the last check-in.
+    let cases = account.map_or_else(|| shortfall::Noted::load(&state.dir).shown(), |a| shortfall::shown(&a.shortfalls));
+    let short = if left { Vec::new() } else { short_problems(&cases, &|c| short_buttons(&me, &state, c)) };
+    let vin = VerdictIn { state: &state, standing: standing.as_ref(), deleting, statuses: &statuses, locs: locs.as_ref(), short: &short, live: live.as_ref(), running, t };
     let bad = problems(&vin);
 
     // Needs attention, never the headline.
@@ -679,7 +917,9 @@ pub async fn home(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
         stack.push_str(r#"<section class="sec"><div class="hd"><h2>Folders</h2><a class="lnk" href="/folders">Add folder</a></div>"#);
         for f in &cfg.folders {
             let st = folder(f);
-            let status = if live.as_ref().is_some_and(|r| r.folder == f.path) {
+            let status = if f.paused_by_rule.is_some() {
+                format!(r#"{}<span class="muted"><a href="/folders">Why?</a></span>"#, st_tag("warn", "Not backed up"))
+            } else if live.as_ref().is_some_and(|r| r.folder == f.path) {
                 st_tag("live", "Backing up")
             } else if st.last_error.is_some() {
                 format!("{}{}", st_tag("bad", "Couldn't back up"), st.last_try.map_or(String::new(), |l| format!(r#"<span class="muted">{}</span>"#, ago(t, l))))
@@ -939,6 +1179,7 @@ const LIVE_JS: &str = r#"<script>
 
 /// Something wrong, for Home: the headline it gives as the verdict, and its
 /// card (title, explanation and button as HTML).
+#[derive(Clone)]
 struct Problem {
     verdict: String,
     title: String,
@@ -1185,7 +1426,7 @@ pub async fn backup_now(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<CsrfOn
 
 /// Starts "Back up now" as the app's task; false while another one runs.
 fn start_backup_now(ctx: &Ctx, state: State) -> bool {
-    let folders = state.config.folders.clone();
+    let folders = autobackup::active(&state.config.folders);
     let job = ctx.clone();
     start_job(ctx, "Back up now", None, async move {
         let mut ok = true;
@@ -1241,7 +1482,9 @@ pub async fn tray(AxState(ctx): AxState<Ctx>, headers: HeaderMap) -> Response {
             let job = ctx.job.lock().unwrap().clone();
             let running = job.as_ref().filter(|j| j.finished.is_none());
             let live = autobackup::running().filter(|_| backups);
-            let v = VerdictIn { state: &state, standing: standing.as_ref(), deleting: deleting.as_ref(), statuses: &statuses, locs: locs.as_ref(), live: live.as_ref(), running, t };
+            let cases = if cfg.left_at.is_some() { Vec::new() } else { shortfall::Noted::load(&state.dir).shown() };
+            let short = short_problems(&cases, &|_| String::new());
+            let v = VerdictIn { state: &state, standing: standing.as_ref(), deleting: deleting.as_ref(), statuses: &statuses, locs: locs.as_ref(), short: &short, live: live.as_ref(), running, t };
             let bad = problems(&v);
             let (kind, headline, _) = verdict(&v, &bad);
             let pct = live.as_ref().and_then(|r| live_now(r).pct);
@@ -1438,6 +1681,7 @@ pub async fn folders(AxState(ctx): AxState<Ctx>, me: Me, Query(q): Query<PickQue
     let t = now();
     let c = csrf_input(&me);
     let statuses = autobackup::Statuses::load(&state);
+    let deleting = crate::trim::Record::of(&state, t).is_some_and(|r| r.is_running());
     let mut h = head("Folders", r##"<a class="button" href="#add">Add folder</a>"##);
     h.push_str(r#"<div class="grid2"><div class="col">"#);
     if state.config.folders.is_empty() {
@@ -1452,7 +1696,13 @@ pub async fn folders(AxState(ctx): AxState<Ctx>, me: Me, Query(q): Query<PickQue
                 write!(sub, " · {} · {}", files_text(st.files), size_text(st.bytes)).unwrap();
             }
             let mut error = String::new();
-            let (tag, when) = if let Some(e) = &st.last_error {
+            let (tag, when) = if f.paused_by_rule.is_some() {
+                let what = if deleting { "Its backup is being deleted because it no longer fits the space you share." } else { "Backup deleted because it no longer fit the space you share." };
+                error = format!(
+                    r#"<div class="item-sub">{what} Your files on this computer weren't touched.</div><form class="field" method="post" action="/folders/resume">{c}<input type="hidden" name="path" value="{p}"><button class="plain">Back up again</button></form>"#
+                );
+                (st_tag("warn", "Not backed up"), String::new())
+            } else if let Some(e) = &st.last_error {
                 error = format!(r#"<div class="item-sub">{}</div>"#, esc(&capital(e)));
                 (st_tag("bad", "Couldn't back up"), st.last_try.map_or(String::new(), |l| ago(t, l)))
             } else if let Some(ok) = st.last_ok {
@@ -1699,16 +1949,49 @@ const FOLDER: &str = r#"<path d="M3 6.5h6l2 2h10V19H3z"/>"#;
 const FILE: &str = r#"<path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4"/>"#;
 const UP: &str = r#"<path d="M12 19V5m-6 6 6-6 6 6"/>"#;
 
-/// Every backup's header; one that can't be read is left out.
-fn all_backups(repo: &sparepact_backup::Repo<crate::netstore::NetworkStore, crate::netstore::CoordIndex>, key: &sparepact_core::MasterKey) -> Result<Vec<Backup>> {
-    let mut out = Vec::new();
+/// Backups left out of a listing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct LeftOut {
+    unreadable: usize,
+    /// Their proof is wrong ([`sparepact_backup::NotGenuine`]).
+    false_ones: usize,
+}
+
+impl LeftOut {
+    fn add(&mut self, e: &anyhow::Error) {
+        if e.is::<sparepact_backup::NotGenuine>() { self.false_ones += 1 } else { self.unreadable += 1 }
+    }
+
+    /// Cards saying what isn't listed (roadmap P16.5): a missing newest
+    /// backup mustn't go unnoticed.
+    fn cards(&self) -> String {
+        let mut h = String::new();
+        if self.unreadable > 0 {
+            let title = if self.unreadable == 1 { "One backup can't be read right now".into() } else { format!("{} backups can't be read right now", self.unreadable) };
+            h.push_str(&attention("warn", &title, "The computers that hold it may be off. It isn't in this list, so the newest backup shown may not be the newest you have.", ""));
+        }
+        if self.false_ones > 0 {
+            let title = if self.false_ones == 1 { "One backup is not genuine".into() } else { format!("{} backups are not genuine", self.false_ones) };
+            h.push_str(&attention("bad", &title, "None of your computers made it like this, so it isn't listed and can't be restored. Please tell us: this shouldn't happen.", ""));
+        }
+        h
+    }
+}
+
+/// Every backup's header, and what was left out.
+fn all_backups(repo: &sparepact_backup::Repo<crate::netstore::NetworkStore, crate::netstore::CoordIndex>, key: &sparepact_core::MasterKey) -> Result<(Vec<Backup>, LeftOut)> {
+    let (mut out, mut left) = (Vec::new(), LeftOut::default());
     for r in repo.snapshots()? {
-        if let Ok(hd) = repo.load_header(key, &r) {
-            out.push((r.id.clone(), hd));
+        match repo.load_header(key, &r) {
+            Ok(hd) => out.push((r.id.clone(), hd)),
+            Err(e) => left.add(&e),
         }
     }
-    Ok(out)
+    Ok((out, left))
 }
+
+/// Said before a backup without a proof is restored (roadmap P16.2).
+const UNPROVEN: &str = "This backup was made by an older version of Sparepact, so we can't confirm that one of your computers made it. It is most likely fine. Check the files after restoring.";
 
 /// The account's device names by ID, fetched at most every 10 minutes;
 /// `None` when the coordinator can't be reached.
@@ -1948,8 +2231,10 @@ pub async fn restore_list(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
     let mut left = String::new();
     match with_repo(&ctx, &state, all_backups).await {
         Err(e) => left.push_str(&attention("warn", "Can't list backups right now", &esc(&capital(&crate::coord::plain(&e))), "")),
-        Ok(list) if list.is_empty() => left.push_str(&note("No backups yet. They show here after a folder's first backup.")),
-        Ok(list) => {
+        Ok((list, out)) if list.is_empty() && out != LeftOut::default() => left.push_str(&out.cards()),
+        Ok((list, _)) if list.is_empty() => left.push_str(&note("No backups yet. They show here after a folder's first backup.")),
+        Ok((list, out)) => {
+            left.push_str(&out.cards());
             let others = list.iter().any(|b| b.1.device.as_deref().is_some_and(|d| d != this));
             let names = if others { device_names(&ctx, &state).await } else { None };
             // Home's pointer when over the allowance: counted afresh here.
@@ -1992,7 +2277,7 @@ pub async fn restore_list(AxState(ctx): AxState<Ctx>, me: Me) -> Response {
 
 /// A time as the app writes it, in this computer's time zone: "Today, 14:05",
 /// "Yesterday, 22:40", "3 Nov, 14:05", "3 Nov 2025".
-fn local_when(t: i64) -> String {
+pub(crate) fn local_when(t: i64) -> String {
     use chrono::{Datelike, Local, TimeZone};
     let Some(d) = Local.timestamp_opt(t, 0).single() else { return when(t) };
     let today = Local::now().date_naive();
@@ -2044,7 +2329,7 @@ pub async fn restore_browse(AxState(ctx): AxState<Ctx>, me: Me, UrlPath(id): Url
     let want = q.path.trim_matches('/').to_string();
     let (id2, want2) = (id.clone(), want.clone());
     let r = with_repo(&ctx, &state, move |repo, key| {
-        let list = all_backups(repo, key)?;
+        let (list, _) = all_backups(repo, key)?;
         let hd = repo.load_header(key, &repo.find(&id2)?)?;
         let mut reader = TreeReader::new(repo.store(), key);
         // A folder this version doesn't have: its top instead.
@@ -2187,6 +2472,9 @@ pub async fn restore_browse(AxState(ctx): AxState<Ctx>, me: Me, UrlPath(id): Url
             esc(&desc)
         )
         .unwrap();
+        if hd.proof.is_none() {
+            write!(panel, r#"<label class="meta"><input type="checkbox" name="unproven" value="1" required> {UNPROVEN}</label>"#).unwrap();
+        }
         write!(
             panel,
             r#"<label><input type="radio" name="to" value="new"{}><div><b>A new folder</b><span class="path">{}</span><div class="item-sub">Nothing that's there now is touched.</div></div></label>"#,
@@ -2295,7 +2583,7 @@ pub async fn restore_delete_page(AxState(ctx): AxState<Ctx>, me: Me, UrlPath(id)
     let Some(state) = load(&ctx) else { return see_other("/setup") };
     let id2 = id.clone();
     let r = with_repo(&ctx, &state, move |repo, key| {
-        let list = all_backups(repo, key)?;
+        let (list, _) = all_backups(repo, key)?;
         let hd = repo.load_header(key, &repo.find(&id2)?)?;
         Ok((list, hd))
     })
@@ -2414,6 +2702,9 @@ pub struct RestoreForm {
     /// The folder for "else".
     #[serde(default)]
     path: String,
+    /// Restore it though it can't be confirmed ([`UNPROVEN`]).
+    #[serde(default)]
+    unproven: Option<String>,
 }
 
 pub async fn restore_start(AxState(ctx): AxState<Ctx>, me: Me, UrlPath(id): UrlPath<String>, Form(f): Form<RestoreForm>) -> Response {
@@ -2434,6 +2725,10 @@ pub async fn restore_start(AxState(ctx): AxState<Ctx>, me: Me, UrlPath(id): UrlP
             return see_other(&back);
         }
     };
+    if hd.proof.is_none() && f.unproven.is_none() {
+        ctx.flash(&me, format!("{UNPROVEN} Tick the box to restore it."));
+        return see_other(&back);
+    }
     let target = match f.to.as_str() {
         "back" => match back_target(&hd, &state.config.device_id) {
             Some(t) => t,
@@ -2452,7 +2747,7 @@ pub async fn restore_start(AxState(ctx): AxState<Ctx>, me: Me, UrlPath(id): UrlP
         }
         _ => new_folder(&dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")), &hd),
     };
-    let r = RestoreJob { id, item, target, source: hd.source, created: hd.created, ..Default::default() };
+    let r = RestoreJob { id, item, target, source: hd.source, created: hd.created, unproven: hd.proof.is_none(), ..Default::default() };
     if !start_restore(&ctx, state, r) {
         ctx.flash(&me, "A task is already running; try again when it's done.".into());
         return see_other(&back);
@@ -2470,15 +2765,29 @@ fn restore_record(ctx: &Ctx, f: impl FnOnce(&mut RestoreJob)) {
 /// Starts `r` as the task, unless one is running.
 fn start_restore(ctx: &Ctx, state: State, r: RestoreJob) -> bool {
     let what = if r.item.is_empty() { source_name(&r.source) } else { last_name(&r.item).to_string() };
-    let (id, item, dest) = (r.id.clone(), r.item.clone(), r.target.clone());
+    let (id, item, dest, unproven) = (r.id.clone(), r.item.clone(), r.target.clone(), r.unproven);
     let (ctx2, what2) = (ctx.clone(), what.clone());
     start_job(ctx, &format!("Restore {what}"), Some(r), async move {
         let ctx3 = ctx2.clone();
+        let rt = tokio::runtime::Handle::current();
+        let coord = match Coordinator::for_state(&state) {
+            Ok(c) => std::sync::Arc::new(c),
+            Err(e) => return (false, vec![format!("FAILED: {e:#}")]),
+        };
         let res = with_repo(&ctx2, &state, move |repo, key| {
+            let waiting = ctx3.waiting.clone();
+            repo.store().be_patient(move |w| waiting.store(w, std::sync::atomic::Ordering::Relaxed));
+            let _live = RestoringGuard(ctx3.clone());
             let hd = repo.load_header(key, &repo.find(&id)?)?;
+            // The one the user agreed to, not one listed in its place since.
+            if hd.proof.is_none() && !unproven {
+                bail!("this backup changed since you chose it: open it again");
+            }
             let inc = (!item.is_empty()).then_some(item.as_str());
+            // Kept until the restore ends, whatever is deleted meanwhile.
+            let held = crate::pins::for_restore(&rt, coord, repo, key, &hd, inc);
             // Conflicts are found and answered before anything is written.
-            let scan = scan(repo, key, &hd, &dest, inc)?;
+            let scan = held.explain(scan(repo, key, &hd, &dest, inc))?;
             let keep = match scan.conflicts.is_empty() {
                 true => Vec::new(),
                 false => match ask_on_page(&ctx3, &dest, &scan.conflicts) {
@@ -2488,8 +2797,7 @@ fn start_restore(ctx: &Ctx, state: State, r: RestoreJob) -> bool {
             };
             let progress = std::sync::Arc::new(RestoreProgress { mark: Some(crate::limits::own_received), ..Default::default() });
             *ctx3.restoring.lock().unwrap() = Some(super::RestoreLive { progress: progress.clone(), received_at: crate::limits::own_received() });
-            let _live = RestoringGuard(ctx3.clone());
-            restore_choosing_watched(repo, key, &hd, &dest, inc, &scan, &keep, Some(&progress)).map(|s| Ok((s, dest, repo.store().stats().speeds)))
+            held.explain(restore_choosing_watched(repo, key, &hd, &dest, inc, &scan, &keep, Some(&progress))).map(|s| Ok((s, dest, repo.store().stats().speeds)))
         })
         .await;
         match res {
@@ -2527,6 +2835,7 @@ struct RestoringGuard(Ctx);
 impl Drop for RestoringGuard {
     fn drop(&mut self) {
         *self.0.restoring.lock().unwrap() = None;
+        self.0.waiting.store(false, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -2619,12 +2928,20 @@ fn restore_phase(ctx: &Ctx) -> &'static str {
     }
 }
 
+/// The line under the running restore's numbers.
+fn restore_note(ctx: &Ctx, n: Option<&RestoreNow>) -> &'static str {
+    if ctx.waiting.load(std::sync::atomic::Ordering::Relaxed) {
+        return "Waiting for a connection to the computers that hold this backup. The restore goes on by itself once they answer.";
+    }
+    n.map_or("Getting ready: reading the backup and checking the restore folder.", |n| n.note())
+}
+
 /// The running restore's live part of its card: getting ready, or the bar
 /// and numbers (the one moving bar on the page).
 fn restore_live_block(ctx: &Ctx) -> String {
     let phase = restore_phase(ctx);
     let Some(n) = ctx.restoring.lock().unwrap().as_ref().map(restore_now) else {
-        return format!(r#"<div id="rlive" data-phase="{phase}" data-pct="0"><p class="meta" style="margin-top:var(--s4)">Getting ready: reading the backup and checking the restore folder.</p></div>"#);
+        return format!(r#"<div id="rlive" data-phase="{phase}" data-pct="0"><p class="meta" style="margin-top:var(--s4)" data-live="note">{}</p></div>"#, restore_note(ctx, None));
     };
     let ((big, big_label), (files, files_label)) = (n.big(), n.files());
     let bar = n.pct.map_or(String::new(), |p| format!(r#"<div class="bar live"><i data-live="bar" style="transform:scaleX({:.2})"></i></div>"#, p as f64 / 100.0));
@@ -2635,7 +2952,7 @@ fn restore_live_block(ctx: &Ctx) -> String {
         esc(&big_label),
         esc(&files),
         esc(&files_label),
-        n.note()
+        restore_note(ctx, Some(&n))
     )
 }
 
@@ -2645,6 +2962,9 @@ pub async fn restore_live(AxState(ctx): AxState<Ctx>, _me: Me) -> Response {
     let phase = restore_phase(&ctx);
     let started = ctx.job.lock().unwrap().as_ref().map_or(0, |j| j.started);
     let mut body = serde_json::json!({ "phase": phase, "took": took(now() - started) });
+    if phase == "ready" {
+        body["note"] = restore_note(&ctx, None).into();
+    }
     if let Some(n) = ctx.restoring.lock().unwrap().as_ref().map(restore_now) {
         let ((big, big_label), (files, files_label)) = (n.big(), n.files());
         body["pct"] = serde_json::json!(n.pct);
@@ -2652,7 +2972,7 @@ pub async fn restore_live(AxState(ctx): AxState<Ctx>, _me: Me) -> Response {
         body["biglabel"] = big_label.into();
         body["files"] = files.into();
         body["fileslabel"] = files_label.into();
-        body["note"] = n.note().into();
+        body["note"] = restore_note(&ctx, Some(&n)).into();
         body["received"] = n.received.into();
     }
     axum::response::IntoResponse::into_response(([(axum::http::header::CONTENT_TYPE, "application/json"), (axum::http::header::CACHE_CONTROL, "no-store")], body.to_string()))
@@ -2683,6 +3003,7 @@ const RESTORE_LIVE_JS: &str = r#"<script>
         const d = await (await fetch('/restore/live', { cache: 'no-store' })).json();
         if (d.phase !== card.dataset.phase || ((d.pct ?? null) !== null) !== (card.dataset.pct === '1')) { location.reload(); return; }
         q('took').textContent = d.took;
+        if (d.phase === 'ready') q('note').textContent = d.note;
         if (d.phase === 'restoring') {
           for (const k of ['big', 'biglabel', 'files', 'fileslabel', 'note']) q(k).textContent = d[k];
           const bar = q('bar');
@@ -2849,7 +3170,7 @@ pub async fn restore_again(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<Csr
     let Some(state) = load(&ctx) else { return see_other("/setup") };
     let last = ctx.job.lock().unwrap().as_ref().filter(|j| j.finished.is_some()).and_then(|j| j.restore.clone());
     let Some(r) = last else { return see_other("/restore/task") };
-    let r = RestoreJob { id: r.id, item: r.item, target: r.target, source: r.source, created: r.created, ..Default::default() };
+    let r = RestoreJob { id: r.id, item: r.item, target: r.target, source: r.source, created: r.created, unproven: r.unproven, ..Default::default() };
     if !start_restore(&ctx, state, r) {
         ctx.flash(&me, "A task is already running; try again when it's done.".into());
     }
@@ -2881,7 +3202,15 @@ pub async fn donating(AxState(ctx): AxState<Ctx>, me: Me, Query(q): Query<PickQu
     for l in locs.locations() {
         let p = esc(&l.dir.display().to_string());
         let state_txt = if !l.online {
-            format!(r#"{} {}"#, st_tag("bad", "Offline"), esc(&capital(l.problem.as_deref().unwrap_or(""))))
+            let right = if l.other_drive {
+                format!(
+                    r#"<form method="post" action="/donating/location" data-confirm="{}" data-confirm-yes="This is the right drive" data-confirm-no="Go back">{c}<input type="hidden" name="op" value="accept"><input type="hidden" name="path" value="{p}"><button class="plain">This is the right drive</button></form>"#,
+                    esc(donate::ACCEPT_WARNING)
+                )
+            } else {
+                String::new()
+            };
+            format!(r#"{} {}{right}"#, st_tag("bad", "Offline"), esc(&capital(l.problem.as_deref().unwrap_or(""))))
         } else {
             match &l.reservation {
                 Reservation::Held(r) => format!("{} <span class=\"muted\">· space set aside, {} free</span>", st_tag("ok", "In use"), size_text(*r)),
@@ -2912,7 +3241,7 @@ pub async fn donating(AxState(ctx): AxState<Ctx>, me: Me, Query(q): Query<PickQu
         r#"<section class="sec"><h2>Share space on another drive</h2><form class="card" method="post" action="/donating/location">{c}<input type="hidden" name="op" value="add">
 <div class="field"><input class="wide" type="text" name="path" value="{}" placeholder="/mnt/bigdisk/sparepact" aria-label="Folder on the drive" required><a href="/browse?then=/donating">Browse…</a></div>
 <div class="field"><label>Share <input class="short" type="number" name="gb" step="any" min="1" required> GB</label><button>Add</button></div>
-<p class="meta">Changes pause this device's work for a moment while they're applied.</p></form></section></div><div class="col"><section class="sec"><h2>Your standing</h2><div class="group">{uptime}
+<p class="meta">Changes pause this device's work for a moment while they're applied. Don't copy a shared drive to a new one: remove it here first, then add the new one.</p></form></section></div><div class="col"><section class="sec"><h2>Your standing</h2><div class="group">{uptime}
 <div class="item"><div class="item-main"><div class="item-title">Repair duty</div><div class="item-sub">Help rebuild other people's backups when their owners are away. Uses some bandwidth; you never see their files.</div></div>
 <div class="item-val"><form class="field" method="post" action="/donating/repair-duty">{c}{}<button class="plain" name="on" value="{}">{}</button></form></div></div></div></section></div></div>"#,
         esc(&q.pick),
@@ -2931,6 +3260,9 @@ pub struct LocationForm {
     path: String,
     #[serde(default)]
     gb: String,
+    /// Asked already, and yes.
+    #[serde(default)]
+    sure: Option<String>,
 }
 
 pub async fn donating_location(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<LocationForm>) -> Response {
@@ -2941,8 +3273,19 @@ pub async fn donating_location(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form
         "add" => LocationChange::Add { path, gb: size },
         "set" => LocationChange::Set { path, gb: size },
         "remove" => LocationChange::Remove { path },
+        "accept" => LocationChange::Accept { path },
         _ => return see_other("/donating"),
     };
+    if f.sure.is_none()
+        && let Some(state) = load(&ctx)
+        && let Some((set, lost)) = donate::shares_less(&state, &change)
+    {
+        let p = ask_preview(&state, &state.config.device_id, Some(set), lost).await;
+        let again = [("op", f.op.as_str()), ("path", f.path.as_str()), ("gb", f.gb.as_str())];
+        if let Some(ask) = sure_page(&me, &state, &p, "/donating/location", &again, "/donating") {
+            return ask;
+        }
+    }
     let msg = match ctx.ctl.apply(Box::new(move |st| donate::change(st, change))).await {
         Ok(m) => esc(&m),
         Err(e) => format!("Not changed: {}", esc(&crate::coord::plain(&e))),
@@ -3382,9 +3725,22 @@ fn coord_timeout<T>(r: Result<Result<T>, tokio::time::error::Elapsed>) -> Result
     r.map_err(|_| anyhow::anyhow!("the coordinator didn't answer in time"))?
 }
 
-pub async fn leave_start(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<CsrfOnly>) -> Response {
+#[derive(Deserialize)]
+pub struct LeaveForm {
+    csrf: String,
+    #[serde(default)]
+    sure: Option<String>,
+}
+
+pub async fn leave_start(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<LeaveForm>) -> Response {
     checked!(ctx, me, f.csrf);
     let Some(state) = load(&ctx) else { return see_other("/setup") };
+    if f.sure.is_none() && state.config.can_donate {
+        let p = ask_preview(&state, &state.config.device_id, None, 0).await;
+        if let Some(ask) = sure_page(&me, &state, &p, "/leave", &[], "/devices") {
+            return ask;
+        }
+    }
     let r: Result<LeaveStatus> = async {
         let c = coordinator(&state)?;
         coord_timeout(tokio::time::timeout(COORD_TIMEOUT, account_actions::leave_start(&c, &state.config.device_id)).await)
@@ -3551,12 +3907,30 @@ pub struct IdForm {
     id: String,
 }
 
-pub async fn device_remove(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<IdForm>) -> Response {
+#[derive(Deserialize)]
+pub struct RemoveForm {
+    csrf: String,
+    id: String,
+    #[serde(default)]
+    sure: Option<String>,
+}
+
+pub async fn device_remove(AxState(ctx): AxState<Ctx>, me: Me, Form(f): Form<RemoveForm>) -> Response {
     checked!(ctx, me, f.csrf);
     let Some(state) = load(&ctx) else { return see_other("/setup") };
     if f.id == state.config.device_id {
         ctx.flash(&me, r#"To take this device off the network, use "Leave properly" at the bottom of this page: its data moves first."#.into());
         return see_other("/devices");
+    }
+    if f.sure.is_none() {
+        // A device that shares nothing takes no space with it.
+        let shares = coord_get::<DeviceList>(&state, "/v0/devices").await.map_or(true, |l| l.devices.iter().any(|d| d.device_id == f.id && d.can_donate));
+        if shares {
+            let p = ask_preview(&state, &f.id, None, 0).await;
+            if let Some(ask) = sure_page(&me, &state, &p, "/devices/remove", &[("id", &f.id)], "/devices") {
+                return ask;
+            }
+        }
     }
     let r: Result<Option<PendingChange>> = async {
         let c = coordinator(&state)?;
@@ -4605,6 +4979,54 @@ mod tests {
         assert!(!super::email_card(&me, &e, false).contains("New backups wait"), "a donate-only device has none");
     }
 
+    /// Text from the coordinator is shown, never run; IDs of any length and
+    /// alphabet are cut without a panic.
+    #[test]
+    fn pending_changes_escape_what_the_coordinator_sends() {
+        let p = |kind: &str| PendingChange {
+            id: "1".into(),
+            kind: kind.into(),
+            device_id: Some("<img src".into()),
+            requested_by: "<b>\u{e9}\u{e9}\u{e9}".into(),
+            requested_at: 0,
+            effective_at: 3600,
+        };
+        for kind in [change::REMOVE_DEVICE, "<script>"] {
+            let h = super::pending_text(&p(kind), "me", 0);
+            assert!(!h.contains("<img") && !h.contains("<b>\u{e9}") && !h.contains("<script>"), "{h}");
+        }
+        assert_eq!(crate::short("\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}"), "\u{e9}\u{e9}\u{e9}\u{e9}");
+        assert_eq!(crate::short("aa\u{20ac}\u{20ac}\u{20ac}"), "aa\u{20ac}\u{20ac}");
+        assert_eq!(crate::short("a\u{20ac}\u{20ac}\u{20ac}"), "a\u{20ac}\u{20ac}\u{20ac}", "a cut inside a character");
+        assert_eq!(crate::short("ab"), "ab");
+    }
+
+    #[test]
+    fn left_out_backups_are_said() {
+        assert_eq!(super::LeftOut::default().cards(), "");
+        let h = super::LeftOut { unreadable: 2, false_ones: 1 }.cards();
+        assert!(h.contains("2 backups can&#39;t be read right now") && h.contains("One backup is not genuine"), "{h}");
+    }
+
+    /// Choosing what to keep: largest first, what is chosen already ticked,
+    /// and a choice this computer can't name isn't lost by saving.
+    #[test]
+    fn the_keep_form_carries_the_whole_choice() {
+        let me = super::Me { token: String::new(), window: false, csrf: "c1".into(), flash: None, standing: None };
+        let (bb, ff) = ("bb".to_string(), "ff".to_string());
+        let row = |tag: &str, source: &str, bytes, from: Vec<Option<String>>| super::KeepRow { tag: tag.into(), source: source.into(), bytes, from };
+        let names: HashMap<String, String> = [("me".to_string(), "Desk".to_string())].into();
+        let from = |d: &Option<String>| device_label(d.as_deref(), "me", "Desk", Some(&names));
+        let rows = vec![row("aa", "/home/a", 5, vec![Some("me".into()), Some("old-laptop".into())]), row("bb", "/home/<b>", 9, vec![Some("me".into())])];
+        let h = super::keep_form(&me, &[&bb, &ff].into(), rows, &from);
+        let gone = device_label(Some("old-laptop"), "me", "Desk", Some(&names));
+        assert!(!gone.2.is_empty() && h.contains(&format!("Desk (this computer), {} ({})", gone.1, gone.2)) && gone.2.contains("no longer on this account"), "which computers, and that one is gone: {h}");
+        assert!(h.contains(r#"value="bb" checked"#) && h.contains(r#"value="aa"> /home/a"#), "{h}");
+        assert!(h.contains(r#"<input type="hidden" name="tag" value="ff">"#), "{h}");
+        assert!(h.contains("/home/&lt;b&gt;") && !h.contains("<b>"), "{h}");
+        assert!(h.find(r#"value="bb""#) < h.find(r#"value="aa""#));
+    }
+
     #[test]
     fn the_ring_fills_by_share_and_never_past_whole() {
         let r = |used, of| super::ring(used, of);
@@ -4706,7 +5128,7 @@ mod tests {
         let kept = t.path().join("kept");
         std::fs::create_dir_all(&kept).unwrap();
         let mut state = State::create(&t.path().join("state"), crate::state::tests::cfg(), &sparepact_protocol::auth::DeviceKey::generate(), None).unwrap();
-        state.config.folders = vec![autobackup::FolderConfig { path: kept.clone(), skip: Vec::new(), builtin_skips: true }];
+        state.config.folders = vec![autobackup::FolderConfig::new(kept.clone())];
         let me = state.config.device_id.clone();
         let names: HashMap<String, String> = [(me.clone(), "This one".to_string()), ("lap".to_string(), "Old laptop".to_string())].into();
         let card = |src: &str, dev: Option<&str>, names: Option<&HashMap<String, String>>| forget_card(&state, "s1", &header(src, dev, 1, false), 3, names);
