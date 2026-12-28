@@ -1037,6 +1037,8 @@ async fn home_says_the_files_are_safe_and_the_screens_use_the_new_words() {
     let docs = tmp.path().join("Documents");
     std::fs::create_dir_all(&docs).unwrap();
     let mut state = State::load(&dir).unwrap();
+    // As the app stores it: a Mac's temporary folder is reached through a link.
+    let docs = docs.canonicalize().unwrap();
     state.config.folders.push(FolderConfig::new(docs.clone()));
     state.save_config().unwrap();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
