@@ -2097,7 +2097,10 @@ mod tests {
         use tower::ServiceExt;
         let (ctl, _rx) = crate::service::ServiceCtl::channel();
         let (app, secret) = crate::app::test_router(e.dir.clone(), ctl, 7999).unwrap();
-        let login = axum::http::Request::get(format!("/login?t={secret}")).header("host", "127.0.0.1:7999").body(axum::body::Body::empty()).unwrap();
+        let ask = axum::http::Request::post("/login-token?for=window").header("host", "127.0.0.1:7999").header("authorization", format!("Bearer {secret}"));
+        let token = app.clone().oneshot(ask.body(axum::body::Body::empty()).unwrap()).await.unwrap();
+        let token = String::from_utf8(axum::body::to_bytes(token.into_body(), 1 << 10).await.unwrap().to_vec()).unwrap();
+        let login = axum::http::Request::get(format!("/login?t={token}")).header("host", "127.0.0.1:7999").body(axum::body::Body::empty()).unwrap();
         let login = app.clone().oneshot(login).await.unwrap();
         let cookie = login.headers()["set-cookie"].to_str().unwrap().split(';').next().unwrap().to_string();
         (app, cookie)

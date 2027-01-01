@@ -136,12 +136,13 @@ fn the_address_opened_works_once_and_a_reload_keeps_the_session() {
     assert_ne!(app::url(p.dir.path()).unwrap(), url);
 }
 
-/// The desktop app of 0.2.49 logs in with the secret itself.
+/// The secret itself opens no page (it did up to 0.2.51, for the desktop app
+/// of 0.2.49); in the header it still asks for tokens and the tray's news.
 #[test]
-fn the_desktop_app_from_before_still_gets_in() {
+fn the_secret_in_an_address_opens_nothing() {
     let p = page();
     let secret = fs::read_to_string(p.dir.path().join("app.secret")).unwrap();
-    assert_eq!(status(&ask(p.port, "GET", &format!("/login?t={}&next=%2Fdevices", secret.trim()), "", "")), 200);
+    assert_eq!(status(&ask(p.port, "GET", &format!("/login?t={}&next=%2Fdevices", secret.trim()), "", "")), 403);
     assert_eq!(status(&ask(p.port, "GET", "/tray.json", &format!("Authorization: Bearer {}\r\n", secret.trim()), "")), 200);
 }
 

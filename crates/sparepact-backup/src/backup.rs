@@ -339,7 +339,9 @@ pub fn backup<S: BlockStore, I: SnapshotIndex>(
         skips.extend(BUILTIN_SKIPS.iter().map(|s| s.to_string()));
     }
     let disk = Beneath::new(&source).map_err(|e| anyhow::anyhow!("{UNREADABLE_FOLDER} ({e})"))?;
-    let recheck = me.is_some() && parents.iter().any(|(_, h)| h.device.is_none());
+    // A last backup that doesn't say which computer made it, or without a
+    // proof (made by 0.2.50 or before): every file is read once.
+    let recheck = me.is_some() && parents.iter().any(|(_, h)| h.device.is_none() || h.proof.is_none());
     let mut w = Walker {
         opts,
         recheck,
@@ -379,8 +381,9 @@ pub fn backup<S: BlockStore, I: SnapshotIndex>(
     let parent = parents.into_iter().next();
 
     // Nothing changed: write nothing at all. But every file was just read
-    // because of a parent that doesn't say whose it is: noted in a snapshot
-    // that does, or each run would read them all again.
+    // because of a parent that doesn't say whose it is, or has no proof: noted
+    // in a snapshot that does, or each run would read them all again, and a
+    // folder that never changes could never be confirmed.
     if let Some((pr, ph)) = &parent
         && doubted.is_none()
         && !recheck

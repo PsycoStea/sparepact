@@ -351,9 +351,9 @@ async fn login(State(ctx): State<Ctx>, headers: HeaderMap, Query(q): Query<Login
         return (StatusCode::FORBIDDEN, "wrong host").into_response();
     }
     let now = pages::now();
-    // The secret itself still opens it, for the desktop app of 0.2.49 and
-    // before; it can't be told from a newer one's window.
-    let window = if eq(&q.t, &ctx.secret) { Some(true) } else { ctx.tokens.lock().unwrap().take(&q.t, now) };
+    // Only a token: the secret opened it too, up to 0.2.51, for the desktop
+    // app of 0.2.49 and before.
+    let window = ctx.tokens.lock().unwrap().take(&q.t, now);
     let Some(window) = window else {
         // The page was loaded again: its token is used up, its session isn't.
         if session_token(&headers, ctx.port).is_some_and(|t| ctx.sessions.lock().unwrap().get(&t, now).is_some()) {

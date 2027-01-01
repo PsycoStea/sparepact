@@ -309,3 +309,33 @@ fn a_planted_file_list_is_not_believed() {
         assert_eq!(fs::read(to.join("g")).unwrap(), wanted);
     }
 }
+
+/// The last backup is from 0.2.50 or before and the folder never changes:
+/// every file is read once, against what that backup says, and a confirmed
+/// backup is written. The old one stays until that is there and complete.
+#[test]
+fn a_folder_that_never_changes_gets_a_confirmed_backup() {
+    let e = Env::new();
+    let old = e.back_up_old("docs", b"never changed", 0);
+    // Only the old one, as after an update.
+    for r in e.repo.snapshots().unwrap() {
+        if r.source_tag == old.source_tag && r.header != old.header {
+            e.repo.delete_snapshot(&r).unwrap();
+        }
+    }
+    e.list(&old);
+    let run = |at: i64| backup(&e.repo, &e.key, &e.dir("docs"), &e.opts(), e.t0 + at).unwrap();
+    assert!(e.repo.load_header(&e.key, &old).unwrap().proof.is_none());
+    let (r, h, s) = run(DAY);
+    assert_eq!((s.unchanged, s.rechecked, s.rechecked_same, s.packed_files), (0, 1, 1, 0), "read, and nothing stored again: {s:?}");
+    assert!(s.new_snapshot && h.proof.is_some() && !h.partial && r.id != old.id);
+    assert!(e.restores(&r, b"never changed"));
+    // Once: the next run reads nothing and writes nothing.
+    let (again, _, s) = run(2 * DAY);
+    assert_eq!((again.id.as_str(), s.unchanged, s.rechecked, s.new_snapshot), (r.id.as_str(), 1, 0, false), "{s:?}");
+    // The old one goes only once the confirmed one has replaced it for as long as versions are kept.
+    prune(&e.repo, &e.key, 14 * DAY, e.t0 + 10 * DAY).unwrap();
+    assert!(e.listed(&old) && e.listed(&r));
+    prune(&e.repo, &e.key, 14 * DAY, e.t0 + 20 * DAY).unwrap();
+    assert!(!e.listed(&old) && e.restores(&r, b"never changed"));
+}

@@ -2,7 +2,7 @@
 
 <p align="center">
 <a href="https://sparepact.co.za"><img src="https://img.shields.io/badge/waiting_list-open-ff9b3d?style=flat-square&labelColor=15171c" alt="Waiting list: open"></a>
-<img src="https://img.shields.io/badge/version-0.2.51-ff9b3d?style=flat-square&labelColor=15171c" alt="Version 0.2.51">
+<img src="https://img.shields.io/badge/version-0.2.52-ff9b3d?style=flat-square&labelColor=15171c" alt="Version 0.2.52">
 <img src="https://img.shields.io/badge/runs_on-Windows_%7C_Mac_%7C_Linux-ff9b3d?style=flat-square&labelColor=15171c" alt="Runs on Windows, Mac and Linux">
 <a href="LICENSE"><img src="https://img.shields.io/badge/licence-AGPL--3.0-ff9b3d?style=flat-square&labelColor=15171c" alt="Licence: AGPL-3.0"></a>
 </p>
@@ -20,7 +20,7 @@ You lend some disk space you aren't using, and your files are backed up on other
 This is the source of the app and the background service.
 
 > [!NOTE]
-> **Sparepact isn't open yet.** Sign-up is by invite only, there is a [waiting list](https://sparepact.co.za), and this repository has no installers. The code is here so that anyone can check how the encryption works. It is early development: version 0.2.51 plus unreleased changes. Don't rely on it as your only copy of anything.
+> **Sparepact isn't open yet.** Sign-up is by invite only, there is a [waiting list](https://sparepact.co.za), and this repository has no installers. The code is here so that anyone can check how the encryption works. It is early development: version 0.2.52 plus unreleased changes. Don't rely on it as your only copy of anything.
 
 ## What happens to a file
 

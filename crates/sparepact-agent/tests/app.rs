@@ -63,8 +63,17 @@ fn app(dir: &Path) -> (Router, String, tokio::sync::mpsc::Receiver<SvcRequest>) 
     (router, secret, rx)
 }
 
+/// A login token for the desktop app's window, as the app asks for it.
+async fn token(app: &Router, secret: &str) -> String {
+    let r = Request::builder().method("POST").uri("/login-token?for=window").header("host", HOST);
+    let r = r.header("authorization", format!("Bearer {secret}")).body(Body::empty()).unwrap();
+    let r = app.clone().oneshot(r).await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    String::from_utf8(r.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap()
+}
+
 async fn login(app: &Router, secret: &str) -> String {
-    let r = req(app, "GET", &format!("/login?t={secret}"), HOST, None, &[]).await;
+    let r = req(app, "GET", &format!("/login?t={}", token(app, secret).await), HOST, None, &[]).await;
     assert_eq!(r.status, StatusCode::OK);
     r.cookie.unwrap().split(';').next().unwrap().to_string()
 }
@@ -114,14 +123,14 @@ async fn login_goes_back_to_the_page_the_desktop_app_was_on() {
         ("/caf\u{e9}", "/"),
     ];
     for (next, to) in cases {
-        let r = req(&app, "GET", &format!("/login?t={secret}&next={}", urlencode(next)), HOST, None, &[]).await;
+        let r = req(&app, "GET", &format!("/login?t={}&next={}", token(&app, &secret).await, urlencode(next)), HOST, None, &[]).await;
         assert_eq!(login_goes_to(&r).as_deref(), Some(to), "{next:?}");
         assert!(r.cookie.as_deref().is_some_and(|c| c.starts_with("sp_app_7999=") && c.contains("SameSite=Strict") && c.contains("HttpOnly")), "{next:?}");
         assert_eq!(r.body.matches("evil").count(), 0, "{next:?}");
     }
     // Without `next`, as `sparepact-agent app` opens it: Home.
-    assert_eq!(login_goes_to(&req(&app, "GET", &format!("/login?t={secret}"), HOST, None, &[]).await).as_deref(), Some("/"));
-    // A wrong secret goes nowhere, `next` or not.
+    assert_eq!(login_goes_to(&req(&app, "GET", &format!("/login?t={}", token(&app, &secret).await), HOST, None, &[]).await).as_deref(), Some("/"));
+    // A wrong token goes nowhere, `next` or not.
     let r = req(&app, "GET", "/login?t=nope&next=%2Fdevices", HOST, None, &[]).await;
     assert_eq!((r.status, r.location, r.cookie), (StatusCode::FORBIDDEN, None, None));
     // The one page a button's answer leaves the address on (a new kit at
@@ -141,9 +150,13 @@ async fn only_this_users_browser_gets_in() {
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(std::fs::metadata(dir.join("app.secret")).unwrap().permissions().mode() & 0o777, 0o600);
     }
-    // A wrong secret, a wrong host, no session: refused.
+    // A wrong token, the secret itself, a wrong host, no session: refused.
     assert_eq!(req(&app, "GET", "/login?t=nope", HOST, None, &[]).await.status, StatusCode::FORBIDDEN);
-    assert_eq!(req(&app, "GET", &format!("/login?t={secret}"), "evil.example:7999", None, &[]).await.status, StatusCode::FORBIDDEN);
+    let r = req(&app, "GET", &format!("/login?t={secret}"), HOST, None, &[]).await;
+    assert_eq!((r.status, r.cookie), (StatusCode::FORBIDDEN, None));
+    let t = token(&app, &secret).await;
+    assert_eq!(req(&app, "GET", &format!("/login?t={t}"), "evil.example:7999", None, &[]).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(req(&app, "GET", &format!("/login?t={t}"), HOST, None, &[]).await.status, StatusCode::OK, "the token was good");
     assert_eq!(req(&app, "GET", "/", HOST, None, &[]).await.status, StatusCode::UNAUTHORIZED);
     let cookie = login(&app, &secret).await;
     assert!(cookie.starts_with("sp_app_7999="));

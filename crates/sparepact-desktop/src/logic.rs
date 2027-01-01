@@ -98,7 +98,7 @@ pub fn page_of(u: &Url) -> Option<String> {
     })
 }
 
-/// `http://127.0.0.1:<port>/login?t=<secret>[&next=<page>]`, each value
+/// `http://127.0.0.1:<port>/login?t=<token>[&next=<page>]`, each value
 /// encoded as one query value. Home needs no `next`.
 pub fn login_url(port: u16, token: &str, next: Option<&str>) -> Url {
     let mut u = Url::parse(&format!("http://127.0.0.1:{port}/login")).expect("a fixed address");
