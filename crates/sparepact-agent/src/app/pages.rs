@@ -5185,10 +5185,14 @@ mod tests {
         // The coordinator can't be reached: other devices by their ID.
         let g = device_groups(&list, "me", "Studio PC", None);
         assert_eq!(g[1].name, "Device gone");
-        // Two versions in one minute get their seconds.
-        let two = [b("a", "/x", None, 1_791_457_879, false), b("b", "/x", None, 1_791_457_861, true), b("c", "/x", None, 1_791_400_000, false)];
+        // Two versions in one minute get their seconds. In this year, whichever
+        // it is: an earlier one shows no times.
+        use chrono::{Datelike, Local, TimeZone};
+        let year = Local::now().year();
+        let june = |d, h, m, s| Local.with_ymd_and_hms(year, 6, d, h, m, s).unwrap().timestamp();
+        let two = [b("a", "/x", None, june(15, 13, 11, 19), false), b("b", "/x", None, june(15, 13, 11, 1), true), b("c", "/x", None, june(14, 21, 6, 40), false)];
         let l = version_labels(&versions(&two, "/x", None));
-        assert!(l[0].ends_with(":19 (latest)") && l[1].ends_with(":01 · unfinished") && l[0].contains("2026, ") && !l[2].contains("(latest)") && l[2].matches(':').count() == 1, "{l:?}");
+        assert!(l[0].ends_with(":19 (latest)") && l[1].ends_with(":01 · unfinished") && l[0].contains(&format!("{year}, ")) && !l[2].contains("(latest)") && l[2].matches(':').count() == 1, "{l:?}");
         // An earlier year shows dates only: two on one day get their times.
         let old = [b("a", "/y", None, 1_734_700_000, false), b("b", "/y", None, 1_734_703_600, false)];
         let l = version_labels(&versions(&old, "/y", None));
